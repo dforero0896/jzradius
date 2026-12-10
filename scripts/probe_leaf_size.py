@@ -47,10 +47,10 @@ CAT = (
 BOX = 2000.0
 
 
-def load_catalog(n: int | None) -> np.ndarray:
+def load_catalog(n: int | None, path: str = CAT) -> np.ndarray:
     from astropy.io import fits
 
-    with fits.open(CAT, memmap=True) as h:
+    with fits.open(path, memmap=True) as h:
         d = h[1].data
         m = len(d)
         if n is None or n >= m:
@@ -85,6 +85,9 @@ def cases(kind: str):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--catalog", default=os.environ.get("JZRADIUS_CATALOG", CAT),
+                    help="FITS catalogue to read (default: $JZRADIUS_CATALOG or "
+                         "the path this benchmark was published with)")
     ap.add_argument("--case", default="both", choices=("log", "linear", "both"))
     ap.add_argument("--leaves", type=int, nargs="+", default=[64, 128, 256])
     ap.add_argument("--repeats", type=int, default=3)
@@ -93,7 +96,7 @@ def main() -> int:
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
-    pos = load_catalog(args.n)
+    pos = load_catalog(args.n, args.catalog)
     dtype = np.float32 if args.dtype == "float32" else np.float64
     q = jax.device_put(jnp.asarray(pos, dtype), jax.devices()[0])
     print(f"device={jax.devices()[0].device_kind} n={len(pos):,} dtype={args.dtype}",
@@ -137,7 +140,7 @@ def main() -> int:
                          "counts_match_reference": ok, "max_work_items": cap})
     if args.out:
         with open(args.out, "w") as fh:
-            json.dump({"catalog": CAT, "n": int(len(pos)), "box": BOX,
+            json.dump({"catalog": args.catalog, "n": int(len(pos)), "box": BOX,
                        "dtype": args.dtype, "device": jax.devices()[0].device_kind,
                        "jax_version": jax.__version__, "rows": rows}, fh, indent=2)
         print(f"wrote {args.out}", flush=True)

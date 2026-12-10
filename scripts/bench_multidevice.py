@@ -56,10 +56,10 @@ BOX = 2000.0
 ROOT = os.environ.get("JZRADIUS_ROOT", os.path.dirname(os.path.dirname(__file__)))
 
 
-def load_catalog(n: int | None) -> np.ndarray:
+def load_catalog(n: int | None, path: str = CAT) -> np.ndarray:
     from astropy.io import fits
 
-    with fits.open(CAT, memmap=True) as h:
+    with fits.open(path, memmap=True) as h:
         d = h[1].data
         m = len(d)
         if n is None or n >= m:
@@ -188,6 +188,9 @@ def plot_scaling(payloads: List[Dict[str, object]], fig_prefix: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--catalog", default=os.environ.get("JZRADIUS_CATALOG", CAT),
+                    help="FITS catalogue to read (default: $JZRADIUS_CATALOG or "
+                         "the path this benchmark was published with)")
     ap.add_argument("--n", type=int, default=0,
                     help="catalogue size; 0 means the whole file")
     ap.add_argument("--devices", type=int, nargs="+", default=[1, 2, 3])
@@ -231,7 +234,7 @@ def main() -> int:
     print(f"jax devices: {n_avail} gpu -> testing {requested}"
           + (f", skipping {skipped}" if skipped else ""))
 
-    pos = load_catalog(args.n if args.n > 0 else None)
+    pos = load_catalog(args.n if args.n > 0 else None, args.catalog)
     n = len(pos)
     rng = np.random.default_rng(7)
     src = rng.uniform(0.0, BOX, size=pos.shape)
@@ -268,7 +271,7 @@ def main() -> int:
 
     result = {
         "corr": args.corr,
-        "catalog": CAT,
+        "catalog": args.catalog,
         "N_data": n,
         "N_random": int(len(src)),
         "boxsize": BOX,

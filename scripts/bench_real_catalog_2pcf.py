@@ -55,10 +55,10 @@ CAT = (
 BOX = 2000.0
 
 
-def load_catalog(n: int | None) -> np.ndarray:
+def load_catalog(n: int | None, path: str = CAT) -> np.ndarray:
     from astropy.io import fits
 
-    with fits.open(CAT, memmap=True) as h:
+    with fits.open(path, memmap=True) as h:
         d = h[1].data
         m = len(d)
         if n is None or n >= m:
@@ -260,6 +260,8 @@ def make_plots(payload: Dict[str, object], out_prefix: str) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--catalog", default=os.environ.get("JZRADIUS_CATALOG", CAT),
+                    help="FITS catalogue to read (default: $JZRADIUS_CATALOG or the path this benchmark was published with)")
     ap.add_argument("--n", type=int, default=None,
                     help="subsample size (default: all 7,178,983 objects)")
     ap.add_argument("--repeats", type=int, default=3)
@@ -301,7 +303,7 @@ def main() -> None:
           f"threads={threads}", flush=True)
 
     t0 = time.time()
-    pos = load_catalog(args.n)
+    pos = load_catalog(args.n, args.catalog)
     print(f"loaded {len(pos):,} points in {time.time()-t0:.1f}s", flush=True)
 
     log_edges = np.geomspace(0.5, 40.0, 26)
@@ -334,7 +336,7 @@ def main() -> None:
         )
 
     payload = {
-        "catalog": CAT,
+        "catalog": args.catalog,
         "N": len(pos),
         "box": BOX,
         "device": device,

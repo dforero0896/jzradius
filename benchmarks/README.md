@@ -40,13 +40,25 @@ repository root imports the checkout, not an installed copy.
 
 ### Catalogue
 
-The real-catalogue scripts read an absolute path from a `CAT` constant near the
-top of the file (`bench_real_catalog_2pcf.py:50`, `bench_multidevice.py:50`,
-`probe_leaf_size.py:42`, `probe_real_jz.py:17`, and `CATALOG` in
-`probe_real_stages.py`). Point it at the local copy once; `--n` then takes a
-prefix subsample without touching the file. `bench_components.py`,
-`bench_vs_pyfcfc.py` and `bench_vs_cucount.py` use uniform random boxes and need
-no catalogue at all.
+The real-catalogue scripts take the FITS file with `--catalog`, defaulting to
+`$JZRADIUS_CATALOG` and then to the path the published numbers were measured on:
+
+```bash
+export JZRADIUS_CATALOG=/path/to/abacus_HF_LRG_..._clustering.dat.fits
+python scripts/bench_real_catalog_2pcf.py --out … --fig …
+# or per invocation
+python scripts/probe_real_stages.py --catalog /path/to/catalogue.fits --leaf 256
+```
+
+`--catalog` exists on `bench_real_catalog_2pcf.py`, `bench_multidevice.py`,
+`probe_leaf_size.py`, `probe_real_jz.py` and `probe_real_stages.py`; the path
+used is written into the output JSON, so an artifact always says which catalogue
+produced it. `--n` takes a prefix subsample. `boxsize` is *not* a flag: it is the
+`BOX` constant next to the default path in each script, and must match the box of
+the catalogue you point at (2000 Mpc/h for the AbacusSummit LRG boxes).
+
+`bench_components.py`, `bench_vs_pyfcfc.py` and `bench_vs_cucount.py` use uniform
+random boxes and need no catalogue at all.
 
 ### Commands
 

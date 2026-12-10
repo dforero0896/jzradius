@@ -22,10 +22,10 @@ CAT = (
 BOX = 2000.0
 
 
-def load(n=None):
+def load(n=None, path=CAT):
     from astropy.io import fits
 
-    with fits.open(CAT, memmap=True) as h:
+    with fits.open(path, memmap=True) as h:
         d = h[1].data
         m = len(d)
         if n is None or n >= m:
@@ -39,8 +39,8 @@ def load(n=None):
     return np.ascontiguousarray(pos)
 
 
-def run(n, edges, leaf, max_work, mode):
-    pos = load(n)
+def run(n, edges, leaf, max_work, mode, catalog=CAT):
+    pos = load(n, catalog)
     p = jnp.asarray(pos)
     print(f"N={len(pos)} edges={edges[0]:.4g}..{edges[-1]:.4g} "
           f"nbins={len(edges)-1} leaf={leaf} cap={max_work}", flush=True)
@@ -78,6 +78,10 @@ if __name__ == "__main__":
     import argparse
 
     ap = argparse.ArgumentParser()
+    ap.add_argument("--catalog",
+                    default=os.environ.get("JZRADIUS_CATALOG", CAT),
+                    help="FITS catalogue to read (default: $JZRADIUS_CATALOG or "
+                         "the path this benchmark was published with)")
     ap.add_argument("--n", type=int, default=None)
     ap.add_argument("--leaf-size", type=int, default=64)
     ap.add_argument("--max-work-items", type=int, default=1 << 26)
@@ -87,6 +91,8 @@ if __name__ == "__main__":
     log_edges = np.geomspace(0.5, 40.0, 26)
     lin_edges = np.arange(0.01, 150.0, 1.0)
     if args.case in ("log", "both"):
-        run(args.n, log_edges, args.leaf_size, args.max_work_items, "log")
+        run(args.n, log_edges, args.leaf_size, args.max_work_items, "log",
+            args.catalog)
     if args.case in ("linear", "both"):
-        run(args.n, lin_edges, args.leaf_size, args.max_work_items, "linear")
+        run(args.n, lin_edges, args.leaf_size, args.max_work_items, "linear",
+            args.catalog)

@@ -43,10 +43,10 @@ CATALOG = (
 BOX = 2000.0
 
 
-def load(n: int | None) -> np.ndarray:
+def load(n: int | None, path: str = CATALOG) -> np.ndarray:
     from astropy.io import fits
 
-    with fits.open(CATALOG, memmap=True) as h:
+    with fits.open(path, memmap=True) as h:
         d = h[1].data
         pos = np.empty((len(d), 3), dtype=np.float64)
         for k, col in enumerate(("X", "Y", "Z")):
@@ -188,6 +188,10 @@ def run_case(pos64: np.ndarray, edge_sets: List[tuple], leaf: int, dtype: str,
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--catalog",
+                    default=os.environ.get("JZRADIUS_CATALOG", CATALOG),
+                    help="FITS catalogue to read (default: $JZRADIUS_CATALOG or "
+                         "the path this benchmark was published with)")
     ap.add_argument("--n", type=int, default=None)
     ap.add_argument("--leaf", type=int, default=256)
     ap.add_argument("--leaves", default=None,
@@ -212,7 +216,7 @@ def main() -> None:
 
     print(f"device={jax.devices()[0].device_kind} jax={jax.__version__}",
           flush=True)
-    pos64 = load(args.n)
+    pos64 = load(args.n, args.catalog)
     print(f"loaded {len(pos64):,} points", flush=True)
     # All presets share the outermost edge, so the traversal (which depends on
     # r_max, not on the binning) is identical across them: the only variable is
@@ -247,7 +251,7 @@ def main() -> None:
                                 "error": f"{type(exc).__name__}: {exc}"})
     if args.out:
         with open(args.out, "w") as fh:
-            json.dump({"catalog": CATALOG, "box": BOX, "case": args.case,
+            json.dump({"catalog": args.catalog, "box": BOX, "case": args.case,
                        "r_max": r_max,
                        "edges": {k: v.tolist() for k, v in presets.items()},
                        "results": results}, fh, indent=2)
