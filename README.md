@@ -13,14 +13,17 @@ Beta. `v1.0.0` is the frozen correctness baseline; the `1.1.0.dev0` series adds
 the single device-side traversal op. The full stack exists: periodic bounds, tree adapter, exact
 dual-tree traversal, CUDA forward/backward kernels, typed XLA-FFI host
 launchers, build integration and the `custom_vjp` wrapper. The kernels run on
-device: the complete suite (293 passed, 1 skipped) passes on one A30, including forward
-parity with the brute-force oracle and position/weight gradients matched
-against `jax.grad(reference_histogram)` for self and cross correlation. Known
-gaps are performance (the tree build is host-side, D012) and the eager-only
-API (`jax.jit` around the public call raises, D008) — see `STATUS.md` and
-`docs/limitations.md`. Forward counts and gradients are also cross-checked
-against an independent soft-histogram implementation and adjoint (pyfcfc,
-`5e-15` / `2e-13` relative), see `docs/examples.md`.
+device: the complete suite passes on one A30, including exact hard counts
+against pyfcfc's tree traversal, soft counts against pyfcfc's soft histogram,
+and position/weight gradients against pyfcfc's cross adjoint
+(`tests/test_phase_o_gate.py`, `tests/test_external_pyfcfc.py`). Tree
+construction, dual-tree traversal and pair counting all run on the device, with
+shared-memory leaf kernels, and the public call is `jax.jit`-able on a GPU.
+Hard/soft counting is benchmarked against pyfcfc (AVX2+LTO) and against
+cucount's mesh on the GPU, including a 7.18M-object catalogue
+(`docs/benchmarks.md`). Remaining gaps are the CPU mirror, which is still
+host-built and eager-only (D019), multi-node `exchange=True`, and sharded
+gradients — see `STATUS.md` and `docs/limitations.md`.
 
 ## Install
 
@@ -48,7 +51,7 @@ import jax
 import jax.numpy as jnp
 import jzradius
 
-jax.config.update("jax_enable_x64", True)
+# float32 or float64: jzradius does not require jax_enable_x64.
 pos = jax.random.uniform(jax.random.PRNGKey(0), (256, 3))
 centers = jnp.linspace(0.01, 0.2, 20)
 
@@ -61,20 +64,36 @@ def loss(p):
 values, grads = jax.value_and_grad(loss)(pos)
 ```
 
-The call is eager: build the FFI library once with
-`python scripts/build_ext.py` (add `module load cuda/12.3` on the login node for
-the CUDA artifact), then import `jzradius`. `jit` around the public function is
-not supported in v1 (D008); the gradient itself is the analytic kernel VJP.
-`jzradius.reference_histogram` remains available as the O(N²) oracle.
+On a GPU backend the whole call is a device program, so it also works under
+`jax.jit`:
+
+```python
+values, grads = jax.jit(jax.value_and_grad(loss))(pos)   # GPU only
+```
+
+Tracing requires an explicit `r_max` (the median-spacing default needs a host
+read) and a conservative `max_work_items`: a traced call cannot raise, so an
+interaction-list overflow yields `NaN` instead of a silently low histogram
+(D016). Build the FFI libraries once with `python scripts/build_ext.py` (add
+`module load cuda/12.3` on the login node for the CUDA artifact), then import
+`jzradius`. `jzradius.reference_histogram` remains available as a small-scale
+O(N²) unit oracle; realistic-size exactness and benchmarks use pyfcfc hard
+counts.
 
 ## Tests
 
 ```bash
 python scripts/build_ext.py            # CPU mirror (+ CUDA when nvcc exists)
-JAX_PLATFORMS=cpu .venv/bin/python -m pytest tests/ -q   # 303 passed, 4 skipped
+JAX_PLATFORMS=cpu .venv/bin/python -m pytest tests/ -q
 # on a GPU node (both platforms registered: some tests use jax.io_callback)
-JAX_PLATFORMS=cuda,cpu .venv/bin/python -m pytest tests/ -q   # 293 passed
+JAX_PLATFORMS=cuda,cpu .venv/bin/python -m pytest tests/ -q
 ```
+
+Counts are recorded in `STATUS.md` per run rather than quoted here, because the
+plane-native path needs a device: the GPU-only files are
+`tests/test_jit_path.py`, `tests/test_plane_parity.py`,
+`tests/test_integration.py` and the GPU cases of
+`tests/test_production_hygiene.py`.
 
 Tiered runners (`scripts/run_smoke.py`, `run_unit.py`, `run_integration.py`)
 enforce the PLAN §18 caps of 60 s / 300 s / 900 s.
@@ -98,24 +117,25 @@ check `2.1e-06`; stretch `[1.06, 0.94] → (1.00000, 1.00000)` in 250 steps;
 shift `(1.2, -0.8, 0.6) → (1.1999, -0.7999, 0.5996)` in 250 steps. Numbers and
 the smoothness discussion: `docs/examples.md`.
 
-Measured A30 timings (float64, r_max = 0.05, 20 bins) are in
-`docs/benchmarks.md`. After the M9 work (device-side dual-tree work queue and
-balancing levels over jztree's flat small-N hierarchies) the wall-clock forward
-is 0.162 s at 1e4, 0.180 s at 5e4 and 0.310 s at 1e5 particles, with
-`jax.grad` within 1.08x. That is 9.4x faster than v1 at 1e5 (2.906 s); the
-remaining host share of the call is what the jit-able entry point (D008) is
-meant to remove.
+A30 timings are in `docs/benchmarks.md`. The recorded table is from the M9.1
+path (device work queue + host balancing): wall-clock forward 0.162 s at 1e4,
+0.180 s at 5e4, 0.310 s at 1e5, `jax.grad` within 1.08x, 9.4x faster than v1 at
+1e5. Those numbers predate the plane-native traversal and the shared-memory
+kernels, so they are labelled legacy there; `scripts/bench_components.py`
+regenerates the current table and the jit-vs-eager comparison.
 
 ## Layout
 
 ```
-jzradius/          API, custom_vjp, FFI bindings, traversal, adapter, bounds
-src/cuda/          device kernels + shared arithmetic header
+jzradius/          API, custom_vjp, FFI bindings, device path, cpu mirror
+src/cuda/          kernels + traversal op + shared arithmetic header
 src/cpu/           CPU mirror of the same arithmetic (test harness)
-scripts/           build_ext, check_env, check_budget, tier runners
+scripts/           build_ext, check_env, check_budget, bench, tier runners
 docs/              lock, audit, algorithm, ffi notes, testing, limitations
-tests/             unit/smoke/integration tiers
+tests/             unit/smoke/integration tiers + pyfcfc oracles
 ```
 
-See `PLAN.md` for the normative specification and `docs/limitations.md` for
-known limitations.
+`PLAN_ADDENDUM_REV4.md` is the current normative amendment (fully GPU-resident
+tree, traversal and counting, pyfcfc hard/soft oracle); `PLAN.md` remains the
+base specification. `docs/validation-plan.md` is the gate-by-gate validation
+procedure and `docs/limitations.md` lists known limits.

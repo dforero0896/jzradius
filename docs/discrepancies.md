@@ -80,6 +80,10 @@ host arrays for `jztree`'s tree construction, so `jax.jit` around the public
 call cannot trace it. `jax.grad`/`value_and_grad` work eagerly and raise an
 actionable `JzRadiusError` under `jit`. Classification: PLATFORM.
 
+Resolved: the tree hierarchy is now a traced JAX program and the public call is
+`jit`-able on a GPU (D016 closes the raise path, D021/D022 the capacities).
+Kept as history: `ffi_notes.md` §jit residency and `tests/test_jit_path.py`.
+
 ## D009 — CUDA compiled but not yet executed (plan §1.5, M5–M8)
 
 `nvcc` 12.3 builds `libjzradius_cuda.so` for sm_80/86/89/90 and exports
@@ -88,6 +92,9 @@ validated through the CPU mirror of the same shared header, the same FFI
 registration and the same `custom_vjp` rule. GPU execution is blocked by the
 cluster stall (D003), so GPU tests skip (never pass) and completion is not
 claimed. Classification: PLATFORM.
+
+Resolved: the kernels execute and are validated on L40S GPUs (Rev 4 gates, the
+multidevice suite and the real-catalogue benchmarks); GPU tests no longer skip.
 
 ## D010 — `unique` self pairs are oriented by input index in the kernels (plan §6.5)
 
@@ -118,6 +125,11 @@ negligible beside the Python/NumPy tree + work-item construction. The >=1e6
 scale tier still needs approval; device-side tree construction is the M9 fix.
 Classification: PERFORMANCE.
 
+Resolved: tree construction, plane traversal and pair counting are all device
+programs now; on the 7.18M LRG catalogue a jitted forward is 0.46 s / 5.60 s
+(log/linear grids) against 2.5 s / 25.3 s for cucount's GPU mesh
+(`docs/benchmarks.md`).
+
 ## D013 — Dual-tree work queue runs on the device (plan §11, addendum M9.1)
 
 The host descent in `jzradius/traversal.py` is interpreted Python and was 88%
@@ -145,3 +157,336 @@ ranges and the pair set are unchanged (new boxes are conservative unions), and
 `check_tree_invariants` still passes. After: 216 598 visits at N=5e4 (10.6x
 fewer), wall forward 1.26 s -> 0.18 s; at N=1e5 0.455 s -> 0.31 s.
 Classification: PERFORMANCE.
+
+## D015 — jztree's `raise_if` guards are host callbacks on the traced path (plan §Rev4 A1)
+
+Rev 4 A1 asks for a jaxpr audit of `zsort` + `build_tree_hierarchy`. Result:
+
+* `zsort` (`jztree/tree.py:96`) is clean for tracing: an FFI call plus a
+  `custom_vjp` scatter, no `io_callback`.
+* `build_tree_hierarchy` is **not** clean. It reaches `raise_if` three times on
+  the success path -- `tree.py:257` (leaf allocation), `tree.py:735` (node
+  allocation), `tree.py:887`/`:944` (interaction-list allocation) -- and
+  `jztree/jax_ext.py:232` implements `raise_if` as `io_callback`. Traced
+  unmodified, every call would therefore leave a host callback in the jaxpr,
+  which fails Rev 4 G5.
+
+Decision: build the hierarchy inside
+`jztree.jax_ext.disabled_raise_if()` (`jzradius/histogram.py:79-81`), a
+context manager that makes `raise_if` return an unused int32 instead of
+installing a callback branch. Allocation failures are then covered by our own
+device status word (`plane_meta_kernel` -> `counts[1]`), not by jztree's guard.
+
+**Dependency:** `disabled_raise_if` does not exist upstream -- it is an
+uncommitted local edit of the pinned clone (`jztree/src/jztree/jax_ext.py:184`
+on top of `39eea8e`). A released `jztree` wheel has no such symbol, so the GPU
+jit path is only usable with the patched clone. Either upstream the guard
+switch or pin/ship the clone; see `docs/environment_lock.md`.
+Classification: PLATFORM / UPSTREAM_MODIFICATION.
+
+## D016 — Traced calls cannot raise: overflow poisons the output (plan §Rev4 overflow gate)
+
+The Rev 4 gate demands "explicit `WorkQueueOverflow` / checkify error; no
+truncation". Eagerly this holds (`histogram.py::_check_status_eager` reads the
+status word once and raises). Inside `jax.jit` there is no host read, so a
+too-small `max_work_items` (or hard `bin_edges` beyond `r_max`) would leave the
+interaction list truncated and the kernels would happily count the surviving
+rectangles -- a silently low histogram.
+
+Decision: the traversal's device status is kept as a residual and folded into a
+`bad` flag; when tracing, `hist` and every cotangent are overwritten with `NaN`
+if `bad` is set (`histogram.py:563-583`, `_hist_core_bwd`). That is loud,
+device-resident, adds no host callback, and needs no `checkify` wrapper around
+the whole program. Eager callers still get exceptions; `checkify` composition
+remains available for callers who prefer it.
+Tests: `tests/test_jit_path.py::test_jit_overflow_poisons_instead_of_undercounting`,
+`test_jit_overflow_poisons_gradients`, `test_jit_hard_edges_beyond_rmax_poison`,
+`test_eager_overflow_raises`, `test_eager_hard_edges_beyond_rmax_raises`.
+Classification: CORRECTNESS (fail-loud contract).
+
+## D017 — Hard mode: exact weight cotangent, and a latent `n_bins` bug in both backward handlers (plan §Rev4 O3)
+
+Rev 4 O3 allows "gradient explicitly zero/discrete, or raise; document either
+choice". The first implementation returned zeros for *all* hard-mode cotangents
+from the Python backward rule. That is wrong for the weights: a hard count is
+linear in `a_ij = wq_i * ws_j`, so `dL/dwq_i = pair_scale * ws_j * g_{k(r)}` is
+not zero, only the *coordinate* derivative is.
+
+Root cause of why nobody noticed: both `BackwardImpl` (`jzradius_cuda.cu:460`)
+and `BackwardCpu` (`jzradius_cpu.cpp:250`) decoded `n_bins` as
+`centers.element_count()`, which is `n_bins + 1` in hard mode (edges, not
+centres). Every hard-mode backward call failed `check_common` with
+"backward buffer mismatch", so the zero short-circuit looked like the only
+working option.
+
+Decision: derive `n_bins` mode-aware in both handlers (as the forward handlers
+already did), add the hard branch to `pair_statistics`
+(`jzradius_kernels.cuh`: `A = g_k`, `B = C = 0`), delete the Python
+short-circuit, and let hard mode run through the ordinary backward kernel.
+Coordinate cotangents are zero because `dL/dr = 0`; weight cotangents are the
+exact count derivative.
+Tests: `tests/test_hard_gradients.py` (values vs a brute-force bin indicator,
+weight gradients vs central differences and vs the oracle, coordinate
+gradients exactly zero), plus the pyfcfc exactness in
+`tests/test_hard_mode.py` / `tests/test_phase_o_gate.py`.
+Classification: CORRECTNESS.
+
+## D018 — The CUDA traversal validates a different plane contract than the CPU mirror (plan §Rev4 A3)
+
+`src/cpu/jzradius_traverse_cpu.cpp:107-118` rejects empty planes below the root
+and requires the root nodes to tile the particle array
+(`roots_tile_particles`). The CUDA handler previously only checked offset
+monotonicity, buffer capacity and `n2n`/`n2l` node-count agreement, and
+`jzradius_traverse.cuh:110-112` still claimed the handler copies the planes to
+the host to run the tiling check -- it does not, and after A3b it must not.
+
+Decision: add the empty-plane-below-root rule to `plane_meta_kernel` (device,
+status word 2) so the two backends reject the same malformed hierarchies. The
+tiling rule stays CPU-only on the *host* side, because a device implementation
+would read `n2l`/plane-0 splits for the root forest inside the metadata kernel;
+instead `tests/test_plane_parity.py` asserts on a GPU that real jztree planes
+satisfy the tiling rule, so the unenforced check cannot be silently violated by
+the only producer we care about.
+
+**Measured consequence (GPU run, 2026-12-07):** the two backends also differ in
+*how* they report it, and `tests/test_traverse_planes.py::test_traverse_rejects_inconsistent_planes`
+assumed the CPU form. The CPU mirror validates the layout in the handler and
+returns `InvalidArgument`, so `ffi.traverse` raises; the CUDA handler discovers
+the problem in `plane_meta_kernel`, i.e. asynchronously on device, and turning
+that into an exception would require the host read A3b deliberately removed
+(locked by `test_cuda_traverse_source_has_no_host_syncs`). It therefore returns
+`Success` with `counts[1] == 2` and an empty interaction list, and the eager
+wrapper raises via `_check_status_eager`.
+
+Decision: the contract is stated per channel and pinned on both backends --
+CPU: op raises; CUDA: op sets status 2, emits 0 items, pads the whole list with
+`-1`, and `_check_status_eager` raises `JzRadiusError`. Callers get the exception
+either way, but only through the public API; `ffi.traverse` on CUDA is a
+flag-returning op by design.
+Classification: SPEC_CLARIFICATION / CORRECTNESS.
+
+## D019 — Cross-correlation and jit are CUDA-only; the CPU mirror stays eager (plan §Rev4 G6/G8)
+
+`ffi.traverse_cross` has no CPU symbol (`_SYMBOLS["cpu"]` omits it) and
+`cpu_path.host_work_items` builds trees on the host, so on the CPU backend the
+public call remains eager-only and cross-correlation runs through the legacy
+host descent. The GPU path has no fallback: if the packed-plane build fails it
+raises rather than switching paths (`histogram.py:503-511`).
+
+Decision: accepted for Rev 4 (G8 explicitly restricts the CPU build to parity
+and CI). The asymmetry is documented in `docs/limitations.md` and pinned by
+`tests/test_ffi_backward.py::test_jit_grad_follows_the_backend`, which asserts
+jit works on GPU and raises on CPU.
+Classification: SPEC_CLARIFICATION.
+
+## D020 — `gpu`-marked tests were not skipped on CPU hosts (plan §Rev4 C1/testing)
+
+`docs/testing.md` states "GPU markers are skipped explicitly on CPU hosts. A
+skipped GPU test is never counted as a pass", but no `conftest` hook existed:
+`pyproject.toml` only registers the marker, and `addopts` is `-q --maxfail=3`.
+A bare `pytest tests` on the login node therefore *ran* the device tests and
+errored them (`ModuleNotFoundError: jztree` from `histogram.jztree_planes`),
+while the tier runner hid it by filtering `-m "not gpu and not slow"`. This
+mattered as soon as the Rev 4 GPU files (`test_jit_path.py`,
+`test_plane_parity.py`) were added: the documented single command became
+red on a machine that cannot run those tests.
+
+Decision: `tests/conftest.py::pytest_collection_modifyitems` skips every item
+with the `gpu` keyword when `jax.default_backend() != "gpu"`, so one command is
+valid on both hosts and the skip count is the honest signal of what a machine
+could not check. Recorded counts in `STATUS.md` distinguish "skipped for lack of
+a GPU" from "skipped for lack of an optional dependency" (the latter means a
+gate was *not* validated).
+Classification: TEST_INFRA.
+
+## D021 — The static interaction-list capacity is an estimate, not a bound (plan §Rev4 A2)
+
+Rev 4 A2 derives `work_cap` from static shapes only
+(`min(max(1024, 16 * n_nodes_bound), max_work_items)`) so that no device read is
+needed to size the interaction list. Rev 4 §6 already lists the risk ("static
+`work_cap` wastes memory or overflows") and prescribes "expose work_cap; retry once
+with 2x in eager; checkify in jit", but the first GPU run of the suite showed the
+estimate is not merely tight, it is structurally wrong for wide radii:
+
+```
+FAILED tests/test_phase_o_gate.py::test_hard_self_gate[unit-uniform-10000]
+FAILED tests/test_phase_o_gate.py::test_hard_self_gate[unit-clustered-10000]
+FAILED tests/test_hard_mode.py::test_hard_mode_has_zero_gradient
+E  WorkQueueOverflow: device traversal interaction list overflowed max_work_items=4194304
+```
+
+The emitted rows are leaf **pairs within range** -- their count grows with density
+(`r_max/L`, clustering) and quadratically in the leaf count -- while
+`n_nodes_bound` grows linearly in the leaf count. At `r_max = 0.3 L` and
+N = 1e4 the ~5e4 required rectangles exceed a 16x-node estimate by more than an
+order of magnitude. The identical case passes on the CPU mirror because the host
+descent sizes itself per level and grows, and the error message named
+`max_work_items` (4.19e6) rather than the capacity that actually tripped, which
+made it look like a caller-sizing mistake.
+
+Decision:
+1. keep the static estimate (it must stay host-read-free for `jit`);
+2. eager: grow-and-retry, 4x per attempt, up to `max_work_items`
+   (`histogram.py::_traverse_plane_eager`). This is deterministic-safe: the
+   prefix-sum compaction means a larger capacity returns the same list plus the
+   rows that did not fit, so a retry can never change *which* pairs are found
+   (`tests/test_plane_parity.py::test_dense_radius_needs_the_retry_and_stays_exact`
+   checks the hard counts against brute force after a growth);
+3. traced: unchanged -- one attempt at the estimate, overflow poisons with `NaN`
+   (D016), because a trace cannot branch on a device value;
+4. error messages name the capacity that tripped, not just `max_work_items`.
+
+Consequence for callers: under `jax.jit` a dense radius needs an explicit
+`max_work_items` that can absorb `n_leaves^2 / 2` rectangles; eagerly it is
+handled automatically up to that same limit.
+Classification: CORRECTNESS (sizing contract) / PERFORMANCE.
+
+## D022 — The frontier capacity is a second, independent resource (plan §Rev4 A2/A4)
+
+D021 made `work_cap` grow-and-retry eagerly, which fixed the *self* wide-radius
+cases but not the cross ones:
+
+```
+FAILED tests/test_phase_o_gate.py::test_hard_cross_gate[unit-uniform-10000]   (+3 more)
+E  WorkQueueOverflow: device traversal still overflowed after growing the
+   interaction list to 4194304 items (max_work_items=4194304)
+```
+
+Probing the real trees on a GPU (`scratch/probe_planes_layout.py`) shows why: at
+N=1e4, `leaf=32` the cross walk has `n_top = 2x2` and `leaves = 478x476`, so the
+frontier peaks near 2.3e5 node pairs, while `traverse_cross_typed` sized it as
+`64 * max(q_bound, s_bound) = 8e4`. The walk therefore aborted with
+`n_work = 0` **even at a 16.7 M interaction list** -- growing the work list was
+the wrong lever, exactly as the numbers show (`steps=8, n_work=0, status=1`).
+
+Decision: expose the frontier capacity as its own FFI attribute
+(`frontier_cap`, 0 = internal heuristic) on both ops and both backends, size it
+in Python from static plane lengths -- `min(1<<22, max(4096, n_nodes_q *
+n_nodes_s))` for cross, `64 * n_nodes_bound` for self -- and grow *both* caps on
+an eager retry. The CPU mirror enforces the same ceiling so the two backends
+fail on the same configurations rather than only one of them.
+Tests: `test_phase_o_gate.py` cross tiers, `test_plane_parity.py::test_dense_radius_needs_the_retry_and_stays_exact`.
+Classification: CORRECTNESS (capacity model) / PERFORMANCE.
+
+## D023 — jztree yields a zero-leaf hierarchy when N <= max_leaf_size (plan §Rev4 G2)
+
+Measured on device: N=20 with `leaf_size=32` gives `ispl_n2n = [0, 0]`, i.e.
+`plane_nodes(0) == 0` and `n_top == 0`. There is no tree to walk. Before D018's
+device-side check this produced `n_work = 0` and therefore an **all-zero
+histogram for a valid catalogue** -- a silent wrong answer. After it, the op
+reports status word 2 and the wrapper raises, which is honest but still a hard
+failure for a legitimate input size (it was hit by
+`tests/test_hard_mode.py::test_hard_mode_has_zero_gradient`, N=20).
+
+Decision: clamp the effective leaf size to the catalogue in
+`histogram.py`: `leaf_eff = max(1, min(leaf_size, min(nq, ns) // 2))`, used
+consistently for the jztree build, the traversal and the `max_leaf_size` FFI
+attribute (which is also the shared-memory staging bound, so the three must
+agree by construction). This guarantees at least two leaves, keeps the invariant
+the kernels rely on (`s_count <= max_leaf_size`), and leaves `leaf_eff == 1` for
+tiny catalogues -- degenerate but valid, and still exact.
+
+`build_radius_trees`'s in-house naive-tree fallback (D011) remains the eager CPU
+behaviour for such inputs; the GPU path no longer needs it, because the clamp
+makes the tree well-formed instead of catching it after the fact.
+Classification: CORRECTNESS (input regime).
+
+## D024 — `RadiusConfigError` escaped `except JzRadiusError` (plan §Rev4 A5)
+
+The GPU validation driver crashed on the failure-contract probe rather than
+reporting it: after catching `WorkQueueOverflow` it re-raised into a bare
+`except JzRadiusError` for the bins-beyond-`r_max` case, and the process died.
+Cause: `RadiusConfigError` inherited only from `ValueError`, while every other
+package error inherits from `JzRadiusError(RuntimeError)` -- so the documented
+"catch the package base class" pattern silently missed all configuration
+failures, including the ones this revision added (traced-vs-eager contract, hard
+edges beyond `r_max`).
+
+Decision: `class RadiusConfigError(JzRadiusError, ValueError)`. `except
+JzRadiusError` now covers configuration errors, and existing `except ValueError`
+call sites and tests keep working (verified: both `issubclass` checks hold, and
+the CPU suite is unchanged at 387 collected / 363 passed / 24 skipped).
+Classification: API.
+
+## D025 — Childless internal nodes silently dropped pairs on *both* backends (plan §Rev4 G1, §10)
+
+The last GPU failure looked like a capacity problem, because the shape of the
+error resembled D021/D022: in `test_plane_parity.py::test_dense_radius_needs_the_retry_and_stays_exact`
+the traversal reported `status = 0` (clean) yet its hard counts covered only
+
+```
+bin 0: 3916 / 4846    bin 1: 20914 / 32748    bin 2: 47589 / 90138
+```
+
+i.e. exact pair counting was violated with **no overflow flag anywhere**. The
+coverage getting worse with bin index is the signature: coarse nodes own the
+wide separations, so losing a coarse node loses its far pairs first.
+
+Root cause is in the node-normalisation step, and it was present in *both*
+implementations, so the CPU mirror could never have caught it -- the shared
+`plan_pair` decision was fine, the data feeding it was not:
+
+```
+structure_kernel / TraverseCpu:   left[k] = leaf ? -1 : c0;
+                                  right[k] = leaf ? -1 : c1;
+```
+
+`leaf` is true only for plane 0. A plane > 0 node whose split range is empty
+(`n2n[p][i] == n2n[p][i+1]`, which jztree emits for nodes that own no children at
+that level) therefore gets `left >= 0` -- "internal" -- with `right == left`.
+`plan_pair` then chooses an expansion, `refine_counts` reports
+`n_child = 0`, and the frontier pair is dropped. Nothing is flagged: the walk
+completes, `n_work` is consistent with the rectangles it made, and every particle
+under that node is simply absent from the histogram.
+
+Fix (same rule in both backends, so they cannot drift):
+
+* `structure_kernel` / the CPU mirror normalise a childless node to a leaf
+  (`as_leaf = leaf || c1 <= c0`). Emitting its particle range as a rectangle is
+  exact -- the per-pair distance test in the histogram kernels does the filtering;
+  a range larger than `max_leaf_size` just takes the kernels' global-memory path.
+* that makes the box passes wrong unless they follow: `leaf_boxes_kernel` now
+  boxes **every** `left < 0` node from its particles (not just plane 0), and
+  `internal_boxes_kernel` skips `left < 0` nodes. Without this second half the
+  union would have been computed from `clo[3 * -1]` -- an out-of-bounds read.
+* `finalize_meta_kernel` additionally reports status word 4 if the fixed kernel
+  launch budget (`2 * nlevels + 1`) ends with pairs still on the frontier, so a
+  truncated walk can no longer present itself as a clean run (D016's principle,
+  applied to the step budget rather than the buffer size). The eager wrapper
+  raises on it.
+
+Proof that the regression test is not vacuous: with the fix reverted in the CPU
+mirror and everything else unchanged,
+`test_childless_internal_node_counts_as_leaf` fails with
+`ACTUAL [28, 0, 0]` vs `DESIRED [56, 64, 0]` -- the childless node's 8 particles
+lose all 28 of their internal pairs and all 64 cross-cluster pairs. With the fix
+the same test passes, and the full CPU suite is 388 collected / 364 passed /
+24 skipped / 0 failed.
+
+This is the class of bug Rev 4 exists to make impossible: it is silent, it is a
+correctness failure rather than a performance one, and no oracle that only checks
+*self-consistency* (counts against the same traversal, gradients against the same
+pair set) could detect it -- only an independent exact counter could.
+
+**Correction (same day, after re-running with the fix built).** The GPU
+under-count above was *not* caused by this mechanism. With the fixed artifact in
+place the numbers were byte-identical, and the real cause was in the new test's
+own oracle: `_hard_from_work` skipped pairs by **input** index (`idz[i] >=
+idz[j]`) while the walk canonicalizes in **sorted** index space (`i >= j`); the
+D010 input-index rule only chooses which weight slot a pair uses, it does not
+change which pairs are enumerated. Filtering by input index discards about half
+of each rectangle, and because close pairs correlate more strongly with sorted
+neighbourhood than far pairs do, the loss looked density-dependent (0.81 / 0.64 /
+0.53) -- an artifact of the test, not the traversal. With the oracle fixed, the
+same comparison on the CPU mirror reproduces brute force exactly
+(`[4669, 33070, 89219]`, 100% coverage).
+
+The D025 defect itself is real and remains fixed: the counterfactual (revert
+`as_leaf` in the CPU mirror, everything else unchanged) turns
+`test_childless_internal_node_counts_as_leaf` from green to
+`ACTUAL [28, 0, 0]` vs `DESIRED [56, 64, 0]`. It is simply *not* what the GPU
+dense failure was, and the two must not be conflated. The GPU oracle tier passing
+42/42 at the same `r_max / L = 0.3` (`logs/v2e/slow.log`) is the independent
+evidence that the dense CUDA path counts exactly.
+Classification: CORRECTNESS (silent data loss) -- for the childless-node case;
+the GPU symptom was TEST_BUG.

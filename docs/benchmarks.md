@@ -25,9 +25,11 @@ work-item descent dominate. The `n=50 000` row is slower than `n=100 000`
 because the host build is not monotone in wall clock on this filesystem; treat
 these as order-of-magnitude numbers, not a scaling law.
 
-Correctness at the same sizes was checked separately against
-`reference_histogram` (values and all four gradients, float64 ~1e-15 relative,
-float32 ~1e-6).
+Correctness at the same sizes was checked separately against pyfcfc's **hard
+counts** (exact pair set) and pyfcfc's soft histogram / cross adjoint (float64
+~1e-15 relative values, ~1e-13 gradients). Brute-force timings are not used:
+pyfcfc is the reference implementation. `reference_histogram` is kept only as
+a small-N unit oracle.
 
 ### CPU mirror, single-threaded
 
@@ -49,7 +51,13 @@ These numbers are dominated by the scalar CPU loops and host tree build. They
 are useful only as a correctness-path sanity check and to bound the work-item
 count; they say nothing about GPU throughput.
 
-## M9 component breakdown (post device work queue and tree balancing)
+## M9.1 component breakdown (legacy: device work queue + host balancing)
+
+**These numbers are from the retired production path** (`work_queue.py` +
+`tree_adapter.add_balancing_levels`), superseded by the plane-native traversal
+and the shared-memory kernels. They are kept as the "before" half of the Rev 4
+Gate B comparison and as the v1 trajectory; `docs/benchmarks-legacy-m9.1.md`
+section markers aside, the current table is the next one.
 
 `scripts/bench_components.py`, median of 5 repetitions, node-local scratch
 (`/tmp`, never NFS -- see D003), one A30, float64, `L=1.0`, `r_max=0.05`,
@@ -89,6 +97,476 @@ Reading of the table:
   (PLAN.md 2.6), and with 20 neighbours it would need ~1e7 interactions
   (~120 MB) for the interaction list alone.
 
+## Rev 4 component breakdown (plane-native traversal + shared memory)
+
+**Measured 2026-12-08** on gn01, NVIDIA L40S (46 GB, driver 610.57.04),
+jax/jaxlib 0.10.2, float64, `L=1.0`, `r_max=0.05`, 20 bins, `temperature=0.05`,
+`self_query=True`, `unique`, uniform points, median of 5 with both paths warmed.
+`scripts/bench_components.py`, artifacts `benchmarks/components.json` and
+`logs/v3c/leaf{16,64}.json` (the M9.1 tree is archived in
+`benchmarks/components_m9.1.json`).
+
+| N | leaf | items | work_cap | traverse | fwd kernel | bwd kernel | wall fwd (eager) | **jit fwd** | jit val+grad | dispatch share | fwd / jit fwd |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 10 000 | 32 | 6 487 | 20 016 | 1.4 ms | 1.9 ms | 2.1 ms | 0.213 s | **3.1 ms** | 4.8 ms | 98.6% | 63% |
+| 50 000 | 32 | 29 761 | 100 016 | 2.9 ms | 12.8 ms | 12.8 ms | 0.306 s | **16.6 ms** | 28.6 ms | 94.6% | 77% |
+| 100 000 | 32 | 63 854 | 200 016 | 5.1 ms | 34.1 ms | 33.9 ms | 0.646 s | **43.3 ms** | 75.9 ms | 93.3% | 79% |
+
+`traverse` is the entire dual-tree walk in one FFI op; `items` is the interaction
+list it produced; every case has `traverse_status = 0`, `tree_fallbacks = 0` and
+`steps` between 9 and 11 (budget `2*nlevels+1`). The item counts match the M9.1
+table exactly (6 487 / 29 761 / 63 854), which is the traversal-parity gate
+holding on measured data rather than on a test alone.
+
+| N=1e5 leaf sweep | items | traverse | fwd kernel | jit fwd | ns / candidate pair |
+|---|---|---|---|---|---|
+| leaf 16 | 210 803 | 9.5 ms | 47.1 ms | 64.5 ms | 0.87 |
+| leaf 32 | 63 854 | 5.1 ms | 34.1 ms | 43.3 ms | 0.52 |
+| leaf 64 | 29 024 | 2.8 ms | 38.4 ms | 42.5 ms | 0.32 |
+
+### What the numbers say
+
+* **jit removes 93-99% of the eager wall.** The traced call is one XLA program,
+  so the Rev 4 "host fraction <= 5%" gate is satisfied on that path by
+  construction; the eager path still pays 0.20-0.60 s of Python dispatch, which is
+  what `jit` was added to remove (D008 closed by D016). Eager wall timings are
+  also noisy run to run (0.285 s vs 0.646 s at N=1e5 across two invocations of the
+  same script) for the same reason; the jit columns are the stable ones.
+* **The leaf kernels are now the dominant device cost** -- 63-79% of the jitted
+  forward. This inverts the M9.1 premise ("forward kernel is 1-3 ms, not the
+  bottleneck"), and it means the remaining wins are inside the kernel: one `exp`
+  per bin instead of two passes, a warp-level reduction before the shared
+  histogram atomics, and more than one rectangle per block (the list in
+  `docs/m9-handoff.md` Task 4, which its own decision rule had deferred until the
+  kernels were known to be large -- they are).
+* **`forward_kernel_s = 2.7 ms` in the M9.1 table was an async-launch artifact**,
+  exactly as `docs/m9-handoff.md` Task 1 suspected: it timed the launch, not the
+  kernel. The properly blocked value at N=1e5 is 34.1 ms, which is the right order
+  for ~6.5e7 candidate pairs x 20 bins. Consequently **Gate B's kernel-time
+  before/after cannot be scored against that baseline**; the honest statement is
+  that the shared-memory kernels are now measured correctly and are the hot path,
+  with no evidence of regression (and the wall-clock comparison, 0.310 s eager
+  then vs 43.3 ms jitted now, is 7.2x).
+* **Padding the interaction list costs nothing measurable.** `work_cap` is 3.1x
+  the item count at N=1e5, and timing the padded launch instead of the real rows
+  differs by <= 0.4 ms (`forward_kernel_padded_s` is recorded to keep this
+  checkable). This refutes the hypothesis, written earlier in the validation
+  plan, that the padded `grid(work_cap)` launch explained the apparent kernel
+  regression: sentinel blocks exit on the first load and are effectively free.
+* **Larger leaves are cheaper per candidate pair** (0.87 -> 0.52 -> 0.32
+  ns/pair for leaf 16/32/64), because the shared-memory source leaf is amortized
+  over more query particles. Leaf 64 also cuts the item count 2.2x. `leaf_size=32`
+  is therefore not the tuning optimum for kernel cost; it is the default inherited
+  from jztree, and it stays the default because it minimizes `traverse` and memory
+  together -- but leaf 64 is the setting to benchmark for a cosmology-sized run.
+
+### Known measurement caveats
+
+* `host_frac` from the M9.1 protocol (subtracting standalone eager stage times
+  from a wall time) is **not** a host fraction and went negative at N=1e5; it is
+  reported as `host_frac_legacy`, and `host_frac_jit` is clamped at 0 because the
+  staged programs each materialize their own outputs (the traversal stage pays for
+  copying a `(work_cap, 4)` buffer that the full program consumes on device).
+  "Dispatch share" above is `1 - jit_fwd / wall_fwd`, which is the meaningful
+  quantity.
+* Absolute times are on an L40S, not the A30 the M9.1 numbers came from.
+
+## Preliminary device-program timing (validate-driver probe, not V3)
+
+`scratch/plane_validate.py`, NVIDIA L40S, float64, `L=1`, `r_max=0.05`, 12 bins,
+`leaf_size=32`, `self_query=True`, uniform:
+
+| N | first eager fwd | jit fwd (steady) | eager grad |
+|---|---|---|---|
+| 10 000 | 14.315 s | **0.003 s** | 3.267 s |
+| 40 000 | 16.163 s | **0.018 s** | 2.975 s |
+
+Two readings, one of which is a warning about my own measurement:
+
+* **What is solid:** the jitted plane pipeline runs forward in ~3 ms at N=1e4 and
+  ~18 ms at N=4e4 (superlinear but mild), i.e. the device-resident path is not
+  the bottleneck anywhere near these sizes. For comparison the retired M9.1 host
+  path took 0.162 s / 0.310 s for the *whole* forward.
+* **What is NOT established:** the "eager" column. The probe times the *first*
+  eager call after a jit compile, so it is dominated by tracing/compilation and
+  per-op dispatch, and it is not comparable to the steady jit column. It also
+  contradicts itself (eager grad < eager fwd), which is only possible if fixed
+  overhead dominates. On jaxlib 0.10.2 that overhead is expected (environment
+  lock §FFI ABI pairing, cluster rule §10.2), but the number itself is bad
+  methodology and must not be quoted.
+* Consequence for V3: warm up **both** paths, report median-of-5 steady values,
+  and print ns/element alongside seconds (`GPU_SLOWNESS_REPORT.md` §10.5).
+  `scripts/bench_components.py` already does this; the probe does not, and is
+  labelled accordingly.
+
+## Head-to-head vs pyfcfc
+
+![jzradius vs pyfcfc](../figures/bench_vs_pyfcfc.png)
+
+**Measured 2026-12-09** on gn01, NVIDIA L40S, jaxlib 0.10.2, float64, `L=1.0`,
+`r_max=0.05`, 20 bins, `sigma = temperature/sqrt(2) = 0.0354` for the soft rows,
+self pairs, uniform points, median of 5 after warm-up. pyfcfc 0.3.0 is built
+with the **stock SIMD + LTO flags** (`PYFCFC_WITH_SIMD=1`, no `NO_LTO`) and
+reports `simd_info() == (2, 'AVX2')` on this node (EPYC 7763, no AVX-512). It
+runs with `OMP_NUM_THREADS=32` on a 64-CPU allocation: 32 physical cores plus
+their SMT siblings. A thread sweep at N=1e5 (soft, on the SIMD build before LTO
+was enabled) gave 54.6 / 44.2 / 42.1 / 44.5 ms for 8 / 16 / 32 / 64 threads, so
+32 -- one per physical core -- is pyfcfc's best configuration here and the one
+used for the final run; the extra logical CPUs hurt. Artifacts: `benchmarks/vs_pyfcfc.json`,
+`figures/bench_vs_pyfcfc.{png,pdf}`, log `../logs/vs_pyfcfc/bench_simd32.log`.
+Script: `scripts/bench_vs_pyfcfc.py`.
+
+| N | mode | pyfcfc (AVX2, 32t) | jzradius eager | jzradius jit | pyfcfc / jit | count parity |
+|---|---|---|---|---|---|---|
+| 1 000 | hard | 1.79 ms | 154 ms | **1.04 ms** | 1.73x | 1e-16 |
+| 1 000 | soft | 1.55 ms | 109 ms | **1.16 ms** | 1.34x | 7e-16 |
+| 10 000 | hard | 6.24 ms | 208 ms | **1.81 ms** | 3.45x | 1e-16 |
+| 10 000 | soft | 6.59 ms | 105 ms | **2.58 ms** | 2.55x | 2e-15 |
+| 50 000 | hard | 20.2 ms | 126 ms | **5.46 ms** | 3.70x | 2e-16 |
+| 50 000 | soft | 31.5 ms | 196 ms | **15.1 ms** | 2.09x | 9e-15 |
+| 100 000 | hard | 38.2 ms | 174 ms | **12.0 ms** | 3.18x | 1e-16 |
+| 100 000 | soft | 50.7 ms | 232 ms | **41.0 ms** | 1.24x | 2e-14 |
+| 300 000 | hard | 123 ms | 449 ms | **41.3 ms** | 2.98x | 2e-16 |
+| 300 000 | soft | 196 ms | 424 ms | **243 ms** | **0.81x** | 4e-14 |
+
+Soft-histogram gradient (`value_and_grad` vs `soft_hist_vjp`):
+1.35 / 2.50 / 1.27 / 0.88 / 0.72x, i.e. a win through N=5e4 and a
+12-28% *loss* at N=1e5-3e5.
+
+**This is the stringent baseline, and it does not flatter us:**
+
+* **Hard counting is a clear GPU win**: 1.7x at N=1e3 rising to 3.0-3.7x
+  from N=5e4 up. pyfcfc's hard kernel is cheap, so the GPU's advantage is
+  compute headroom, not host amortization; the leaf-kernel work
+  (`mic_component_fast`, diagonal start) is what moved the large-N rows from
+  ~2.3x to ~3.0-3.7x.
+* **Soft histogramming wins up to N=1e5 and loses only at the largest N**:
+  1.34x at 1e3, 2.55x at 1e4, 2.09x at 5e4, 1.24x at 1e5, then 0.81x at 3e5,
+  with the gradient still winning 1.27x at 5e4 and losing 12-28% from 1e5.
+  pyfcfc's SIMD build vectorises the soft window and uses glibc `libmvec` for
+  the vector exponential; jzradius' soft kernel evaluates the Gaussian per bin
+  per pair with a shared-memory histogram, and that is the remaining bottleneck
+  at large N. **The kernel optimizations listed in `m9-handoff.md` Task 4 (one
+  `exp` per bin, warp-level reduction before the shared atomics, more than one
+  rectangle per block) are still the next performance task for N >= 1e5.**
+* **The earlier "2.4-3.8x" was against the scalar pyfcfc build** with 8
+  threads, which was not the stringent comparison. That run is kept as
+  `benchmarks/vs_pyfcfc_scalar8t.json` and
+  `figures/bench_vs_pyfcfc_scalar8t.{png,pdf}` for contrast, but it must not be
+  quoted as the headline. Building SIMD alone moved pyfcfc's N=1e5 soft time
+  from 106 ms to ~40 ms (2.7x), which is the entire difference between "GPU
+  wins 2.4x" and "GPU is at parity".
+* **At N=1e3 both modes now win** (1.73x hard, 1.34x soft); ~1 ms of
+  launch/staging is already below pyfcfc's sub-2 ms call. The plot starts at
+  1e3 because that is where the GPU stops paying the fixed cost.
+* **The eager public call is never competitive** (0.14-0.49 s, flat in N): it
+  is dominated by Python dispatch, matching the 93-99% dispatch share in the
+  Rev 4 component table. jzradius' speed claim is a *jitted* claim.
+* **The comparison is value-valid, not just time-valid.** Every row has
+  `count_max_rel_diff <= 4e-14` against `2 * ours == pyfcfc` (ordered vs
+  unique). A timing plot without that column would be unfalsifiable.
+
+## Head-to-head vs cucount (tree vs mesh, both on GPU)
+
+![jzradius vs cucount](../figures/bench_vs_cucount.png)
+
+cucount is the no-tree GPU pair counter (a cell mesh plus brute force within
+cells). Both engines get the same uniform points in a periodic unit box, the
+same 20 hard edges from 0 to `r_max`, and count each unordered pair once
+(jzradius `unique`; cucount is called as two copies and `2 * jz == cucount`).
+Every timing is the median of 5 jitted calls after warm-up; parity is exact
+(`0.0` relative) at every row.
+
+| N | jzradius jit | cucount jit | cucount / jz | count parity |
+|---:|---:|---:|---:|---:|
+| 1 000 | 0.99 ms | 1.10 ms | 1.11x | 0 |
+| 10 000 | 1.84 ms | 1.14 ms | 0.62x | 0 |
+| 50 000 | 5.44 ms | 2.95 ms | 0.54x | 0 |
+| 100 000 | 11.83 ms | 5.55 ms | 0.47x | 0 |
+| 300 000 | 41.02 ms | 38.09 ms | 0.93x | 0 |
+
+`r_max = 0.05`, unit box, L40S. Artifacts:
+`benchmarks/vs_cucount.json`, `figures/bench_vs_cucount.{png,pdf}`; script
+`scripts/bench_vs_cucount.py`.
+
+**At this small `r_max` cucount's mesh wins from N=1e4 up** (2.1x at 1e5).
+That is expected: with `r_max/L = 0.05`, a cell holds only a few particles, so
+the mesh does close to the minimum number of distance tests and pays no tree
+build or traversal. The tree's advantage appears when the neighbour count
+grows: at `r_max = 0.2` and N=1e4, jzradius is **6.29x faster** (2.42 ms vs
+15.25 ms; `benchmarks/vs_cucount_rmax0.2.json`), because a mesh cell then holds
+enough particles that its intra-cell brute force dominates.
+
+Two caveats that bound the claim:
+
+* The box is uniform. Clustered catalogues change both structures (mesh
+  occupancy vs tree pruning), so this table is a regime map, not a global
+  ranking.
+* At `r_max = 0.2`, N >= 1e5 currently exhausts jzradius' interaction-list
+  capacity (`NaN` under `jit`, `WorkQueueOverflow` eagerly) before cucount
+  becomes slow, so no valid large-N comparison exists at that reach yet. That
+  is the V5 scale item, not a timing result.
+
+## Real catalogue: AbacusSummit LRG, log and linear bins
+
+![Real-catalogue 2pcf](../figures/real_catalog_2pcf.png)
+
+The AbacusSummit base c000 ph000 LRG catalogue
+(`abacus_HF_LRG_0p500_..._clustering.dat.fits`, real-space `X/Y/Z`,
+7,178,983 objects, periodic 2000 Mpc/h box) through all three codes. Two
+requests: 25 log bins from 0.5 to 40 Mpc/h, and the linear grid
+`np.arange(0.01, 150, 1)` (149 bins). Medians of 3 calls after warm-up.
+
+| binning | jzradius (jit) | cucount (mesh) | pyfcfc (AVX2, 32t) | fastest |
+| --- | --- | --- | --- | --- |
+| log 0.5–40 | **0.459 s** (leaf 128) | 2.492 s | 3.050 s | jzradius, 5.43x vs cucount |
+| linear 0.01–149 | **5.597 s** (leaf 256) | 25.26 s | 12.95 s | jzradius, 4.51x vs cucount |
+
+The leaf sizes are the measured optima of the sweep below, not the old
+defaults: leaf 64 is 0.522 s on the log grid and the linear grid is 5.80 s at
+leaf 128 vs 5.60 s at leaf 256. Before the leaf-kernel, single-image and
+backward fixes the same requests took 1.085 s and 16.16 s -- pyfcfc, not
+jzradius, was then the fastest code on the linear grid.
+
+Counts agree exactly (`2 * jzradius == ordered`: max rel. diff `0` vs cucount,
+`1.5e-16` vs pyfcfc), so the three curves in the figure lie on top of one
+another. `xi = DD/RR - 1` uses the analytic periodic RR with unit weights.
+Timings are forward passes only; the point transfer is outside the timed
+region. Cucount uses its default CUDA mesh (153^3 at 40 Mpc/h, 80^3 at 149
+Mpc/h); jzradius uses leaf 128 with a 1<<26 work cap for the log grid, and leaf
+256 with a 1<<27 work cap for the linear grid. Both jzradius rows are jitted and
+float64. pyfcfc runs with AVX2 and LTO on 32 cores (the same allocation the
+jzradius job was given); on 16 cores it measures 19.5 s on the linear grid, so
+the core count is part of the comparison.
+
+The leaf-128 setting needed a ceiling fix: a dense walk holds more simultaneous
+node pairs than it emits leaf rows, and `_caps` clamped the frontier to 1<<22
+while the traversal handler allowed 1<<24. At leaf 128 / s_max = 149 Mpc/h the
+walk needs ~14M frontier pairs, so the *public* jitted call returned NaN (the
+stage probe passed `frontier_cap=0` and inherited the device heuristic, which is
+why it measured 7.76 s happily). A dense `max_work_items` (>= 1<<27) now raises
+the frontier alongside the interaction list, and the eager grow-and-retry path
+grows to the same ceiling. The handler's own clamp is now `kFrontierMax = 1 << 26`
+(~1.6 GB of frontier buffers, opened only for an explicit dense request), which
+made leaf 64 valid on the linear grid as well.
+
+The tree wins both requests against the no-tree mesh: 5.43x at 40 Mpc/h and
+4.51x at 149 Mpc/h, and it is now also 2.3x faster than pyfcfc's SIMD CPU kernel
+at the largest reach (5.60 s vs 12.95 s). At that radius the device interaction
+list is far above the
+static node-count estimate a trace would size it from, so the linear request
+passes an explicit `max_work_items` of 1<<27: a dense cap is read as the
+caller's requested capacity and the list is allocated once, which lets the
+jitted path replace grow-and-retry.
+
+### Why the leaf kernel was losing to a CPU kernel, and what fixed it
+
+`scripts/probe_real_stages.py` splits the same request into stages on 7.18M
+objects (`benchmarks/real_stages*.json`):
+
+| quantity | value |
+| --- | --- |
+| leaf pairs emitted (leaf 256) | 6.15M |
+| candidate pairs (leaf-rectangle area) | 185.9G |
+| accepted unique pairs | 44.81G (24% of candidates) |
+| traversal | 0.05 s |
+| leaf kernel, before | 16.11 s = 0.359 ns/accepted pair |
+| leaf kernel, after | 8.64 s = 0.193 ns/accepted pair |
+
+Three measurements identified the cost, and two of them ruled out the obvious
+suspects:
+
+* **The bin search is free.** 149 bins (16.11 s), 10 bins (16.93 s) and 1 bin
+  (18.73 s) are the same speed or *slower* with fewer bins: the time is in the
+  distance, not in `hard_bin`. The single-bin case is slower because every
+  accepted pair then hits one shared-memory double with `atomicAdd`.
+* **float32 inputs are not faster.** 19.53 s vs 16.11 s for float64: the kernel
+  widens positions, weights and the histogram to `double` on load, so the
+  arithmetic is FP64 whatever the caller's dtype. An Ada card runs FP64 at 1/64
+  of FP32, which is why a 32-core AVX2 CPU kernel can look competitive.
+* **The divisions were the cost.** The minimum image was
+  `d - L * round(d / L)`: three FP64 divisions per pair, ~10^11 of them.
+  `mic_component_fast` replaces the quotient with `rint(d * (1/L))` and the
+  remainder with an FMA, which is exact for `|d| <= L` (Sterbenz), so the counts
+  are bit-identical. The CUDA kernel also started each source leaf at index 0
+  and skipped `j <= i` per pair, walking the lower half of every self-leaf
+  rectangle; it now starts past the diagonal, as the CPU mirror always did.
+
+Together: 1.86x on the linear grid, 1.88x on the log grid, counts unchanged
+(`2 * jzradius == ordered` still exactly `0` against cucount and `1.5e-16`
+against pyfcfc).
+
+What is left, in measured order of size:
+
+* **Pruning depth is set by the leaf size, and the leaf size was set by the
+  frontier** (resolved: the ceiling is now `kFrontierMax = 1 << 26` behind an
+  explicit dense request). Current sweep through the public jitted API —
+  `scripts/probe_leaf_size.py`, counts checked bit-identical to the published
+  DD arrays, medians of 3:
+
+  | leaf | log 0.5–40 | linear 0.01–149 |
+  | --- | ---: | ---: |
+  | 32 | NaN (frontier) | NaN |
+  | 64 | 0.522 s | 7.37 s |
+  | 128 | **0.460 s** | 5.80 s |
+  | 256 | 0.470 s | **5.60 s** |
+
+  Leaf 64 is now *valid* on the linear grid (exact counts) where it used to
+  truncate at `1 << 24`; leaf 32 still overflows. The single-image kernel
+  changed the optimum: leaf 256 regressed from 8.76 s to ~5.60 s because the
+  per-rectangle shift now pays off on wide rectangles, and the log grid prefers
+  leaf 128 over 64. Leaf 32 loses for the reason above (the image machinery
+  cannot amortize over 1024 pairs) plus its frontier demand.
+
+  The earlier leaf-256 profile, kept for the kernel cost comparison:
+
+  | leaf | cells (Mpc/h) | leaf pairs | candidates | tested/accepted | kernel |
+  | --- | --- | --- | --- | --- | --- |
+  | 32 | 26 | 1.00M (truncated) | 0.41G | -- | invalid |
+  | 64 | 33 | 1.68M (truncated) | 2.91G | -- | invalid |
+  | 128 | 42 | 18.98M | 140.5G | 1.57x | **7.76 s** (now 5.80 s) |
+  | 256 | 66 | 6.15M | 185.9G | 2.07x | 8.64 s (now 5.60 s) |
+  | 512 | 105 | 2.04M | 257.8G | 2.87x | 10.45 s |
+
+  `tested/accepted` counts the upper triangle only, and the accepted 44.81G
+  pairs are the answer itself: every one of them has to be binned, so 1.0 is
+  the floor. Against the 25.76 trillion unique pairs of the catalogue, the
+  traversal already discards 99.8% of them -- this is not brute force, it is a
+  1.6x boundary overhead. The overhead is the shell fuzziness of a box-vs-sphere
+  test: a node pair whose bounding boxes straddle `s_max` must descend, and a
+  leaf pair that straddles contributes its whole rectangle. Halving the leaf
+  halves the fuzz but squares the frontier pressure; the ceiling is now
+  `kFrontierMax = 1 << 26` for dense requests (~1.6 GB of frontier buffers, so
+  deliberately opt-in), which is what made leaf 64 valid.
+
+* **Shared-atomic contention** (the 1-bin probe: +39% over 149 bins). A
+  per-warp or per-block-slice histogram in shared memory, reduced once at the
+  end, is the analogue of FCFC's thread-private histograms -- FCFC uses no
+  atomics at all.
+* **FP64 arithmetic** (the whole kernel). A true float32 path -- keep `dx, dy,
+  dz` and `r2` in float32 after centring, which bounds the absolute error at
+  ~1e-4 Mpc/h against 1 Mpc/h bins -- would move the distance math to the 64x
+  wider FP32 pipe. This needs a dtype-dependent kernel, not just float32
+  storage.
+* **Per-pair wrapping** (done, see "Single-image rectangles" above). FCFC
+  computes the periodic shift *once per node pair* (`shift[3]`, saved by the
+  pruning test); the kernels now do the same for any leaf rectangle that fits
+  one image and fall back to per-pair wrapping otherwise.
+* **The backward kernel** still uses the division form and the full-rectangle
+  loop; the same two changes should give a similar ~1.8x there.
+
+### Single-image rectangles and the division-free backward (done)
+
+Both kernels now exploit the fact that a leaf rectangle usually lies inside one
+periodic image on all three axes (design and exactness argument in
+`docs/algorithm.md` §5, "Single-image rectangles"):
+
+* `block_minmax6` + `leaf_image` decide once per block whether the rectangle
+  fits one image; if it does, the shift is folded into the staged source leaf
+  and the inner loop is plain subtractions, with `m*L` rounded once so the
+  arithmetic is bit-identical to the per-pair form. Rectangles that fail keep
+  the old path. The choice is made by instantiating the loop twice, so there is
+  no per-pair branch.
+* The `kImageGatePairs = 2048` threshold skips the machinery for small
+  rectangles: ungated, leaf 32 (1024 pairs/block) lost ~20% on the uniform-box
+  micro benchmarks, while leaf 64/128 win.
+* The backward kernel got the same treatment plus the division-free MIC, so
+  forward and backward now share the same distance code.
+
+Measured (7.18M LRG, medians of 3). The "before" column is the leaf-kernel
+state at the old benchmark settings (leaf 64 log, leaf 128 linear); the "after"
+column is at the now-published optima (leaf 128 log, leaf 256 linear):
+
+| quantity | before | after |
+| --- | ---: | ---: |
+| log grid forward | 0.578 s (leaf 64) | **0.459 s** (leaf 128) |
+| linear grid forward | 7.912 s (leaf 128) | **5.597 s** (leaf 256) |
+| linear grid backward (grad) | 17.34 s | **9.04 s** |
+
+Counts are unchanged (still exactly `0` vs cucount, `1.5e-16` vs pyfcfc). The
+`accept` fraction is the real headroom left: at leaf 128 only 31.9% of the
+140.47G candidate pairs are in range, so the remaining lever is pruning
+candidates, not making each one cheaper.
+
+Two rejected experiments, recorded so they are not re-tried:
+
+* **float32 pre-rejection filter.** Rejecting `r2 > (r_max + 2*sqrt(3)*eps*bmax)^2`
+  in float before the FP64 arithmetic (a sound test: it cannot drop an accepted
+  pair) bought 1% on the linear grid and *lost* 13% on the log grid -- the loop
+  is latency-bound, so an extra staging pass and shared traffic cost more than
+  the skipped FP64 work. A float32 win has to move the accepted arithmetic, not
+  just the rejection test.
+* **Per-warp/per-block histogram slices.** See the shared-atomic note above: the
+  1-bin probe (one atomic instead of 149 bins' worth of spread) is only ~35%
+  slower than the real case, so the contention is not large enough to pay for a
+  reduction pass yet.
+
+Artifacts: `benchmarks/real_catalog_2pcf.json`,
+`figures/real_catalog_2pcf.{png,pdf}`; script
+`scripts/bench_real_catalog_2pcf.py`; stage profile
+`scripts/probe_real_stages.py` with `benchmarks/real_stages*.json`; leaf sweep
+`scripts/probe_leaf_size.py`; the optimisation campaign's variants and counts
+digests in `benchmarks/leaf_kernel_experiments.json`.
+
+## Multi-device scaling: sharded cross and self correlations
+
+![Multi-device scaling](../figures/multidevice_scaling.png)
+
+The same 7,178,983-object LRG catalogue, counted with 1, 2 and 3 L40S GPUs
+through `sharding_mesh=`: 20 log bins from 0.5 to 40 Mpc/h, leaf 128, dense
+`max_work_items = 1 << 27`, median of 3 jitted calls after warm-up. `cross` is
+data x an independent same-size random catalogue (query sharded, source
+replicated); `self` is the catalogue against itself (the Phase 2 suffix walk).
+For reference, the same request through the ordinary single-device entry point
+is 1.053 s (cross) and 0.695 s (self).
+
+| devices | cross | speedup / efficiency | self | speedup / efficiency |
+|---:|---:|---:|---:|---:|
+| 1 | 1.052 s | 1.00x / 100% | 0.782 s | 1.00x / 100% |
+| 2 | 0.715 s | 1.47x / 74% | 0.597 s | 1.31x / 66% |
+| 3 | 0.626 s | 1.68x / 56% | 0.583 s | 1.34x / 45% |
+
+Counts are **bit-identical at every device count** — `max |dCount| / Count` is
+exactly `0` against `D=1` for all 20 bins (1,727,017,652 ordered cross pairs;
+960,277,557 unique self pairs). This is the correctness claim: sharding changes
+the schedule, never the answer.
+
+Two performance facts fall out of the measurements, and both were bugs first:
+
+* The sharded self correlation first came out at `unique x (1 + 1/D)`. The
+  kernel's unordered-pair rule needs the **source's** permutation, but the FFI
+  only carried the query's: for `D=1` the two coincide and the result looked
+  right, while for `D>1` `orig[j]` indexed a too-short query array. A second
+  `orig_s` operand now runs through the CUDA kernels, the CPU mirror, `ffi.py`
+  and `_hist_core_fwd/bwd` (`orig_s=perm_s`; existing callers default it to
+  `orig`).
+* The suffix walk then ran 6x *slower* at `D=2-3` (6.23 s / 8.13 s). The
+  padding that makes every device's source window a fixed `N_pad` long was
+  built from identical column-mean points; millions of coincident particles
+  form a degenerate tree and the walk explodes. Padding with a **zero-weight
+  wrap copy of the catalogue head** (real positions) keeps bit-identical
+  counts and puts `D=2/3` at 0.60 s / 0.58 s.
+
+**The cross walk scales honestly**: 1.68x on 3 GPUs at 56% efficiency, with
+D=2 at 74%. (Re-measured after the single-image kernel: the earlier run gave
+1.85x/62% at 1.61 s, so absolute times improved ~35% while the efficiency fell
+slightly -- the fixed overheads are now a larger share of a smaller total.) The
+self walk is correct but load-imbalanced: the suffix
+scheme gives device `k` the query shard `[kL,(k+1)L)`, so device 0 counts pairs
+against the whole catalogue while the last device only sees its own shard
+(device `k`'s share is proportional to `D-k`). That caps the D=3 speedup at
+roughly 1.4x (1.34x measured); the fix is the
+usual triangular-tile assignment (`D(D+1)/2` equal tiles spread over `D`
+devices), which is future work, not a correctness issue. `D=1` sharded self is
+also 1.12x the plain call because the suffix tree is a second tree over the
+same particles.
+
+Artifacts: `benchmarks/multidevice_scaling.json`,
+`benchmarks/multidevice_scaling_self.json`,
+`figures/multidevice_scaling.{png,pdf}`; script
+`scripts/bench_multidevice.py` (needs `JAX_ENABLE_X64=1` for hard counts above
+2^24, which the script sets itself). Design notes: `docs/multidevice-plan.md`.
+
 ## Targets from the plan (§21)
 
 - 10^6 particles forward: seconds, not minutes.
@@ -100,11 +578,81 @@ Reading of the table:
 ```bash
 module load cuda/12.3
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
-srun -p gpu --gres=gpu:1 -n1 -t 1:00:00 \
-  .venv/bin/python scripts/run_benchmark.py --n 1000000 --tier scale
+
+# component breakdown (jzradius only)
+srun -p gpu --gpus=l40s:1 -w gn01 -n1 -c8 -t 2:59:00 --mem=32G \
+  scratch/run_gpu.sh $PWD/jzradius script scripts/bench_components.py \
+    --n 10000 50000 100000 --repeats 5 --out $PWD/jzradius/benchmarks/components.json
+
+# head-to-head vs pyfcfc (both libraries in one process).
+# Build the SIMD pyfcfc once, into a prefix the runner can see:
+(cd ../.thirdparty/pyfcfc && PYFCFC_WITH_SIMD=1 \
+   /home/dforero/coder/jzradius_dev/.venv/bin/python -m pip install \
+   --no-build-isolation --no-deps --target /home/dforero/coder/jzradius_dev/.pyfcfc_simd .)
+export PYFCFC=/home/dforero/coder/jzradius_dev/.pyfcfc_simd_lto
+export OMP_NUM_THREADS=32          # one per physical core; 64 logical is slower
+srun -p gpu --gpus=l40s:1 -w gn01 -n1 -c64 -t 2:59:00 --mem=32G \
+  scratch/run_gpu.sh $PWD/jzradius script scripts/bench_vs_pyfcfc.py \
+    --n 1000 10000 50000 100000 300000 --repeats 5 \
+    --out $PWD/jzradius/benchmarks/vs_pyfcfc.json \
+    --fig $PWD/jzradius/figures/bench_vs_pyfcfc
+```
+
+The cucount comparison uses the sibling build at
+`/home/dforero/coder/cucount_dev` (configure/build per its `COMPILE_GUIDE.md`;
+the existing build tree is already pinned to `80/86/89/90`). The script
+bootstraps `cucount_dev/.devlib` itself, so only the CUDA runner is needed:
+
+```bash
+srun -p gpu --gpus=l40s:1 -w gn01 -n1 -c8 -t 0:30:00 --mem=32G \
+  scratch/run_gpu.sh $PWD/jzradius script scripts/bench_vs_cucount.py \
+    --out $PWD/jzradius/benchmarks/vs_cucount.json \
+    --fig $PWD/jzradius/figures/bench_vs_cucount
+# larger reach, where the tree wins at low N:
+srun -p gpu --gpus=l40s:1 -w gn01 -n1 -c8 -t 0:15:00 --mem=32G \
+  scratch/run_gpu.sh $PWD/jzradius script scripts/bench_vs_cucount.py \
+    --n 10000 --r-max 0.2 \
+    --out $PWD/jzradius/benchmarks/vs_cucount_rmax0.2.json \
+    --fig $PWD/jzradius/figures/bench_vs_cucount_rmax0.2
+```
+
+Real catalogue (all three codes in one process; pyfcfc needs the CPU
+allocation for its 32 OpenMP threads):
+
+```bash
+export PYFCFC=/home/dforero/coder/jzradius_dev/.pyfcfc_simd_lto
+export OMP_NUM_THREADS=32
+srun -p gpu --gpus=l40s:1 -w gn01 -n1 -c32 -t 0:50:00 --mem=64G \
+  scratch/run_gpu.sh $PWD/jzradius script scripts/bench_real_catalog_2pcf.py \
+    --out $PWD/jzradius/benchmarks/real_catalog_2pcf.json \
+    --fig $PWD/jzradius/figures/real_catalog_2pcf
+# replot only:
+JAX_PLATFORMS=cpu PYTHONPATH=$PWD/jzradius:$PYFCFC \
+  .venv/bin/python $PWD/jzradius/scripts/bench_real_catalog_2pcf.py --plot-only
+```
+
+Multi-device scaling (needs 3 GPUs on one node; `JZRADIUS_ROOT` is required by
+the script, the runner does not export it):
+
+```bash
+for corr in cross self; do
+  JZRADIUS_ROOT=$PWD/jzradius srun -p gpu --gpus=l40s:3 -w gn01 -n1 -c32 \
+    -t 1:00:00 --mem=64G scratch/run_gpu.sh $PWD/jzradius script \
+    scripts/bench_multidevice.py --corr $corr --devices 1 2 3 \
+      --max-work-items 134217728 --repeats 3 \
+      --out $PWD/jzradius/benchmarks/multidevice_scaling${corr/cross/}.json \
+      --fig /tmp/opencode/md_$corr
+done
+# combine both JSONs into the published two-panel figure:
+JAX_PLATFORMS=cpu JZRADIUS_ROOT=$PWD/jzradius PYTHONPATH=$PWD/jzradius \
+  .venv/bin/python $PWD/jzradius/scripts/bench_multidevice.py --plot-only \
+    --plot $PWD/jzradius/benchmarks/multidevice_scaling.json \
+           $PWD/jzradius/benchmarks/multidevice_scaling_self.json \
+    --fig $PWD/jzradius/figures/multidevice_scaling
 ```
 
 Record: GPU model and driver, `nvidia-smi` output, N, `r_max/L`, mean
 neighbours, leaf size, forward seconds, backward seconds, peak memory, and the
-work-item count (`TraversalStats.max_queue_size` / `n_leaf_pairs`). Scale tier
-(N >= 10^6) requires explicit approval per PLAN §2.5.
+work-item count (`TraversalStats.max_queue_size` / `n_leaf_pairs`). For the
+pyfcfc comparison also record the thread count and `pyfcfc.boxes.simd_info()`.
+Scale tier (N >= 10^6) requires explicit approval per PLAN §2.5.

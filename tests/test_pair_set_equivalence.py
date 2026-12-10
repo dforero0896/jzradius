@@ -1,4 +1,4 @@
-"""Exact pair-set equivalence: CPU dual-tree traversal vs brute-force oracle.
+"""Exact pair-set equivalence: CPU dual-tree traversal vs the O(N²) unit oracle.
 
 Passing this test is a gate for M4 (PLAN.md 11.3, 18.2 pair_set_equivalence):
 the traversal must reproduce the *exact set* of accepted ``(i, j)`` pairs, not

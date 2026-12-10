@@ -9,7 +9,7 @@ import numpy as np
 
 from .errors import RadiusConfigError
 
-_MODES = ("softmax", "gaussian")
+_MODES = ("softmax", "gaussian", "hard")
 _PAIR_CONVENTIONS = ("unique", "directed_half")
 _DTYPES = ("float32", "float64")
 
@@ -97,6 +97,23 @@ def validate_bin_centers(bin_centers) -> np.ndarray:
     if np.any(centers < 0):
         raise RadiusConfigError("bin_centers must be non-negative")
     return centers
+
+
+def validate_bin_edges(bin_edges) -> np.ndarray:
+    """Validate hard-histogram edges as a 1-D, strictly increasing float64 array."""
+    edges = np.asarray(bin_edges, dtype=np.float64)
+    if edges.ndim != 1 or edges.size < 2:
+        raise RadiusConfigError(
+            f"bin_edges must be a 1-D array with at least two edges, "
+            f"got shape {edges.shape}"
+        )
+    if not np.all(np.isfinite(edges)):
+        raise RadiusConfigError("bin_edges must be finite")
+    if not np.all(np.diff(edges) > 0):
+        raise RadiusConfigError("bin_edges must be strictly increasing")
+    if np.any(edges < 0):
+        raise RadiusConfigError("bin_edges must be non-negative")
+    return edges
 
 
 def default_r_max(

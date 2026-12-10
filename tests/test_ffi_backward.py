@@ -1,9 +1,10 @@
 """M7 gate: analytic VJP kernel vs ``jax.grad(reference_histogram)``.
 
-The GPU kernel cannot run on this cluster at the moment (see STATUS.md), so the
-tests drive the *shared* CUDA/CPU arithmetic through the CPU FFI mirror.  The
-backward rule under test is the production one: ``jzradius.histogram``'s
-``custom_vjp`` calling ``ffi.backward`` -- not a re-implementation.
+The tests drive the *shared* CUDA/CPU arithmetic through the CPU FFI mirror, so
+they run on any host; ``tests/test_jit_path.py`` and
+``tests/test_plane_parity.py`` cover the same rule on a GPU.  The backward rule
+under test is the production one: ``jzradius.histogram``'s ``custom_vjp``
+calling ``ffi.backward`` -- not a re-implementation.
 """
 
 from __future__ import annotations
@@ -190,8 +191,14 @@ def test_unused_weight_grad_is_zero(ffi_cpu):
     assert np.all(np.isfinite(gw))
 
 
-def test_jit_grad_is_not_supported_yet(ffi_cpu):
-    """Documented deviation D008: the v1 API builds trees on the host."""
+def test_jit_grad_follows_the_backend(ffi_cpu):
+    """D008 (closed by D016): jit works on the GPU plane path, not on the CPU mirror.
+
+    The GPU forward rule is a pure device program, so ``jax.jit(jax.grad(...))``
+    traces and matches eager.  The CPU mirror still builds its trees on the host
+    (``jzradius.cpu_path``), so tracing there must raise rather than silently
+    produce a different pair set.
+    """
     pos = jnp.asarray(uniform_points(16, BOX, 0))
     centers = _centers()
 
@@ -201,8 +208,14 @@ def test_jit_grad_is_not_supported_yet(ffi_cpu):
                                      r_max=R_MAX, leaf_size=4)
         )
 
-    with pytest.raises(JzRadiusError):
-        jax.jit(jax.grad(fn))(pos)
+    if jax.default_backend() == "gpu":
+        got = np.asarray(jax.jit(jax.grad(fn))(pos))
+        eager = np.asarray(jax.grad(fn)(pos))
+        assert np.all(np.isfinite(got))
+        np.testing.assert_allclose(got, eager, rtol=1e-11, atol=1e-13)
+    else:
+        with pytest.raises(JzRadiusError):
+            jax.jit(jax.grad(fn))(pos)
 
 
 def test_self_asymmetric_weights_follow_input_order(ffi_cpu):

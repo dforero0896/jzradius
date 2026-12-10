@@ -10,6 +10,7 @@
 // docs/limitations.md and the D-series deviation log).
 #include <cuda_runtime.h>
 
+#include <float.h>
 #include "xla/ffi/api/ffi.h"
 #include "jzradius_kernels.cuh"
 
@@ -35,7 +36,8 @@ inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
                             int32_t n_work, int32_t self_query,
                             int32_t unique_pairs, int32_t mode, double r_max,
                             double boxsize, double temperature, double eps,
-                            double r_safe, double pair_scale) {
+                            double r_safe, double pair_scale,
+                            int32_t max_leaf_size) {
   Params p;
   p.n_q = n_q;
   p.n_s = n_s;
@@ -50,6 +52,7 @@ inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
   p.eps = eps;
   p.r_safe = r_safe;
   p.pair_scale = pair_scale;
+  p.max_leaf_size = max_leaf_size;
   return p;
 }
 
@@ -69,81 +72,383 @@ __device__ inline bool pair_distance(const T* q, const T* s, const Params& p,
   return true;
 }
 
-// Forward bin loop: one thread computes the full histogram contribution.
-template <typename T>
-__global__ void forward_kernel_bins(const T* __restrict__ qpos,
-                                    const T* __restrict__ spos,
-                                    const double* __restrict__ centers,
-                                    const WorkItem* __restrict__ work,
-                                    const T* __restrict__ wq,
-                                    const T* __restrict__ ws,
-                                    const int32_t* __restrict__ orig, Params p,
-                                    T* __restrict__ hist) {
-  const WorkItem item = work[blockIdx.x];
-  // Sentinel rows pad the interaction list to the static capacity; the
-  // traversal writes them (see jzradius_traverse.cu).
-  if (item.q0 < 0) return;
+// Shared-memory layout for one leaf rectangle.  The source leaf is loaded
+// once and reused by every query particle in the block; the per-block histogram
+// (forward) keeps global atomics to one per bin.
+struct SharedLeaf {
+  double* spos;
+  double* wq;
+  double* ws;
+  int32_t* orig;
+  double* g;
+};
+
+__device__ inline SharedLeaf shared_leaf(char* base, int max_leaf_size,
+                                         int n_bins, bool with_g) {
+  const int L = max_leaf_size;
+  SharedLeaf s;
+  s.spos = reinterpret_cast<double*>(base);
+  s.wq = s.spos + 3 * L;
+  s.ws = s.wq + L;
+  s.orig = reinterpret_cast<int32_t*>(s.ws + L);
+  char* after = reinterpret_cast<char*>(s.orig + L);
+  const uintptr_t misalign = reinterpret_cast<uintptr_t>(after) & 7u;
+  if (misalign != 0) after += 8 - misalign;
+  s.g = with_g ? reinterpret_cast<double*>(after) : nullptr;
+  return s;
+}
+
+// ---------------------------------------------------------------------------
+// Single-image fast path (one periodic shift per leaf rectangle).
+//
+// `mic_component_fast` costs a multiply, a round-to-integer and an FMA *per
+// axis per pair*.  A leaf rectangle spans a small box, so for most rectangles
+// one periodic image serves every pair in it: the interval of raw differences
+// [qlo - shi, qhi - slo] fits inside a single image cell on all three axes.
+// When that holds the staged source leaf is shifted once and the inner loop
+// collapses to plain subtractions.  Measured on the AbacusSummit LRG linear
+// grid (leaf 128, 140G candidate pairs): the per-pair wrap is ~39% of the
+// forward kernel (7.77 s with it, 4.76 s with the wrap removed entirely).
+//
+// The test is conservative: it uses the *exact* coordinate ranges of the two
+// leaves, not the tree node bounds, so a rectangle that passes cannot contain
+// a pair whose minimum image differs from the chosen one.  Rectangles that
+// fail fall back to the per-pair form, which is bit-identical to the shifted
+// arithmetic (both compute `d - m * L` with `m * L` rounded once).
+// ---------------------------------------------------------------------------
+
+// Block-wide min/max of six values (lo[k], hi[k]); `scratch` must hold
+// 12 * nwarps + 12 doubles.  blockDim.x is a multiple of 32 at every call.
+__device__ inline void block_minmax6(double* lo, double* hi, double* scratch) {
+  const unsigned mask = 0xffffffffu;
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
+  const int nwarps = (blockDim.x + 31) >> 5;
+  for (int off = 16; off > 0; off >>= 1) {
+    for (int k = 0; k < 6; ++k) {
+      lo[k] = fmin(lo[k], __shfl_xor_sync(mask, lo[k], off));
+      hi[k] = fmax(hi[k], __shfl_xor_sync(mask, hi[k], off));
+    }
+  }
+  if (lane == 0) {
+    for (int k = 0; k < 6; ++k) {
+      scratch[wid * 6 + k] = lo[k];
+      scratch[(nwarps + wid) * 6 + k] = hi[k];
+    }
+  }
+  __syncthreads();
+  if (wid == 0) {
+    for (int k = 0; k < 6; ++k) {
+      lo[k] = (lane < nwarps) ? scratch[lane * 6 + k] : DBL_MAX;
+      hi[k] = (lane < nwarps) ? scratch[(nwarps + lane) * 6 + k] : -DBL_MAX;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      for (int k = 0; k < 6; ++k) {
+        lo[k] = fmin(lo[k], __shfl_xor_sync(mask, lo[k], off));
+        hi[k] = fmax(hi[k], __shfl_xor_sync(mask, hi[k], off));
+      }
+    }
+    if (lane == 0) {
+      for (int k = 0; k < 6; ++k) {
+        scratch[12 * nwarps + k] = lo[k];
+        scratch[12 * nwarps + 6 + k] = hi[k];
+      }
+    }
+  }
+  __syncthreads();
+  for (int k = 0; k < 6; ++k) {
+    lo[k] = scratch[12 * nwarps + k];
+    hi[k] = scratch[12 * nwarps + 6 + k];
+  }
+}
+
+// Fill `shift[3]` with the one image vector that serves the whole rectangle,
+// or return false when no single image does.  `lo`/`hi` hold the query ranges
+// in [0,3) and the source ranges in [3,6), as produced by `block_minmax6`.
+__device__ inline bool leaf_image(double* shift, const double* lo,
+                                  const double* hi, double boxsize) {
+  const double inv_box = 1.0 / boxsize;
+  for (int k = 0; k < 3; ++k) {
+    const double dlo = lo[k] - hi[3 + k];
+    const double dhi = hi[k] - lo[3 + k];
+    const double m = rint(0.5 * (dlo + dhi) * inv_box);
+    if (dlo < (m - 0.5) * boxsize || dhi >= (m + 0.5) * boxsize) return false;
+    shift[k] = m * boxsize;
+  }
+  return true;
+}
+
+// Smallest leaf rectangle (in pairs) for which the single-image machinery pays
+// for itself.  `block_minmax6` is ~120 shuffle instructions plus two barriers
+// per block, i.e. roughly the cost of a dozen FP64 pair evaluations spread over
+// the block; below about one image test per 32 pairs per thread the plain loop
+// wins even though it re-rounds every pair.  Measured: ungated, leaf 32 (1024
+// pairs/block) lost ~20% on the uniform-box N=1e5/3e5 benchmarks, while leaf 64
+// (4096) and leaf 128 (16384) gained 1.13x and 1.40x on the real catalogue.
+constexpr int kImageGatePairs = 2048;
+
+// Forward bin loop: one block owns one leaf rectangle.  The source leaf is
+// staged in shared memory; each thread owns a query particle and accumulates
+// into a shared histogram before a single global atomic flush per bin.
+// `Uniform` selects the single-image arithmetic (the source leaf has already
+// been shifted by the caller) versus the per-pair minimum image.
+template <typename T, typename C, bool Uniform>
+__device__ __forceinline__ void forward_pairs(
+    const WorkItem& item, const T* __restrict__ qpos,
+    const T* __restrict__ spos, const C* __restrict__ centers,
+    const T* __restrict__ wq, const T* __restrict__ ws,
+    const int32_t* __restrict__ orig, const int32_t* __restrict__ orig_s,
+    const SharedLeaf& sh, double* sh_hist, int s_count, bool use_shared,
+    const Params& p, double inv_box, double r_max2) {
   for (int64_t i = item.q0 + threadIdx.x; i < item.q1; i += blockDim.x) {
     const T* qi = qpos + 3 * i;
     const double a_i = static_cast<double>(wq[i]);
-    const int64_t j_start =
-          (p.self_query && p.unique_pairs) ? (i > item.s0 ? i : item.s0) : item.s0;
-    for (int64_t j = j_start; j < item.s1; ++j) {
-      if (p.self_query && (j == i || (p.unique_pairs && j <= i))) continue;
-      double d[3], r;
-      if (!pair_distance(qi, spos + 3 * j, p, d, &r)) continue;
-      // Orient unordered pairs by *input* index (PLAN.md 6.5 / D010):
-      // the reference convention is i < j in the caller's particle order.
-      double wq_sel = a_i, ws_sel = static_cast<double>(ws[j]);
-      if (p.self_query && p.unique_pairs && orig[i] > orig[j]) {
-        wq_sel = static_cast<double>(wq[j]);
+    const int orig_i = orig[i];
+    // Unordered self-pairs are counted with i < j, so the source index can
+    // start past the diagonal instead of walking it (the CPU mirror already
+    // does this): for a leaf pair that overlaps itself this halves the number
+    // of loop iterations.
+    int t_begin = 0;
+    if (p.self_query && p.unique_pairs && i >= item.s0)
+      t_begin = static_cast<int>(i - item.s0 + 1);
+    for (int t = t_begin; t < s_count; ++t) {
+      const int64_t j = item.s0 + t;
+      if (p.self_query && !p.unique_pairs && j == i) continue;
+      const int32_t orig_j = use_shared ? sh.orig[t] : orig_s[j];
+      // Sharded self-correlation (Phase 2): query and source are two *different*
+      // trees over the same catalogue, so `unique` is a cross walk whose
+      // unordered rule must use the global input indices rather than local
+      // sorted positions.  The sharded caller lays out the source as the
+      // suffix starting at the query shard, so both `orig` arrays share the
+      // same origin and their local values compare correctly.
+      if (!p.self_query && p.unique_pairs && orig_i >= orig_j) continue;
+      const T* sj = spos + 3 * j;
+      const double sx = use_shared ? sh.spos[3 * t + 0]
+                                   : static_cast<double>(sj[0]);
+      const double sy = use_shared ? sh.spos[3 * t + 1]
+                                   : static_cast<double>(sj[1]);
+      const double sz = use_shared ? sh.spos[3 * t + 2]
+                                   : static_cast<double>(sj[2]);
+      double d[3];
+      if (Uniform) {
+        d[0] = static_cast<double>(qi[0]) - sx;
+        d[1] = static_cast<double>(qi[1]) - sy;
+        d[2] = static_cast<double>(qi[2]) - sz;
+      } else {
+        d[0] = jzradius::mic_component_fast(static_cast<double>(qi[0]) - sx,
+                                            p.boxsize, inv_box);
+        d[1] = jzradius::mic_component_fast(static_cast<double>(qi[1]) - sy,
+                                           p.boxsize, inv_box);
+        d[2] = jzradius::mic_component_fast(static_cast<double>(qi[2]) - sz,
+                                           p.boxsize, inv_box);
+      }
+      const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+      if (r2 > r_max2) continue;
+      const double dist = sqrt(r2 + p.eps);
+      if (dist < p.r_safe) continue;
+
+      // Orient unordered pairs by *input* index (PLAN.md 6.5 / D010).
+      double wq_sel = a_i;
+      double ws_sel = use_shared ? sh.ws[t] : static_cast<double>(ws[j]);
+      if (p.self_query && p.unique_pairs && orig_i > orig_j) {
+        wq_sel = use_shared ? sh.wq[t] : static_cast<double>(wq[j]);
         ws_sel = static_cast<double>(ws[i]);
       }
       const double a = wq_sel * ws_sel;
+      if (p.mode == jzradius::kModeHard) {
+        const int b = jzradius::hard_bin(dist, centers, p.n_bins);
+        if (b >= 0) atomicAdd(&sh_hist[b], a * p.pair_scale);
+        continue;
+      }
       const jzradius::PairNorm norm =
-          pair_norm(r, centers, p.n_bins, p.temperature, p.mode);
+          jzradius::pair_norm(dist, centers, p.n_bins, p.temperature, p.mode);
       for (int b = 0; b < p.n_bins; ++b) {
-        const double w =
-            bin_weight(r, centers[b], p.temperature, norm) * p.pair_scale;
-        atomicAdd(&hist[b], static_cast<T>(a * w));
+        const double w = jzradius::bin_weight(dist, centers[b], p.temperature,
+                                               norm) *
+                         p.pair_scale;
+        atomicAdd(&sh_hist[b], a * w);
       }
     }
   }
 }
 
-template <typename T>
-__global__ void backward_kernel(const T* __restrict__ qpos,
-                                const T* __restrict__ spos,
-                                const double* __restrict__ centers,
-                                const WorkItem* __restrict__ work,
-                                const T* __restrict__ wq,
-                                const T* __restrict__ ws,
-                                const int32_t* __restrict__ orig,
-                                const T* __restrict__ g, Params p,
-                                T* __restrict__ gpos_q,
-                                T* __restrict__ gpos_s,
-                                T* __restrict__ gwq, T* __restrict__ gws) {
+template <typename T, typename C>
+__global__ void forward_kernel_bins(const T* __restrict__ qpos,
+                                    const T* __restrict__ spos,
+                                    const C* __restrict__ centers,
+                                    const WorkItem* __restrict__ work,
+                                    const T* __restrict__ wq,
+                                    const T* __restrict__ ws,
+                                    const int32_t* __restrict__ orig,
+                                    const int32_t* __restrict__ orig_s, Params p,
+                                    T* __restrict__ hist) {
   const WorkItem item = work[blockIdx.x];
   // Sentinel rows pad the interaction list to the static capacity; the
   // traversal writes them (see jzradius_traverse.cu).
   if (item.q0 < 0) return;
+  // An empty rectangle has no pairs and no coordinate ranges to reduce, so
+  // leave before any block collective (every thread of the block sees the
+  // same item, so this return is block-uniform).
+  if (item.q1 <= item.q0 || item.s1 <= item.s0) return;
+  extern __shared__ char smem_raw[];
+  __shared__ double img_scratch[12 * 8 + 12];
+  const int L = p.max_leaf_size;
+  const int s_count = static_cast<int>(item.s1 - item.s0);
+  const bool use_shared = (L > 0) && (s_count <= L);
+  const SharedLeaf sh = shared_leaf(smem_raw, L, p.n_bins, false);
+  // shared_leaf did not reserve the histogram; place it after the aligned
+  // integer block.  For with_g=false, sh.g points at the same address.
+  char* hist_raw = reinterpret_cast<char*>(sh.orig + L);
+  const uintptr_t hist_misalign =
+      reinterpret_cast<uintptr_t>(hist_raw) & 7u;
+  if (hist_misalign != 0) hist_raw += 8 - hist_misalign;
+  double* sh_hist = reinterpret_cast<double*>(hist_raw);
+
+  // Leaf coordinate ranges, gathered while staging: [0,3) query, [3,6) source.
+  const int q_count = static_cast<int>(item.q1 - item.q0);
+  const bool try_image = use_shared && q_count * s_count >= kImageGatePairs;
+  bool uniform = false;
+  double shift[3] = {0.0, 0.0, 0.0};
+  double lo[6], hi[6];
+  for (int k = 0; k < 3; ++k) {
+    lo[k] = DBL_MAX;
+    hi[k] = -DBL_MAX;
+    lo[3 + k] = DBL_MAX;
+    hi[3 + k] = -DBL_MAX;
+  }
+  if (use_shared) {
+    for (int t = threadIdx.x; t < s_count; t += blockDim.x) {
+      const int64_t j = item.s0 + t;
+      const double sx = static_cast<double>(spos[3 * j + 0]);
+      const double sy = static_cast<double>(spos[3 * j + 1]);
+      const double sz = static_cast<double>(spos[3 * j + 2]);
+      sh.spos[3 * t + 0] = sx;
+      sh.spos[3 * t + 1] = sy;
+      sh.spos[3 * t + 2] = sz;
+      sh.wq[t] = static_cast<double>(wq[j]);
+      sh.ws[t] = static_cast<double>(ws[j]);
+      sh.orig[t] = orig_s[j];
+      if (try_image) {
+        lo[3] = fmin(lo[3], sx);
+        hi[3] = fmax(hi[3], sx);
+        lo[4] = fmin(lo[4], sy);
+        hi[4] = fmax(hi[4], sy);
+        lo[5] = fmin(lo[5], sz);
+        hi[5] = fmax(hi[5], sz);
+      }
+    }
+  }
+  if (try_image) {
+    for (int64_t i = item.q0 + threadIdx.x; i < item.q1; i += blockDim.x) {
+      const T* qi = qpos + 3 * i;
+      const double qx = static_cast<double>(qi[0]);
+      const double qy = static_cast<double>(qi[1]);
+      const double qz = static_cast<double>(qi[2]);
+      lo[0] = fmin(lo[0], qx);
+      hi[0] = fmax(hi[0], qx);
+      lo[1] = fmin(lo[1], qy);
+      hi[1] = fmax(hi[1], qy);
+      lo[2] = fmin(lo[2], qz);
+      hi[2] = fmax(hi[2], qz);
+    }
+    block_minmax6(lo, hi, img_scratch);
+    if (p.boxsize <= 0.0 || leaf_image(shift, lo, hi, p.boxsize)) uniform = true;
+  }
+  if (uniform) {
+    // Fold the image into the staged leaf: one shared write per source
+    // coordinate instead of a round-and-FMA per pair coordinate.
+    for (int t = threadIdx.x; t < s_count; t += blockDim.x) {
+      sh.spos[3 * t + 0] += shift[0];
+      sh.spos[3 * t + 1] += shift[1];
+      sh.spos[3 * t + 2] += shift[2];
+    }
+  }
+  for (int b = threadIdx.x; b < p.n_bins; b += blockDim.x) {
+    sh_hist[b] = 0.0;
+  }
+  __syncthreads();
+
+  const double inv_box = p.boxsize > 0.0 ? 1.0 / p.boxsize : 0.0;
+  const double r_max2 = p.r_max * p.r_max;
+  if (uniform) {
+    forward_pairs<T, C, true>(item, qpos, spos, centers, wq, ws, orig, orig_s,
+                              sh, sh_hist, s_count, use_shared, p, inv_box,
+                              r_max2);
+  } else {
+    forward_pairs<T, C, false>(item, qpos, spos, centers, wq, ws, orig, orig_s,
+                               sh, sh_hist, s_count, use_shared, p, inv_box,
+                               r_max2);
+  }
+  __syncthreads();
+  for (int b = threadIdx.x; b < p.n_bins; b += blockDim.x) {
+    if (sh_hist[b] != 0.0) atomicAdd(&hist[b], static_cast<T>(sh_hist[b]));
+  }
+}
+
+// Backward VJP loop with the same shared source-leaf staging and the same
+// single-image fast path as the forward (see `leaf_image`).  The output
+// cotangent is staged once per block; position and weight cotangents keep
+// their global atomics (cross-leaf, so a block-local reduction would need a
+// separate mapping).
+template <typename T, typename C, bool Uniform>
+__device__ __forceinline__ void backward_pairs(
+    const WorkItem& item, const T* __restrict__ qpos,
+    const T* __restrict__ spos, const C* __restrict__ centers,
+    const T* __restrict__ wq, const T* __restrict__ ws,
+    const int32_t* __restrict__ orig, const int32_t* __restrict__ orig_s,
+    const SharedLeaf& sh, int s_count, bool use_shared, const Params& p,
+    double inv_box, double r_max2, T* __restrict__ gpos_q,
+    T* __restrict__ gpos_s, T* __restrict__ gwq, T* __restrict__ gws) {
   for (int64_t i = item.q0 + threadIdx.x; i < item.q1; i += blockDim.x) {
     const T* qi = qpos + 3 * i;
     const double wq_i = static_cast<double>(wq[i]);
-    const int64_t j_start =
-          (p.self_query && p.unique_pairs) ? (i > item.s0 ? i : item.s0) : item.s0;
-    for (int64_t j = j_start; j < item.s1; ++j) {
+    const double ws_i = static_cast<double>(ws[i]);
+    const int orig_i = orig[i];
+    for (int t = 0; t < s_count; ++t) {
+      const int64_t j = item.s0 + t;
       if (p.self_query && (j == i || (p.unique_pairs && j <= i))) continue;
-      double d[3], r;
-      if (!pair_distance(qi, spos + 3 * j, p, d, &r)) continue;
+      const int32_t orig_j = use_shared ? sh.orig[t] : orig_s[j];
+      // Sharded self-correlation: cross walk with a global-index unordered
+      // rule (see forward_kernel_bins).
+      if (!p.self_query && p.unique_pairs && orig_i >= orig_j) continue;
+      const T* sj = spos + 3 * j;
+      const double sx = use_shared ? sh.spos[3 * t + 0]
+                                   : static_cast<double>(sj[0]);
+      const double sy = use_shared ? sh.spos[3 * t + 1]
+                                   : static_cast<double>(sj[1]);
+      const double sz = use_shared ? sh.spos[3 * t + 2]
+                                   : static_cast<double>(sj[2]);
+      double d[3];
+      if (Uniform) {
+        d[0] = static_cast<double>(qi[0]) - sx;
+        d[1] = static_cast<double>(qi[1]) - sy;
+        d[2] = static_cast<double>(qi[2]) - sz;
+      } else {
+        // Per-pair minimum image: division-free and bit-identical to the
+        // shifted form above (see `mic_component_fast`).
+        d[0] = jzradius::mic_component_fast(static_cast<double>(qi[0]) - sx,
+                                            p.boxsize, inv_box);
+        d[1] = jzradius::mic_component_fast(static_cast<double>(qi[1]) - sy,
+                                           p.boxsize, inv_box);
+        d[2] = jzradius::mic_component_fast(static_cast<double>(qi[2]) - sz,
+                                           p.boxsize, inv_box);
+      }
+      const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+      if (r2 > r_max2) continue;
+      const double dist = sqrt(r2 + p.eps);
+      if (dist < p.r_safe) continue;
+
       double A = 0.0, B = 0.0, C = 0.0;
-      pair_statistics(r, centers, p.n_bins, p.temperature, p.mode, g, &A, &B,
-                      &C, nullptr, nullptr);
-      double wq_sel = wq_i, ws_sel = static_cast<double>(ws[j]);
+      jzradius::pair_statistics<double>(dist, centers, p.n_bins, p.temperature,
+                                        p.mode, sh.g, &A, &B, &C, nullptr,
+                                        nullptr);
+      double wq_sel = wq_i;
+      double ws_sel = use_shared ? sh.ws[t] : static_cast<double>(ws[j]);
       int64_t wi = i, wj = j;
-      if (p.self_query && p.unique_pairs && orig[i] > orig[j]) {
-        wq_sel = static_cast<double>(wq[j]);
-        ws_sel = static_cast<double>(ws[i]);
+      if (p.self_query && p.unique_pairs &&
+          orig_i > orig_j) {
+        wq_sel = use_shared ? sh.wq[t] : static_cast<double>(wq[j]);
+        ws_sel = ws_i;
         wi = j;
         wj = i;
         // Roles are now (query = j, source = i); flip d to stay q_wi - s_wj.
@@ -151,7 +456,7 @@ __global__ void backward_kernel(const T* __restrict__ qpos,
       }
       const double dL_dr =
           (p.mode == jzradius::kModeSoftmax) ? (C - A * B) : C;
-      const double s = p.pair_scale * wq_sel * ws_sel * dL_dr / r;
+      const double s = p.pair_scale * wq_sel * ws_sel * dL_dr / dist;
       for (int k = 0; k < 3; ++k) {
         const T inc = static_cast<T>(s * d[k]);
         atomicAdd(&gpos_q[3 * wi + k], inc);
@@ -160,6 +465,105 @@ __global__ void backward_kernel(const T* __restrict__ qpos,
       atomicAdd(&gwq[wi], static_cast<T>(p.pair_scale * ws_sel * A));
       atomicAdd(&gws[wj], static_cast<T>(p.pair_scale * wq_sel * A));
     }
+  }
+}
+
+template <typename T, typename C>
+__global__ void backward_kernel(const T* __restrict__ qpos,
+                                const T* __restrict__ spos,
+                                const C* __restrict__ centers,
+                                const WorkItem* __restrict__ work,
+                                const T* __restrict__ wq,
+                                const T* __restrict__ ws,
+                                const int32_t* __restrict__ orig,
+                                const int32_t* __restrict__ orig_s,
+                                const T* __restrict__ g, Params p,
+                                T* __restrict__ gpos_q,
+                                T* __restrict__ gpos_s,
+                                T* __restrict__ gwq, T* __restrict__ gws) {
+  const WorkItem item = work[blockIdx.x];
+  // Sentinel rows pad the interaction list to the static capacity; the
+  // traversal writes them (see jzradius_traverse.cu).
+  if (item.q0 < 0) return;
+  if (item.q1 <= item.q0 || item.s1 <= item.s0) return;
+  extern __shared__ char smem_raw[];
+  __shared__ double img_scratch[12 * 8 + 12];
+  const int L = p.max_leaf_size;
+  const int s_count = static_cast<int>(item.s1 - item.s0);
+  const bool use_shared = (L > 0) && (s_count <= L);
+  const SharedLeaf sh = shared_leaf(smem_raw, L, p.n_bins, true);
+
+  const int q_count = static_cast<int>(item.q1 - item.q0);
+  const bool try_image = use_shared && q_count * s_count >= kImageGatePairs;
+  bool uniform = false;
+  double shift[3] = {0.0, 0.0, 0.0};
+  double lo[6], hi[6];
+  for (int k = 0; k < 3; ++k) {
+    lo[k] = DBL_MAX;
+    hi[k] = -DBL_MAX;
+    lo[3 + k] = DBL_MAX;
+    hi[3 + k] = -DBL_MAX;
+  }
+  if (use_shared) {
+    for (int t = threadIdx.x; t < s_count; t += blockDim.x) {
+      const int64_t j = item.s0 + t;
+      const double sx = static_cast<double>(spos[3 * j + 0]);
+      const double sy = static_cast<double>(spos[3 * j + 1]);
+      const double sz = static_cast<double>(spos[3 * j + 2]);
+      sh.spos[3 * t + 0] = sx;
+      sh.spos[3 * t + 1] = sy;
+      sh.spos[3 * t + 2] = sz;
+      sh.wq[t] = static_cast<double>(wq[j]);
+      sh.ws[t] = static_cast<double>(ws[j]);
+      sh.orig[t] = orig_s[j];
+      if (try_image) {
+        lo[3] = fmin(lo[3], sx);
+        hi[3] = fmax(hi[3], sx);
+        lo[4] = fmin(lo[4], sy);
+        hi[4] = fmax(hi[4], sy);
+        lo[5] = fmin(lo[5], sz);
+        hi[5] = fmax(hi[5], sz);
+      }
+    }
+  }
+  if (try_image) {
+    for (int64_t i = item.q0 + threadIdx.x; i < item.q1; i += blockDim.x) {
+      const T* qi = qpos + 3 * i;
+      const double qx = static_cast<double>(qi[0]);
+      const double qy = static_cast<double>(qi[1]);
+      const double qz = static_cast<double>(qi[2]);
+      lo[0] = fmin(lo[0], qx);
+      hi[0] = fmax(hi[0], qx);
+      lo[1] = fmin(lo[1], qy);
+      hi[1] = fmax(hi[1], qy);
+      lo[2] = fmin(lo[2], qz);
+      hi[2] = fmax(hi[2], qz);
+    }
+    block_minmax6(lo, hi, img_scratch);
+    if (p.boxsize <= 0.0 || leaf_image(shift, lo, hi, p.boxsize)) uniform = true;
+  }
+  if (uniform) {
+    for (int t = threadIdx.x; t < s_count; t += blockDim.x) {
+      sh.spos[3 * t + 0] += shift[0];
+      sh.spos[3 * t + 1] += shift[1];
+      sh.spos[3 * t + 2] += shift[2];
+    }
+  }
+  for (int b = threadIdx.x; b < p.n_bins; b += blockDim.x) {
+    sh.g[b] = static_cast<double>(g[b]);
+  }
+  __syncthreads();
+
+  const double inv_box = p.boxsize > 0.0 ? 1.0 / p.boxsize : 0.0;
+  const double r_max2 = p.r_max * p.r_max;
+  if (uniform) {
+    backward_pairs<T, C, true>(item, qpos, spos, centers, wq, ws, orig, orig_s,
+                              sh, s_count, use_shared, p, inv_box, r_max2,
+                              gpos_q, gpos_s, gwq, gws);
+  } else {
+    backward_pairs<T, C, false>(item, qpos, spos, centers, wq, ws, orig, orig_s,
+                               sh, s_count, use_shared, p, inv_box, r_max2,
+                               gpos_q, gpos_s, gwq, gws);
   }
 }
 
@@ -198,14 +602,32 @@ inline bool check_common(const ffi::AnyBuffer& qpos, const ffi::AnyBuffer& spos,
   if (qpos.element_count() != 3 * p.n_q || spos.element_count() != 3 * p.n_s) {
     return false;
   }
-  if (centers.element_count() != p.n_bins) return false;
+  const int64_t n_center_values =
+      (p.mode == jzradius::kModeHard) ? p.n_bins + 1 : p.n_bins;
+  if (centers.element_count() != n_center_values) return false;
   if (work.element_count() != 4 * static_cast<int64_t>(p.n_work)) return false;
   if (wq.element_count() != p.n_q || ws.element_count() != p.n_s) return false;
   return qpos.element_type() == spos.element_type() &&
+         qpos.element_type() == centers.element_type() &&
          qpos.element_type() == wq.element_type() &&
          qpos.element_type() == ws.element_type() &&
          (qpos.element_type() == ffi::DataType::F32 ||
           qpos.element_type() == ffi::DataType::F64);
+}
+
+inline size_t shared_bytes(int max_leaf_size, int n_bins) {
+  size_t bytes = 3 * max_leaf_size * sizeof(double) +
+                 2 * max_leaf_size * sizeof(double) +
+                 max_leaf_size * sizeof(int32_t);
+  bytes = (bytes + 7u) & ~static_cast<size_t>(7u);
+  return bytes + n_bins * sizeof(double);
+}
+
+template <typename Kernel>
+inline bool configure_shared_memory(Kernel kernel, size_t bytes) {
+  if (bytes <= 48 * 1024) return true;
+  return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                              static_cast<int>(bytes)) == cudaSuccess;
 }
 
 }  // namespace
@@ -215,19 +637,28 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                               ffi::AnyBuffer spos, ffi::AnyBuffer centers,
                               ffi::AnyBuffer work, ffi::AnyBuffer wq,
                               ffi::AnyBuffer ws, ffi::AnyBuffer orig,
+                              ffi::AnyBuffer orig_s,
                               int32_t self_query,
                               int32_t unique_pairs, int32_t mode, double r_max,
                               double boxsize, double temperature, double eps,
                               double r_safe, double pair_scale,
+                              int32_t max_leaf_size,
                               ffi::Result<ffi::AnyBuffer> hist) {
+  const int32_t n_bins =
+      (mode == jzradius::kModeHard)
+          ? static_cast<int32_t>(centers.element_count() - 1)
+          : static_cast<int32_t>(centers.element_count());
   const Params p = decode_params(
-      qpos.dimensions()[0], spos.dimensions()[0],
-      static_cast<int32_t>(centers.element_count()),
+      qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, eps, r_safe, pair_scale);
-  if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
+      mode, r_max, boxsize, temperature, eps, r_safe, pair_scale,
+      max_leaf_size);
+  if (max_leaf_size <= 0 ||
+      !check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
+      orig_s.element_count() != p.n_s ||
+      orig_s.element_type() != ffi::DataType::S32 ||
       hist->element_count() != p.n_bins) {
     return ffi::Error::InvalidArgument("jzradius: forward buffer mismatch");
   }
@@ -239,24 +670,33 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
   const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
   const int threads = 128;
   const dim3 grid(p.n_work);
+  const size_t smem = shared_bytes(p.max_leaf_size, p.n_bins);
   if (qpos.element_type() == ffi::DataType::F64) {
+    if (!configure_shared_memory(forward_kernel_bins<double, double>, smem)) {
+      return ffi::Error::Internal("jzradius: forward shared-memory limit");
+    }
     auto* h = static_cast<double*>(hist->untyped_data());
-    forward_kernel_bins<double><<<grid, threads, 0, stream>>>(
+    forward_kernel_bins<double, double><<<grid, threads, smem, stream>>>(
         static_cast<const double*>(qpos.untyped_data()),
         static_cast<const double*>(spos.untyped_data()),
         static_cast<const double*>(centers.untyped_data()), items,
         static_cast<const double*>(wq.untyped_data()),
         static_cast<const double*>(ws.untyped_data()),
-        static_cast<const int32_t*>(orig.untyped_data()), p, h);
+        static_cast<const int32_t*>(orig.untyped_data()),
+        static_cast<const int32_t*>(orig_s.untyped_data()), p, h);
   } else {
+    if (!configure_shared_memory(forward_kernel_bins<float, float>, smem)) {
+      return ffi::Error::Internal("jzradius: forward shared-memory limit");
+    }
     auto* h = static_cast<float*>(hist->untyped_data());
-    forward_kernel_bins<float><<<grid, threads, 0, stream>>>(
+    forward_kernel_bins<float, float><<<grid, threads, smem, stream>>>(
         static_cast<const float*>(qpos.untyped_data()),
         static_cast<const float*>(spos.untyped_data()),
-        static_cast<const double*>(centers.untyped_data()), items,
+        static_cast<const float*>(centers.untyped_data()), items,
         static_cast<const float*>(wq.untyped_data()),
         static_cast<const float*>(ws.untyped_data()),
-        static_cast<const int32_t*>(orig.untyped_data()), p, h);
+        static_cast<const int32_t*>(orig.untyped_data()),
+        static_cast<const int32_t*>(orig_s.untyped_data()), p, h);
   }
   return ffi::Error::Success();
 }
@@ -271,7 +711,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // work
         .Arg<ffi::AnyBuffer>()  // wq
         .Arg<ffi::AnyBuffer>()  // ws
-        .Arg<ffi::AnyBuffer>()  // orig (sorted -> original index)
+        .Arg<ffi::AnyBuffer>()  // orig (query sorted -> original index)
+        .Arg<ffi::AnyBuffer>()  // orig_s (source sorted -> original index)
         .Attr<int32_t>("self_query")
         .Attr<int32_t>("unique_pairs")
         .Attr<int32_t>("mode")
@@ -281,6 +722,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("eps")
         .Attr<double>("r_safe")
         .Attr<double>("pair_scale")
+        .Attr<int32_t>("max_leaf_size")
         .Ret<ffi::AnyBuffer>(),
     {xla::ffi::Traits::kCmdBufferCompatible});
 
@@ -289,23 +731,34 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                                ffi::AnyBuffer spos, ffi::AnyBuffer centers,
                                ffi::AnyBuffer work, ffi::AnyBuffer wq,
                                ffi::AnyBuffer ws, ffi::AnyBuffer orig,
+                               ffi::AnyBuffer orig_s,
                                ffi::AnyBuffer g,
                                int32_t self_query, int32_t unique_pairs,
                                int32_t mode, double r_max, double boxsize,
                                double temperature, double eps, double r_safe,
-                               double pair_scale,
+                               double pair_scale, int32_t max_leaf_size,
                                ffi::Result<ffi::AnyBuffer> gpos_q,
                                ffi::Result<ffi::AnyBuffer> gpos_s,
                                ffi::Result<ffi::AnyBuffer> gwq,
                                ffi::Result<ffi::AnyBuffer> gws) {
+  // `centers` holds n_bins + 1 edges in hard mode; the forward handler decodes
+  // it the same way.  Deriving n_bins from the raw length made every hard-mode
+  // backward call fail `check_common` (D017).
+  const int32_t n_bins =
+      (mode == jzradius::kModeHard)
+          ? static_cast<int32_t>(centers.element_count() - 1)
+          : static_cast<int32_t>(centers.element_count());
   const Params p = decode_params(
-      qpos.dimensions()[0], spos.dimensions()[0],
-      static_cast<int32_t>(centers.element_count()),
+      qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, eps, r_safe, pair_scale);
-  if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
+      mode, r_max, boxsize, temperature, eps, r_safe, pair_scale,
+      max_leaf_size);
+  if (max_leaf_size <= 0 ||
+      !check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
+      orig_s.element_count() != p.n_s ||
+      orig_s.element_type() != ffi::DataType::S32 ||
       g.element_count() != p.n_bins) {
     return ffi::Error::InvalidArgument("jzradius: backward buffer mismatch");
   }
@@ -321,27 +774,36 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
   const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
   const int threads = 128;
   const dim3 grid(p.n_work);
+  const size_t smem = shared_bytes(p.max_leaf_size, p.n_bins);
   if (qpos.element_type() == ffi::DataType::F64) {
-    backward_kernel<double><<<grid, threads, 0, stream>>>(
+    if (!configure_shared_memory(backward_kernel<double, double>, smem)) {
+      return ffi::Error::Internal("jzradius: backward shared-memory limit");
+    }
+    backward_kernel<double, double><<<grid, threads, smem, stream>>>(
         static_cast<const double*>(qpos.untyped_data()),
         static_cast<const double*>(spos.untyped_data()),
         static_cast<const double*>(centers.untyped_data()), items,
         static_cast<const double*>(wq.untyped_data()),
         static_cast<const double*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
+        static_cast<const int32_t*>(orig_s.untyped_data()),
         static_cast<const double*>(g.untyped_data()), p,
         static_cast<double*>(gpos_q->untyped_data()),
         static_cast<double*>(gpos_s->untyped_data()),
         static_cast<double*>(gwq->untyped_data()),
         static_cast<double*>(gws->untyped_data()));
   } else {
-    backward_kernel<float><<<grid, threads, 0, stream>>>(
+    if (!configure_shared_memory(backward_kernel<float, float>, smem)) {
+      return ffi::Error::Internal("jzradius: backward shared-memory limit");
+    }
+    backward_kernel<float, float><<<grid, threads, smem, stream>>>(
         static_cast<const float*>(qpos.untyped_data()),
         static_cast<const float*>(spos.untyped_data()),
-        static_cast<const double*>(centers.untyped_data()), items,
+        static_cast<const float*>(centers.untyped_data()), items,
         static_cast<const float*>(wq.untyped_data()),
         static_cast<const float*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
+        static_cast<const int32_t*>(orig_s.untyped_data()),
         static_cast<const float*>(g.untyped_data()), p,
         static_cast<float*>(gpos_q->untyped_data()),
         static_cast<float*>(gpos_s->untyped_data()),
@@ -361,7 +823,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // work
         .Arg<ffi::AnyBuffer>()  // wq
         .Arg<ffi::AnyBuffer>()  // ws
-        .Arg<ffi::AnyBuffer>()  // orig (sorted -> original index)
+        .Arg<ffi::AnyBuffer>()  // orig (query sorted -> original index)
+        .Arg<ffi::AnyBuffer>()  // orig_s (source sorted -> original index)
         .Arg<ffi::AnyBuffer>()  // g
         .Attr<int32_t>("self_query")
         .Attr<int32_t>("unique_pairs")
@@ -372,6 +835,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("eps")
         .Attr<double>("r_safe")
         .Attr<double>("pair_scale")
+        .Attr<int32_t>("max_leaf_size")
         .Ret<ffi::AnyBuffer>()  // gpos_q
         .Ret<ffi::AnyBuffer>()  // gpos_s
         .Ret<ffi::AnyBuffer>()  // gwq

@@ -27,5 +27,12 @@ class ApproximateModeWarning(UserWarning):
     """A result relies on an approximation that is not exact radius counting."""
 
 
-class RadiusConfigError(ValueError):
-    """Invalid user configuration (box size, temperature, bin centers, ...)."""
+class RadiusConfigError(JzRadiusError, ValueError):
+    """Invalid user configuration (box size, temperature, bin centers, ...).
+
+    Derived from :class:`JzRadiusError` as well as ``ValueError``: callers who
+    catch the package base class must also catch configuration failures
+    (``except JzRadiusError`` used to let these through, because the class only
+    inherited from ``ValueError`` -- see D024), while ``except ValueError`` keeps
+    working for code written against the old hierarchy.
+    """

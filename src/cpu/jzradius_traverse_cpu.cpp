@@ -25,7 +25,12 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
                        ffi::AnyBuffer pos, ffi::Result<ffi::AnyBuffer> work,
                        ffi::Result<ffi::AnyBuffer> counts, int32_t self_query,
                        int32_t unique_pairs, double r_max, double prune_tol,
-                       double boxsize) {
+                       double boxsize, int32_t frontier_cap) {
+  // The mirror keeps its frontier in std::vector and grows it freely, so the
+  // device frontier capacity is not a resource limit here.  It is still part of
+  // the shared attribute set, and a caller-provided cap is honoured as a hard
+  // ceiling so both backends reject the same over-capacity configuration.
+  const int32_t frontier_limit = frontier_cap > 0 ? frontier_cap : 0;
   if (n2n.element_type() != ffi::DataType::S32 ||
       n2n_ispl.element_type() != ffi::DataType::S32 ||
       n2l.element_type() != ffi::DataType::S32 ||
@@ -66,19 +71,59 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
         "jzradius: n2n_ispl must have 2..65 entries (levels + 1)");
   }
 
-  const int32_t n_nodes = trav::total_nodes(n2n_ispl_p, nlevels);
-  const int32_t n_leaves = trav::plane_nodes(
-      trav::PlaneView{n2n_p, n2n_ispl_p, n2l_p, n2l_ispl_p, nlevels}, 0);
-  if (n_nodes <= 0 || n_leaves <= 0) {
-    return ffi::Error::Success();
-  }
-  if (int64_t(n_nodes) != n2n.element_count() - nlevels) {
+  // jztree allocates its packed arrays with slack (`alloc_fac_nodes`), so the
+  // useful prefix is [0, ispl[nlevels]) and the tail is uninitialised. Validate
+  // the offsets and the capacity, never an exact length.  Planes may be empty
+  // (their raw offset repeats), so the dense id bases are a prefix sum.
+  if (n2n_ispl_p[0] != 0 || n2l_ispl_p[0] != 0) {
     return ffi::Error::InvalidArgument(
         "jzradius: packed planes are inconsistent with n2n_ispl");
   }
+  std::vector<int32_t> id_base(size_t(nlevels) + 1, 0);
+  for (int32_t p = 1; p <= nlevels; ++p) {
+    if (n2n_ispl_p[p] < n2n_ispl_p[p - 1] ||
+        n2l_ispl_p[p] < n2l_ispl_p[p - 1]) {
+      return ffi::Error::InvalidArgument(
+          "jzradius: packed plane offsets are not increasing");
+    }
+    const int32_t nodes = n2n_ispl_p[p] - n2n_ispl_p[p - 1] -
+                          (n2n_ispl_p[p] > n2n_ispl_p[p - 1] ? 1 : 0);
+    const int32_t leaf_nodes = n2l_ispl_p[p] - n2l_ispl_p[p - 1] -
+                               (n2l_ispl_p[p] > n2l_ispl_p[p - 1] ? 1 : 0);
+    if (nodes < 0 || leaf_nodes != nodes) {
+      return ffi::Error::InvalidArgument(
+          "jzradius: n2l planes do not match n2n planes");
+    }
+    id_base[size_t(p)] = id_base[size_t(p) - 1] + nodes;
+  }
+  const int32_t n_nodes = id_base[size_t(nlevels)];
+  if (n_nodes <= 0) {
+    return ffi::Error::Success();  // no nodes: nothing to traverse
+  }
+  if (int64_t(n2n_ispl_p[nlevels]) > n2n.element_count() ||
+      int64_t(n2l_ispl_p[nlevels]) > n2l.element_count()) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: packed planes are shorter than their offsets claim");
+  }
 
-  const trav::PlaneView pv{n2n_p, n2n_ispl_p, n2l_p, n2l_ispl_p, nlevels};
+  const trav::PlaneView pv{n2n_p, n2n_ispl_p, n2l_p, n2l_ispl_p,
+                           id_base.data(), nlevels};
+  // Only the coarsest planes may be empty, and traversal starts at the highest
+  // non-empty one.
+  const int32_t root = trav::root_plane(pv);
+  for (int32_t p = 0; p <= root; ++p) {
+    if (trav::plane_nodes(pv, p) <= 0) {
+      return ffi::Error::InvalidArgument(
+          "jzradius: empty plane below the root plane");
+    }
+  }
+  const int32_t n_leaves = trav::plane_nodes(pv, 0);
+  (void)n_leaves;  // boxes now cover every leaf-flagged node (D025)
   const int64_t n_part = pos.dimensions()[0];
+  if (!trav::roots_cover_particles(pv, root, int32_t(n_part))) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: root plane nodes do not tile the particle array");
+  }
   trav::TravParams tp{};
   tp.n_particles = int32_t(n_part);
   tp.self_query = self_query;
@@ -102,10 +147,13 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
     if (st < 0) st = 0;
     if (ct < 0) ct = 0;
     if (st + ct > tp.n_particles) ct = tp.n_particles - st;
+    // See the CUDA structure_kernel: a childless "internal" node is a leaf for
+    // traversal purposes, otherwise expanding it drops the pair (D025).
+    const bool as_leaf = leaf || (c1 <= c0);
     start[k] = st;
     count[k] = ct;
-    left[k] = leaf ? -1 : c0;
-    right[k] = leaf ? -1 : c1;
+    left[k] = as_leaf ? -1 : c0;
+    right[k] = as_leaf ? -1 : c1;
   }
 
   auto box_from_pos = [&](int32_t k) {
@@ -126,11 +174,18 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
                                hi.data() + 3 * k);
     }
   };
-  for (int32_t k = 0; k < n_leaves; ++k) box_from_pos(k);
-  for (int32_t p = 1; p < nlevels; ++p) {
-    const int32_t base = n2n_ispl_p[p] - p;  // dense id base of this plane
-    const int32_t n_plane = n2n_ispl_p[p + 1] - n2n_ispl_p[p] - 1;
+  // Box every node the walk treats as a leaf, from its own particles: plane > 0
+  // nodes with an empty child range were normalized to leaves above (D025), so
+  // restricting this to plane 0 would leave them with an uninitialized box.
+  for (int32_t k = 0; k < n_nodes; ++k) {
+    if (left[k] >= 0) continue;
+    box_from_pos(k);
+  }
+  for (int32_t p = 1; p <= root; ++p) {
+    const int32_t base = id_base[size_t(p)];
+    const int32_t n_plane = trav::plane_nodes(pv, p);
     for (int32_t k = base; k < base + n_plane; ++k) {
+      if (left[k] < 0) continue;  // already boxed as a leaf
       trav::box_union_children(lo.data(), hi.data(), left[k], right[k],
                                lo.data() + 3 * k, hi.data() + 3 * k);
     }
@@ -140,16 +195,19 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
                       lo.data(), hi.data()};
   const NodeArrays sa = qa;
 
-  const int32_t top = nlevels - 1;
-  const int32_t n_top =
-      trav::plane_nodes(pv, top);
+  // Traversal starts at the coarsest non-empty plane (jztree emits trailing
+  // empty planes when it stops coarsening).
+  const int32_t n_top = trav::plane_nodes(pv, root);
   std::vector<int32_t> cur, nxt;
-  // Node ids are packed across planes: plane `top` starts at its ispl entry.
-  const int32_t top_base = n2n_ispl_p[top] - top;  // dense packed ids
+  const int32_t top_base = id_base[size_t(root)];  // dense packed ids
   if (self_query) {
+    // jztree may stop coarsening before a single root; self-pairs must cover
+    // the upper triangle of the top-plane forest, not only its diagonal.
     for (int32_t i = 0; i < n_top; ++i) {
-      cur.push_back(top_base + i);
-      cur.push_back(top_base + i);
+      for (int32_t j = i; j < n_top; ++j) {
+        cur.push_back(top_base + i);
+        cur.push_back(top_base + j);
+      }
     }
   } else {
     for (int32_t i = 0; i < n_top; ++i) {
@@ -164,6 +222,8 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
   int32_t steps = 0;
   int32_t overflow = 0;
   const int32_t n_front = int32_t(cur.size() / 2);
+  // Same resource ceiling the CUDA op applies in its frontier-init kernel.
+  if (frontier_limit > 0 && n_front > frontier_limit) overflow = 1;
 
   std::vector<int32_t> child_cnt(n_front), work_cnt(n_front);
   std::vector<int32_t> child_off(n_front), work_off(n_front);
@@ -182,7 +242,10 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
       child_total += pc.n_child;
       emit_total += pc.n_work;
     }
-    if (work_base + emit_total > work_cap) {
+    if (work_base + emit_total > work_cap ||
+        (frontier_limit > 0 && child_total > frontier_limit)) {
+      // Frontier exhaustion and interaction-list exhaustion share status word 1:
+      // the caller's remedy is the same (grow the capacity and retry, D021).
       overflow = 1;
       break;
     }
@@ -253,4 +316,5 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("unique_pairs")
         .Attr<double>("r_max")
         .Attr<double>("prune_tol")
-        .Attr<double>("boxsize"));
+        .Attr<double>("boxsize")
+        .Attr<int32_t>("frontier_cap"));

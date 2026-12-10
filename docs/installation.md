@@ -17,11 +17,31 @@ about PyPI, which does not host a `jzradius` release yet.
 | a C++17 compiler (`g++`) | the CPU FFI library | mirrors the CUDA arithmetic, and is the test harness |
 | `nvcc` + CUDA toolkit | the CUDA FFI library | only needed for device execution |
 | `jztree` (`jztree-cu12`/`jztree-cu13`) | GPU tree construction | optional; without it the GPU path falls back to the median-split scaffold, and tests using the real hierarchy skip |
+| patched `jztree` (`patches/jztree-disabled_raise_if.patch`) | `jax.jit` | released jztree lacks `disabled_raise_if`; eager calls work without it (D015, see below) |
 | JAX's CUDA major == jztree backend major | GPU tree construction | otherwise jztree refuses to import (D002); `JZTREE_SKIP_JAX_CUDA_CHECK=1` bypasses the check |
 
 The build hook finds the XLA FFI headers through `jax.ffi.include_dir()`. Set
 `JAXLIB_INCLUDE=/path/to/jaxlib/include` when `jax` cannot be imported into the
 build environment (or when building for another Python).
+
+### The jztree guard patch (required for `jax.jit`)
+
+jztree's `raise_if` guards are `io_callback` branches, which work eagerly but
+leave host callbacks inside a traced program (D015). jzradius needs to suppress
+them for one tree build, through a small context manager
+(`jztree.jax_ext.disabled_raise_if`) that the released package does not ship.
+Apply the bundled patch to a jztree checkout:
+
+```bash
+git clone https://github.com/jstuecker/jztree.git
+cd jztree
+git checkout 39eea8e            # the revision this patch was written against
+git apply /path/to/jzradius/patches/jztree-disabled_raise_if.patch
+pip install -e .                # or -e ".[cuda12]"/"cuda13"
+```
+
+The eager path works without it; a traced call raises `JzRadiusError` naming
+the patch rather than a bare `ImportError` (D015).
 
 ## Install from a source checkout
 
@@ -84,13 +104,15 @@ print("backend:", jax.default_backend(), "| ffi platform:", ffi.active_platform(
 print("ffi available:", ffi.ffi_available())
 ```
 
-A quick numerical check that exercises the kernels end to end:
+A quick numerical check that exercises the kernels end to end (float64 is
+optional: use float32 positions/weights and omit ``jax_enable_x64`` if that is
+what your script already does):
 
 ```python
 import numpy as np
 import jax
 
-jax.config.update("jax_enable_x64", True)
+jax.config.update("jax_enable_x64", True)  # only for this float64 check
 import jzradius
 
 rng = np.random.default_rng(7)

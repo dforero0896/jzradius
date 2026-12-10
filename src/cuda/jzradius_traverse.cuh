@@ -30,6 +30,7 @@ struct PlaneView {
   const int32_t* n2n_ispl;  // (nlevels + 1) offsets into n2n
   const int32_t* n2l;       // packed node->leaf splits
   const int32_t* n2l_ispl;  // (nlevels + 1) offsets into n2l
+  const int32_t* id_base;   // (nlevels + 1) first packed node id per plane
   int32_t nlevels;
 };
 
@@ -44,17 +45,19 @@ struct TravParams {
   double boxsize;
 };
 
-// Number of nodes on plane p.
+// Number of nodes on plane p.  An empty plane stores no split entries at all,
+// so its raw offsets are equal; that is 0 nodes, not -1.
 JZ_HD inline int32_t plane_nodes(const PlaneView& pv, int32_t p) {
-  return pv.n2n_ispl[p + 1] - pv.n2n_ispl[p] - 1;
+  const int32_t entries = pv.n2n_ispl[p + 1] - pv.n2n_ispl[p];
+  return entries > 0 ? entries - 1 : 0;
 }
 
-// First packed node id of plane p.  Each plane stores (nodes_p + 1) split
-// entries, so the raw ispl offsets leave one hole per plane; subtracting the
-// plane index compacts the id space to the dense node numbering
-// `total_nodes()` reports.
+// First packed node id of plane p.  jztree may leave a plane empty (it then
+// stores no split entries at all, so its raw ispl offset repeats the previous
+// one); the dense id bases are therefore kept explicitly rather than derived
+// from the raw offsets.
 JZ_HD inline int32_t plane_id_base(const PlaneView& pv, int32_t p) {
-  return pv.n2n_ispl[p] - p;
+  return pv.id_base[p];
 }
 
 // Plane that holds packed node id k.
@@ -97,6 +100,42 @@ JZ_HD inline void node_particle_range(const PlaneView& pv, int32_t k,
   const int32_t l1 = l[i + 1];
   *start = s0[l0];
   *count = s0[l1] - s0[l0];
+}
+
+// Roots must tile the particle array.  jztree packs planes bottom-up, so the
+// last plane holds the coarsest nodes; their Morton ranges have to be contiguous
+// and cover exactly [0, n_particles).  A shuffled or truncated ispl breaks this
+// even when the offsets look plausible.
+//
+// This host form is used by the CPU mirror (`jzradius_traverse_cpu.cpp`).  The
+// CUDA handler cannot call it: reading the plane offsets would mean a
+// device-to-host copy inside the production path, so the device checks in
+// `plane_meta_kernel` (`jzradius_traverse.cu`) cover the dense-packing and
+// empty-plane rules instead, and `tests/test_traverse_planes.py` asserts on a
+// real jztree build that the tiling rule holds for the planes the CUDA path is
+// given.
+JZ_HOST inline bool roots_tile_particles(const int32_t* n2l_top,
+                                         const int32_t* s0, int32_t n_top,
+                                         int32_t n_leaf, int32_t n_particles) {
+  if (n_top <= 0 || n_top > n_particles || n_leaf <= 0) return false;
+  int32_t expect = 0;
+  for (int32_t i = 0; i < n_top; ++i) {
+    const int32_t l0 = n2l_top[i];
+    const int32_t l1 = n2l_top[i + 1];
+    if (l0 < 0 || l1 < l0 || l1 > n_leaf) return false;
+    const int32_t start = s0[l0];
+    const int32_t count = s0[l1] - s0[l0];
+    if (start != expect || count < 0) return false;
+    expect += count;
+  }
+  return expect == n_particles;
+}
+
+JZ_HOST inline bool roots_cover_particles(const PlaneView& pv, int32_t root,
+                                         int32_t n_particles) {
+  return roots_tile_particles(pv.n2l + pv.n2l_ispl[root],
+                             pv.n2n + pv.n2n_ispl[0], plane_nodes(pv, root),
+                             plane_nodes(pv, 0), n_particles);
 }
 
 // ---------------------------------------------------------------------------
@@ -193,10 +232,11 @@ JZ_HD inline PairCounts refine_counts(const NodeArrays& q, const NodeArrays& s,
   const int32_t nc = plan.c1 - plan.c0;
   switch (plan.action) {
     case kPairEmit:
-      // Unordered walks emit one rectangle per leaf pair; ordered
-      // (directed_half) walks need the mirrored rectangle too, since the
-      // histogram kernel only enumerates one orientation per rectangle.
-      out.n_work = (tp.unique_pairs || nq == ns) ? 1 : 2;
+      // Cross-correlation and unordered walks emit one rectangle per leaf
+      // pair; ordered (directed_half) self-walks need the mirrored rectangle
+      // too, since the histogram kernel only enumerates one orientation per
+      // rectangle.
+      out.n_work = (!tp.self_query || tp.unique_pairs || nq == ns) ? 1 : 2;
       break;
     case kPairExpandQ:
     case kPairExpandS:
@@ -242,8 +282,18 @@ JZ_HD inline bool child_pair_at(const PairCounts& pc, const TravParams& tp,
 // ---------------------------------------------------------------------------
 
 // Total packed node count implied by the planes.
-JZ_HOST inline int32_t total_nodes(const int32_t* n2n_ispl, int32_t nlevels) {
-  return n2n_ispl[nlevels] - nlevels;
+JZ_HOST inline int32_t total_nodes(const int32_t* id_base, int32_t nlevels) {
+  return id_base[nlevels];
+}
+
+// Coarsest non-empty plane.  jztree stops coarsening once a plane would hold a
+// single node, so the packed array often ends with empty planes whose raw ispl
+// offsets repeat; traversal must start at the highest plane with nodes.
+JZ_HOST inline int32_t root_plane(const PlaneView& pv) {
+  for (int32_t p = pv.nlevels - 1; p > 0; --p) {
+    if (plane_nodes(pv, p) > 0) return p;
+  }
+  return 0;
 }
 
 }  // namespace trav

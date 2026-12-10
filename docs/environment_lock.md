@@ -36,6 +36,58 @@ stack, or upstream pin changes.
 `jax.lib.xla_extension` no longer exists in JAX 0.10.2
 (`hasattr(jax.lib, "xla_extension") == False`); see Deviation D001.
 
+## Local upstream modification (required by the jit path)
+
+The pinned clone is **not pristine**: `src/jztree/jax_ext.py` adds
+`disabled_raise_if()` (a context manager that turns `raise_if` into a no-op
+returning `int32(0)`), which the traced tree build needs because jztree's
+allocation guards are `io_callback` branches (Deviation D015).
+
+```
+$ cd ../jztree && git status --short
+ M src/jztree/jax_ext.py     # + def disabled_raise_if(): ... (jax_ext.py:184)
+```
+
+Consequences to keep in mind:
+
+- the GPU `jax.jit` path only works with this patched clone (or an equivalent
+  upstream change); a released `jztree` wheel raises `ImportError` on
+  `disabled_raise_if`, which the code surfaces as "GPU plane traversal
+  unavailable";
+- suppressing the guard moves allocation-failure detection onto us: the
+  traversal status word and the `NaN` poisoning (D016) are the substitute.
+
+## FFI ABI pairing (measured 2026-12-07)
+
+`register_ffi_target` is version-checked by jaxlib, so an artifact and the
+interpreter that loads it must agree:
+
+| artifact built by | loaded under jax 0.10.2 | loaded under jax 0.11.2 |
+|---|---|---|
+| 0.11.2 headers (the `Dec 7 09:22` artifacts) | **fails**: "handler's API version (0.4) is incompatible with the framework's API version (0.3)" | ok |
+| 0.10.2 headers (`scripts/build_ext.py` run inside this lock, `Dec 7 16:47`) | **ok**: cpu + CUDA register, suite green | untested |
+
+So this is a stale-artifact failure, not a source incompatibility: rebuilding in
+the interpreter that will run the tests fixes it, and `scripts/build_ext.py`
+already keys its incremental check on mtime. Rule for every validation run:
+**build with the same interpreter you test with** (V0 step 2 in
+`docs/validation-plan.md`), and never ship a `.so` from a different jaxlib than
+`docs/environment_lock.md` names.
+
+Separately, the cluster bans `webjax` (jaxlib 0.10.2) for GPU **jobs** because of
+a collision-heavy scatter-add regression
+(`~/coder/holi-refactor/docs/reports/GPU_SLOWNESS_REPORT.md` §10.2, §9). That rule
+was written for workloads doing many updates per output index. **Measured here on
+2026-12-08 it does not bind jzradius**: our backward ends with
+`jnp.zeros_like(q_sorted).at[perm].add(g)` where `perm` is a permutation, so each
+index is written once, and the cluster's own probe gives `scatter unique`
+0.04 ns/element against 393.9 (cyclic57) / 540.6 (random57) on this very node.
+Correctness and timing numbers from this environment are therefore both
+meaningful, and `rfftn 256^3 = 1.47 ms` confirms the device is healthy. Table and
+reproduction command: `docs/validation-plan.md` V3 preflight. Re-check the probe
+after any jaxlib change, since this conclusion is a measurement, not a property
+of the code.
+
 ## CUDA / toolchain
 
 | Item | Value |

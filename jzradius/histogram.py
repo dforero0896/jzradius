@@ -1,174 +1,75 @@
-"""Public differentiable radius-histogram API (PLAN.md 7, 11, M6/M7).
+"""Public differentiable radius-histogram API (PLAN.md 7, 11; Rev 4 A5).
 
-``radius_softmax_histogram`` is the user-facing entry point.  It
+``radius_softmax_histogram`` is a ``jax.custom_vjp`` function whose forward and
+backward rules are device programs on a GPU backend:
 
-1. validates the configuration (``RadiusHistogramConfig``),
-2. builds periodic Morton/median-split trees for query and source particles,
-3. descends the dual tree with the verified lower bounds to build leaf-pair work
-   items (the same descent as ``traversal.build_work_items``),
-4. launches the typed-FFI forward kernel, and
-5. wraps the whole thing in ``jax.custom_vjp`` whose backward rule launches the
-   analytic VJP kernel (positions *and* pair weights).
+1. validation is static (dtype, shape, config); no device data is read,
+2. ``jztree.zsort`` + ``jztree.build_tree_hierarchy`` build the Morton
+   hierarchy on device (:func:`jztree_planes`),
+3. one typed-FFI call (:func:`jzradius.ffi.traverse` / ``traverse_cross``)
+   walks the packed planes and returns the padded interaction list plus a
+   device status vector -- no Python level loop, no per-level host sync,
+4. the shared-memory forward/backward kernels produce the histogram and its
+   analytic VJP.
 
-Tree construction currently happens on the host (jztree when running on GPU,
-the median-split scaffold on CPU).  Consequently the function runs eagerly and
-is not ``jax.jit``-able in v1; tracing raises a clear error instead of silently
-producing wrong results.  See docs/limitations.md and the deviation log.
+Because all four steps trace, ``jax.jit``, ``jax.grad`` and
+``jit(value_and_grad)`` all work on a GPU (Rev 4 G5; the eager-only deviation
+D008 is closed by D016).  Tracing requires an explicit ``r_max``: the
+median-spacing default and the value-dependent bin checks need a host read
+(:mod:`jzradius.cpu_path`, eager/CPU only).
+
+A traced program cannot raise, so a violation of something that would be an
+exception eagerly -- interaction-list overflow (``max_work_items``) or hard
+edges beyond ``r_max`` -- poisons the histogram with ``NaN`` instead of
+silently returning an under-counted result.  Eager calls raise.  The CPU
+backend keeps the host-side mirror and remains eager-only.
 """
 
 from __future__ import annotations
 
 from functools import partial
-from typing import Optional, Tuple
+from typing import Optional
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import ffi
+from . import cpu_path, ffi
 from .config import (
     RadiusHistogramConfig,
-    default_r_max,
     r_safe as _r_safe,
-    validate_bin_centers,
     validate_config,
 )
+from .cpu_path import build_radius_trees  # re-export: legacy tests/scripts
+from .cpu_path import _TREE_FALLBACKS  # re-export: scratch/plane_validate.py
 from .errors import JzRadiusError, RadiusConfigError, WorkQueueOverflow
-from .tree_adapter import (
-    RadiusTree,
-    build_naive_radius_tree,
-    build_radius_tree_from_jztree,
-)
-from .traversal import build_work_items
-from .work_queue import build_work_items_device
 
-__all__ = ["radius_softmax_histogram", "build_radius_trees"]
+__all__ = ["radius_softmax_histogram", "build_radius_trees", "jztree_planes"]
 
-_MODES = ("softmax", "gaussian")
+_MODES = ("softmax", "gaussian", "hard")
 
 
 def _is_tracer(x) -> bool:
     return isinstance(x, jax.core.Tracer)
 
 
-def _median_spacing(pos: np.ndarray, boxsize: float, max_samples: int = 256) -> float:
-    """Median nearest-neighbour spacing, estimated on a deterministic subsample."""
-    n = pos.shape[0]
-    if n < 2:
-        return float(boxsize)
-    rng = np.random.default_rng(0)
-    idx = np.arange(n)
-    if n > max_samples:
-        idx = np.sort(rng.choice(n, size=max_samples, replace=False))
-    sample = pos[idx]
-    best = np.full(sample.shape[0], np.inf)
-    chunk = 2048
-    for start in range(0, n, chunk):
-        block = pos[start:start + chunk]
-        d = sample[:, None, :] - block[None, :, :]
-        if boxsize and np.isfinite(boxsize) and boxsize > 0:
-            d = d - boxsize * np.round(d / boxsize)
-        r = np.sqrt(np.sum(d * d, axis=-1))
-        if block.shape[0] == sample.shape[0] and start == 0:
-            np.fill_diagonal(r, np.inf)
-        best = np.minimum(best, r.min(axis=1))
-    finite = best[np.isfinite(best)]
-    if finite.size == 0:
-        return float(boxsize)
-    return float(np.median(finite))
-
-
-def build_radius_trees(
-    pos_query: np.ndarray,
-    pos_source: Optional[np.ndarray],
-    *,
-    boxsize: float,
-    leaf_size: int,
-    prefer_jztree: bool = True,
-) -> Tuple[RadiusTree, RadiusTree, bool]:
-    """Build the query/source trees in sorted space.
-
-    Returns ``(tree_q, tree_s, self_query)``.  On a GPU backend the trees come
-    from jztree (``zsort`` + ``build_tree_hierarchy``); otherwise the
-    median-split scaffold is used so the whole pipeline is testable on CPU.
-    """
-    self_query = pos_source is None
-    if self_query:
-        pos_source = pos_query
-
-    use_jztree = prefer_jztree and jax.default_backend() == "gpu"
-    if use_jztree:
-        return _build_jztree_trees(pos_query, pos_source, boxsize, leaf_size)
-    tree_q = build_naive_radius_tree(pos_query, boxsize=boxsize, leaf_size=leaf_size)
-    tree_s = tree_q if self_query else build_naive_radius_tree(
-        pos_source, boxsize=boxsize, leaf_size=leaf_size
-    )
-    return tree_q, tree_s, self_query
-
-
-_TREE_FALLBACKS: list = []
-
-
-def _build_jztree_trees(pos_query, pos_source, boxsize, leaf_size):
-    import os
-
-    os.environ.setdefault("JZTREE_SKIP_JAX_CUDA_CHECK", "1")
-    import jztree
-    from jztree.tree import TreeConfig, zsort, build_tree_hierarchy
-
-    def one(pos):
-        pos_j = jnp.asarray(pos)
-        posz, idz = zsort(pos_j)
-        th = None
-        # jztree sizes its leaf buffer as ``alloc_fac_nodes * npart`` and can
-        # come up a few entries short for small/irregular inputs
-        # ("Tree-Leaf allocation too small", see D011). Retry with a larger
-        # allocation factor before giving up.
-        for fac in (1.0, 1.5, 2.5):
-            try:
-                th = build_tree_hierarchy(
-                    posz, TreeConfig(max_leaf_size=leaf_size, alloc_fac_nodes=fac)
-                )
-                break
-            except RuntimeError:
-                if fac == 2.5:
-                    raise
-        tree = build_radius_tree_from_jztree(
-            th,
-            np.asarray(posz),
-            np.asarray(idz),
-            boxsize=boxsize,
-            leaf_size=leaf_size,
-        )
-        return tree
-
-    def one_or_scaffold(pos):
-        # jztree's leaf-buffer estimate can be a few entries short for very
-        # small or oddly shaped inputs ("Tree-Leaf allocation too small").
-        # The in-house median-split tree is exact as well (same traversal and
-        # same kernels), only slower to build, so use it as a fallback (D011).
-        try:
-            return one(pos)
-        except Exception:
-            _TREE_FALLBACKS.append(1)
-            return build_naive_radius_tree(pos, boxsize=boxsize, leaf_size=leaf_size)
-
-    tree_q = one_or_scaffold(pos_query)
-    tree_s = tree_q if pos_source is pos_query else None
-    if tree_s is None:
-        tree_s = one_or_scaffold(pos_source)
-    return tree_q, tree_s, pos_source is pos_query
-
-
-def jztree_planes(pos, *, leaf_size: int):
+def jztree_planes(pos, *, leaf_size: int, num_total: Optional[int] = None):
     """Morton sort + a balanced jztree hierarchy, entirely on the device.
 
     Returns ``(posz, idz, hierarchy)``.  The depth comes from jztree's own
     configuration (``coarse_fac=4``, ``stop_coarsen=1``) so the packed planes
     are already a balanced multi-level tree: no host-side re-balancing pass is
     needed (this replaces the ``add_balancing_levels`` host fix of D014).  The
-    allocation factor is retried because jztree's node-count estimate can come
-    up short on irregular inputs (D011).
+    allocation factor is retried eagerly because jztree's node-count estimate
+    can come up short on irregular inputs (D011); under tracing there is no
+    retry, so a single conservative factor is used and jztree's ``io_callback``
+    guards are suppressed to keep the whole program device-resident.
+
+    ``num_total`` is the *global* particle count the hierarchy is sized from.
+    Outside a mesh it is ``None`` and jztree falls back to the local length;
+    inside ``shard_map`` jztree refuses a bare array (``tree.py`` calls
+    ``get_num_total(..., default_to_length=not in_shard_map_context())``), so
+    the sharded path must pass ``shard_length * n_devices`` here.
     """
     import os
 
@@ -176,11 +77,44 @@ def jztree_planes(pos, *, leaf_size: int):
     from jztree.tree import TreeConfig, build_tree_hierarchy, zsort
 
     posz, idz = zsort(pos)
+    if num_total is not None:
+        from jztree.data import Pos
+
+        posz_for_tree = Pos(pos=posz, num_total=int(num_total))
+    else:
+        posz_for_tree = posz
+    if _is_tracer(pos):
+        # Under jit there is no retry: use a static, conservative allocation
+        # factor and suppress jztree's io_callback error guards so the whole
+        # program remains device-resident.  jzradius reports traversal
+        # overflow through its own device status (see `_hist_core_fwd`).
+        try:
+            from jztree.jax_ext import disabled_raise_if
+        except ImportError as exc:  # released jztree without the D015 patch
+            raise JzRadiusError(
+                "jax.jit needs jztree's `disabled_raise_if` context manager, "
+                "which is not in the released package (D015). Apply "
+                "`patches/jztree-disabled_raise_if.patch` to the jztree "
+                "checkout (see docs/installation.md), or call eagerly."
+            ) from exc
+
+        with disabled_raise_if():
+            th = build_tree_hierarchy(
+                posz_for_tree,
+                TreeConfig(
+                    max_leaf_size=int(leaf_size),
+                    coarse_fac=4.0,
+                    stop_coarsen=1,
+                    alloc_fac_nodes=4.0,
+                ),
+            )
+        return posz, idz.astype(jnp.int32), th
+
     last_error = None
     for fac in (2.0, 4.0, 1.0):
         try:
             th = build_tree_hierarchy(
-                posz,
+                posz_for_tree,
                 TreeConfig(
                     max_leaf_size=int(leaf_size),
                     coarse_fac=4.0,
@@ -194,41 +128,290 @@ def jztree_planes(pos, *, leaf_size: int):
     raise JzRadiusError(f"jztree hierarchy build failed: {last_error}")
 
 
-def _try_planes(pos, *, leaf_size: int):
-    """Plane hierarchy for the production device path, or ``None`` to fall back."""
+class _PlaneUnavailable(JzRadiusError):
+    """The device plane hierarchy could not be built (carries the cause)."""
+
+    def __init__(self, side: str, cause: BaseException):
+        super().__init__(
+            f"GPU plane traversal unavailable for the {side} tree: {cause!r}"
+        )
+        self.side = side
+        self.cause = cause
+
+
+def _try_planes(pos, *, leaf_size: int, side: str, num_total: Optional[int] = None):
+    """Plane hierarchy for the production device path, or the failure cause."""
     try:
-        return jztree_planes(pos, leaf_size=leaf_size)
-    except Exception:
+        return jztree_planes(pos, leaf_size=leaf_size, num_total=num_total), None
+    except Exception as exc:  # keep the cause: the caller must not mask it
         _TREE_FALLBACKS.append(1)
-        return None
+        return None, _PlaneUnavailable(side, exc)
 
 
-def _prepare_centers_and_rmax(pos_np, centers, r_max, temperature, boxsize):
+def _resolve_centers_and_rmax(
+    pos, centers, r_max, temperature, boxsize, mode="softmax"
+):
+    """Dispatch bin/``r_max`` resolution onto the traced or eager branch."""
+    if _is_tracer(pos):
+        return _resolve_centers_and_rmax_traced(centers, r_max, mode, pos.dtype)
+    return cpu_path.resolve_centers_and_rmax_eager(
+        pos, centers, r_max, temperature, boxsize, mode
+    )
+
+
+def _resolve_centers_and_rmax_traced(centers, r_max, mode, dtype):
+    """Trace-safe bin resolution: static shapes only, explicit ``r_max``.
+
+    Returns ``(bins, r_max, config_ok)``.  ``config_ok`` is a *device* scalar:
+    the one value-dependent check that can be cheaply evaluated on device (hard
+    edges must not exceed ``r_max``, otherwise the last bins are unreachable and
+    the pair set silently shrinks) is folded into the caller's loud-failure
+    flag instead of raising, because a traced program cannot raise.
+    """
     if r_max is None:
-        if centers is None:
-            raise RadiusConfigError("provide bin_centers or r_max")
-        r_max = default_r_max(
-            np.asarray(centers, dtype=np.float64),
-            temperature,
-            _median_spacing(pos_np, float(boxsize)),
+        raise RadiusConfigError(
+            "r_max must be provided explicitly when tracing; the "
+            "median-spacing default needs host access"
         )
     r_max = float(r_max)
+    # Bin values are held in the particle dtype so the kernels receive one
+    # scalar type for positions, weights and centres.  In a float32 script the
+    # edge/centre checks must tolerate the float32 rounding of a decimal edge
+    # (e.g. 0.05 -> 0.0500000007), otherwise a valid request aborts.
+    eps = np.finfo(np.float32).eps if dtype == jnp.float32 else 1e-12
+    tol = 8.0 * float(eps) * max(1.0, abs(r_max))
+    if mode == "hard":
+        if centers is None:
+            raise RadiusConfigError("hard mode requires bin_edges")
+        edges = jnp.asarray(centers, dtype=dtype)
+        if edges.ndim != 1 or edges.shape[0] < 2:
+            raise RadiusConfigError(
+                "bin_edges must be a 1-D array with at least two edges"
+            )
+        return edges, r_max, jnp.all(edges <= r_max + tol)
     if centers is None:
-        centers_np = np.linspace(0.0, r_max, 32, dtype=np.float64)
-    else:
-        centers_np = validate_bin_centers(centers)
-    if centers_np[-1] > r_max + 1e-12 * max(1.0, abs(r_max)):
-        raise RadiusConfigError(
-            f"largest bin center {centers_np[-1]} exceeds r_max={r_max}"
+        centers_j = jnp.linspace(0.0, r_max, 32, dtype=dtype)
+        return centers_j, r_max, jnp.array(True)
+    centers_j = jnp.asarray(centers, dtype=dtype)
+    if centers_j.ndim != 1 or centers_j.shape[0] < 1:
+        raise RadiusConfigError("bin_centers must be a non-empty 1-D array")
+    return centers_j, r_max, jnp.all(centers_j <= r_max + tol)
+
+
+def _check_status_eager(counts, max_work_items: int) -> None:
+    """Eager-only: read the traversal status word once and raise on trouble.
+
+    ``counts = [n_work, status, steps]`` comes back from the traversal op on
+    device.  Status 1 is an interaction-list overflow, status 2 means the
+    packed planes are inconsistent.  This is the only kind of device-to-host
+    read in the production call, and it never runs inside a trace (Rev 4 G3).
+    ``max_work_items`` names the caller's hard limit; the per-call capacity that
+    actually tripped is reported by :func:`_traverse_plane_eager`.
+    """
+    status = int(np.asarray(counts)[1])
+    if status == 4:
+        raise JzRadiusError(
+            "device traversal exhausted its kernel-launch budget with pairs "
+            "still on the frontier; the interaction list is truncated (D025)"
         )
-    return centers_np, r_max
+    if status == 2:
+        raise JzRadiusError(
+            "device traversal rejected inconsistent packed tree planes "
+            "(empty plane below the root, or offsets that do not describe a "
+            "dense packed hierarchy)"
+        )
+    if status:
+        raise WorkQueueOverflow(
+            "device traversal interaction list overflowed "
+            f"(max_work_items={int(max_work_items)})"
+        )
 
 
-def radius_softmax_histogram(
+def _traverse_plane_eager(run, work_cap: int, frontier_cap: int,
+                          max_work_items: int, *, growth: int = 4,
+                          retries: int = 3):
+    """Eager plane traversal with Rev 4's grow-and-retry overflow fallback.
+
+    A2 sizes the interaction list from static shapes only.  That is an
+    *estimate*, not a bound, and there are two independent device resources that
+    can be exhausted: the interaction list (rows emitted) and the frontier
+    (node pairs held simultaneously).  Both are grown here and reported back so
+    the caller can cache a good size.  Rev 4 §6 prescribes exactly this remedy
+    for the "static work_cap wastes memory or overflows" risk; a trace cannot
+    retry, so it poisons instead (D016).
+
+    Retrying is safe: the compaction is prefix-sum based, so a larger capacity
+    yields the same list plus the rows that did not fit before, never a
+    different pair set.
+    """
+    work_cap, frontier_cap = int(work_cap), int(frontier_cap)
+    for attempt in range(int(retries) + 1):
+        work, status = run(work_cap, frontier_cap)
+        word = int(np.asarray(status)[1])
+        if word == 2:
+            raise JzRadiusError(
+                "device traversal rejected inconsistent packed tree planes "
+                "(empty plane below the root, or offsets that do not describe "
+                "a dense packed hierarchy)"
+            )
+        if word == 4:
+            raise JzRadiusError(
+                "device traversal ran out of its fixed kernel-launch budget "
+                f"(2*nlevels+1 steps) with pairs still on the frontier: the "
+                f"interaction list would be truncated at work_cap={work_cap}. "
+                "This indicates a packed hierarchy whose depth does not match "
+                "its plane count (D025)."
+            )
+        if word == 0:
+            return work, status, work_cap, frontier_cap
+        bigger_work = min(int(max_work_items), work_cap * int(growth))
+        # 1 << 24 is the traversal handler's own frontier clamp; growing past
+        # the 1 << 22 starting point is what dense radii with small leaves need
+        # (see `_caps`).
+        bigger_front = min(1 << 24, frontier_cap * int(growth))
+        if bigger_work <= work_cap and bigger_front <= frontier_cap:
+            raise WorkQueueOverflow(
+                f"device traversal exceeded work_cap={work_cap} / "
+                f"frontier_cap={frontier_cap} and cannot grow further "
+                f"(max_work_items={int(max_work_items)}, frontier ceiling "
+                f"1<<24; attempt {attempt + 1})"
+            )
+        work_cap, frontier_cap = bigger_work, bigger_front
+    raise WorkQueueOverflow(
+        f"device traversal still overflowed after growing to work_cap="
+        f"{work_cap} frontier_cap={frontier_cap} "
+        f"(max_work_items={int(max_work_items)})"
+    )
+
+
+def _sharded_hist_core(
+    q, s, wq, ws, centers, *, self_query, pair_convention, temperature, boxsize,
+    r_max, leaf_size, mode, max_work_items, has_wq, has_ws, mesh, exchange,
+):
+    """Two-point counts over a device mesh (plan Phases 1-2).
+
+    **Cross** (``self_query=False``): the query catalogue is split along the
+    mesh axis and the source is replicated.  Each device walks its own shard
+    against the full source and the per-shard histograms are summed with
+    ``psum``.  Every ordered pair ``(i in shard k, j in source)`` is visited on
+    exactly one device.
+
+    **Self** (``self_query=True``): the source is the query itself, laid out as
+    a per-device *suffix* starting at the shard (device ``k`` sees rows
+    ``[kL, kL + N_pad)`` of the padded catalogue).  With the kernel's
+    global-index unordered rule (``unique_cross``) that visits each unordered
+    pair exactly once, so the total work stays at the usual ``N^2 / 2`` instead
+    of the ``N^2`` a full-source cross walk would spend.  Pair identity is the
+    *global input index*: both arrays' ``orig`` share the same ``kL`` origin, so
+    comparing their local values is the global comparison.  Only
+    ``pair_convention="unique"`` is implemented; ``directed_half`` would need an
+    "exclude i == j" rule that is not written yet and is refused.
+
+    Capacities are per shard: ``max_work_items`` and the frontier ceiling
+    ``_caps`` derives from it both describe *one device's* buffers, because
+    ``_caps`` reads the static plane shapes of the shard it runs on.
+    """
+    try:
+        from jax import shard_map            # jax >= 0.8
+    except ImportError:                      # pragma: no cover - older jax
+        from jax.experimental.shard_map import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    from .mesh import mesh_size, pad_for_sharding, shard_leading_axis
+
+    axis = mesh.axis_names[0]
+    ndev = mesh_size(mesh)
+
+    if exchange:
+        raise NotImplementedError(
+            "exchange=True (input already split across processes) is Phase 5 "
+            "of docs/multidevice-plan.md; Phase 1 shards one process's arrays "
+            "over its devices"
+        )
+    if self_query and pair_convention != "unique":
+        raise RadiusConfigError(
+            "sharded self-correlation implements pair_convention='unique' "
+            "only; 'directed_half' needs a distinct global i != j rule "
+            "(docs/multidevice-plan.md, Phase 2)"
+        )
+    if jax.default_backend() != "gpu":
+        raise NotImplementedError(
+            "the sharded path needs the device traversal; the CPU mirror is "
+            "eager-only and cannot run under shard_map (D019)"
+        )
+
+    if centers is None:
+        # Resolve the default bins here so every shard_map operand is a real
+        # array: `None` is an empty pytree leaf and would desynchronise the
+        # in_specs tuple from the argument list.
+        centers, r_max, _ = _resolve_centers_and_rmax(
+            q, None, r_max, temperature, boxsize, mode
+        )
+
+    q_pad, wq_pad, nq_pad = pad_for_sharding(q, wq, ndev)
+    sharded_q = shard_leading_axis(q_pad, mesh, axis)
+    sharded_wq = shard_leading_axis(wq_pad, mesh, axis)
+    shard_len = nq_pad // ndev
+
+    # jztree sizes each device's hierarchy from `num_total // ndev`, so each
+    # side gets the global count that would put its own local length on a
+    # device: the padded query count, and the source count times the device
+    # count (the source operand is replicated, so its "global" count is the
+    # local length on every device).
+    if self_query:
+        ws_pad = pad_for_sharding(q, ws, ndev)[1]
+        # One extra padded-catalogue's worth of rows lets every device take a
+        # fixed-size N_pad window [kL, kL + N_pad) of the *suffix* source.
+        # Device k only needs the real suffix [kL, N_pad); the last kL rows of
+        # its window are a wrap-around copy of the head of the catalogue.  Do
+        # NOT pad with identical filler positions (the column mean): millions
+        # of coincident points build a degenerate tree and make the walk ~6x
+        # slower at D=2-3 (measured).  The wrap copy reuses real positions with
+        # zero weight, so it is spatially ordinary and contributes nothing.
+        s_ext = jnp.concatenate([q_pad, q_pad], axis=0)
+        ws_ext = jnp.concatenate(
+            [ws_pad, jnp.zeros((nq_pad,), dtype=q.dtype)], axis=0
+        )
+        plane_num_totals = (int(nq_pad), int(nq_pad) * int(ndev))
+    else:
+        s_ext = s
+        ws_ext = ws
+        plane_num_totals = (int(nq_pad), int(s.shape[0]) * int(ndev))
+
+    def _per_device(q_, s_, wq_, ws_, c_):
+        if self_query:
+            k = jax.lax.axis_index(axis)
+            s_ = jax.lax.dynamic_slice_in_dim(s_, k * shard_len, nq_pad, axis=0)
+            ws_ = jax.lax.dynamic_slice_in_dim(ws_, k * shard_len, nq_pad, axis=0)
+        counts = _hist_core(
+            q_, s_, wq_, ws_, c_,
+            # The traversal is a cross walk in both cases: for a sharded self
+            # correlation the source is a different tree over the same
+            # catalogue, and the unordered rule is applied per particle below.
+            False, pair_convention, temperature, boxsize, r_max, leaf_size,
+            mode, max_work_items,
+            # the padded weights are explicit now, so the "absent weight"
+            # folding must stay off: its zeros are what makes padding harmless
+            True, True, False, False,
+            plane_num_totals,
+            bool(self_query),
+        )
+        return jax.lax.psum(counts, axis)
+
+    return shard_map(
+        _per_device,
+        mesh=mesh,
+        in_specs=(P(axis), P(None), P(axis), P(None), P(None)),
+        out_specs=P(None),
+    )(sharded_q, s_ext, sharded_wq, ws_ext, centers)
+
+
+def _radius_softmax_histogram_impl(
     pos_query,
     pos_source=None,
     bin_centers=None,
     *,
+    bin_edges=None,
     temperature: float = 0.05,
     boxsize: float,
     r_max: Optional[float] = None,
@@ -240,19 +423,10 @@ def radius_softmax_histogram(
     deterministic: bool = False,
     mode: str = "softmax",
     max_work_items: int = 1 << 22,
+    sharding_mesh=None,
+    exchange: bool = False,
 ):
-    """Differentiable soft histogram of periodic two-point distances.
-
-    Parameters follow PLAN.md 7.2.  ``bin_centers`` defaults to 32 bins spanning
-    ``(0, r_max)``.  ``self_query`` defaults to ``pos_source is None``; with
-    ``self_query=True`` and ``pair_convention="unique"`` each unordered pair is
-    counted once (orientation fixed in tree-sorted index space, PLAN.md D006).
-
-    The function is ``jax.grad``/``value_and_grad``-able through the
-    ``custom_vjp`` below.  It is not ``jax.jit``-able in v1 because the Morton /
-    median-split tree and the dual-tree work items are built on the host; see
-    docs/limitations.md.
-    """
+    """Internal implementation; use :func:`radius_softmax_histogram`."""
     if mode not in _MODES:
         raise RadiusConfigError(f"mode must be one of {_MODES}, got {mode!r}")
     if pair_convention not in ("unique", "directed_half"):
@@ -327,9 +501,34 @@ def radius_softmax_histogram(
     fold_ws_into_wq = self_query and has_wq and not has_ws
     fold_wq_into_ws = self_query and has_ws and not has_wq
 
-    centers = (
-        None if bin_centers is None else jnp.asarray(bin_centers, dtype=jnp.float64)
-    )
+    if mode == "hard":
+        if bin_edges is None:
+            raise RadiusConfigError("mode='hard' requires bin_edges")
+        if bin_centers is not None:
+            raise RadiusConfigError(
+                "pass bin_edges for mode='hard', not bin_centers"
+            )
+        centers = jnp.asarray(bin_edges, dtype=q.dtype)
+    else:
+        if bin_edges is not None:
+            raise RadiusConfigError(
+                "bin_edges is only valid with mode='hard'"
+            )
+        centers = (
+            None
+            if bin_centers is None
+            else jnp.asarray(bin_centers, dtype=q.dtype)
+        )
+    if sharding_mesh is not None and sharding_mesh.axis_names:
+        return _sharded_hist_core(
+            q, s, wq, ws, centers,
+            self_query=self_query, pair_convention=pair_convention,
+            temperature=float(temperature), boxsize=float(boxsize),
+            r_max=None if r_max is None else float(r_max),
+            leaf_size=int(leaf_size), mode=mode,
+            max_work_items=int(max_work_items), has_wq=has_wq, has_ws=has_ws,
+            mesh=sharding_mesh, exchange=exchange,
+        )
     return _hist_core(
         q,
         s,
@@ -351,9 +550,87 @@ def radius_softmax_histogram(
     )
 
 
+def radius_softmax_histogram(
+    pos_query,
+    pos_source=None,
+    bin_centers=None,
+    *,
+    bin_edges=None,
+    temperature: float = 0.05,
+    boxsize: float,
+    r_max: Optional[float] = None,
+    weights_query=None,
+    weights_source=None,
+    self_query: Optional[bool] = None,
+    pair_convention: str = "unique",
+    leaf_size: int = 32,
+    deterministic: bool = False,
+    mode: str = "softmax",
+    max_work_items: int = 1 << 22,
+    sharding_mesh=None,
+    exchange: bool = False,
+):
+    """Differentiable soft histogram of periodic two-point distances.
+
+    Parameters follow PLAN.md 7.2.  ``bin_centers`` defaults to 32 bins spanning
+    ``(0, r_max)``.  ``mode="hard"`` instead requires ``bin_edges`` and counts
+    each accepted pair in the half-open bin ``[edge_k, edge_{k+1})``: its
+    coordinate derivative is zero (the bin assignment is piecewise constant in
+    ``r``) while the weight derivative is the exact count derivative
+    ``dL/dwq_i = pair_scale * sum_j w_s_j g_[k(r_ij)]``.  ``self_query``
+    defaults to ``pos_source is None``; with ``self_query=True`` and
+    ``pair_convention="unique"`` each unordered pair is counted once
+    (orientation fixed in input-index space, PLAN.md D006/D010).
+
+    Positions, weights and bin centres may be float32 or float64, all in the
+    same dtype, and the histogram comes back in that dtype.  jzradius does
+    **not** require ``jax_enable_x64``: the kernels stage positions and the
+    pair arithmetic in double precision, so a float32 script computes the same
+    pair set and only stores the result in float32.
+
+    On a GPU backend the whole call is a device program: tree construction,
+    plane traversal and pair counting, forward and backward.  It is therefore
+    ``jax.jit``-able, and ``jax.grad``/``value_and_grad`` use the analytic
+    kernel VJP.  Tracing requires an explicit ``r_max`` and a conservative
+    ``max_work_items``: inside a trace a violation (overflow, or hard edges
+    beyond ``r_max``) turns the histogram into ``NaN`` rather than raising,
+    while eager calls raise :class:`~jzradius.errors.WorkQueueOverflow` /
+    :class:`~jzradius.errors.JzRadiusError`.  ``leaf_size`` sizes both the
+    jztree leaves and the CUDA shared-memory staging buffer.  The CPU backend
+    uses the host mirror and stays eager-only (docs/limitations.md).
+
+    ``sharding_mesh`` distributes the *query* catalogue over the devices of a
+    mesh (``jzradius.create_sharding_mesh()``) and replicates the source,
+    summing the per-device histograms.  Phase 1 of ``docs/multidevice-plan.md``
+    covers cross correlations only: a sharded self-correlation is refused, and
+    so are ``exchange=True`` (multi-node) and the CPU backend.  With a mesh the
+    call is traced, so ``r_max`` must be explicit, and ``max_work_items`` and
+    the derived frontier ceiling describe **one device**.
+    """
+    return _radius_softmax_histogram_impl(
+        pos_query,
+        pos_source,
+        bin_centers,
+        bin_edges=bin_edges,
+        temperature=temperature,
+        boxsize=boxsize,
+        r_max=r_max,
+        weights_query=weights_query,
+        weights_source=weights_source,
+        self_query=self_query,
+        pair_convention=pair_convention,
+        leaf_size=leaf_size,
+        deterministic=deterministic,
+        mode=mode,
+        max_work_items=max_work_items,
+        sharding_mesh=sharding_mesh,
+        exchange=exchange,
+    )
+
+
 @partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(5, 17)),
+    nondiff_argnums=tuple(range(5, 19)),
 )
 def _hist_core(
     pos_q,
@@ -373,11 +650,13 @@ def _hist_core(
     has_ws,
     fold_ws_into_wq,
     fold_wq_into_ws,
+    plane_num_totals=(None, None),
+    unique_cross=False,
 ):
     return _hist_core_fwd(
         pos_q, pos_s, wq, ws, centers, self_query, pair_convention, temperature,
         boxsize, r_max, leaf_size, mode, max_work_items, has_wq, has_ws,
-        fold_ws_into_wq, fold_wq_into_ws,
+        fold_ws_into_wq, fold_wq_into_ws, plane_num_totals, unique_cross,
     )[0]
 
 
@@ -399,18 +678,25 @@ def _hist_core_fwd(
     has_ws,
     fold_ws_into_wq,
     fold_wq_into_ws,
+    plane_num_totals=(None, None),
+    unique_cross=False,
 ):
-    if _is_tracer(pos_q) or _is_tracer(pos_s):
-        raise JzRadiusError(
-            "radius_softmax_histogram builds host-side trees and is not jit-able "
-            "in v1; call it eagerly (jax.grad/value_and_grad work eagerly)"
-        )
-    q_np = np.asarray(pos_q, dtype=np.float64)
-    s_np = q_np if self_query else np.asarray(pos_s, dtype=np.float64)
-    centers_np, r_max = _prepare_centers_and_rmax(
-        q_np, None if centers is None else np.asarray(centers), r_max,
-        temperature, boxsize,
+    traced = _is_tracer(pos_q) or _is_tracer(pos_s)
+    centers_j, r_max, config_ok = _resolve_centers_and_rmax(
+        pos_q, centers, r_max, temperature, boxsize, mode
     )
+    dtype_name = pos_q.dtype.name
+
+    # Effective leaf size.  jztree returns a *zero-leaf* hierarchy when the
+    # catalogue is no larger than max_leaf_size (measured on device: N=20,
+    # leaf_size=32 gives ispl_n2n = [0, 0] and n_top = 0), which the traversal
+    # can only reject.  Clamping to at most N//2 guarantees at least two leaves
+    # and keeps the shared-memory staging bound (max_leaf_size) consistent with
+    # the tree that was actually built.
+    n_min = (int(pos_q.shape[0]) if self_query
+             else min(int(pos_q.shape[0]), int(pos_s.shape[0])))
+    leaf_eff = max(1, min(int(leaf_size), n_min // 2))
+
     cfg = RadiusHistogramConfig(
         boxsize=float(boxsize),
         r_max=float(r_max),
@@ -418,8 +704,8 @@ def _hist_core_fwd(
         mode=mode,
         self_query=bool(self_query),
         pair_convention=pair_convention,
-        leaf_size=int(leaf_size),
-        dtype=np.dtype(q_np.dtype).name,
+        leaf_size=leaf_eff,
+        dtype=dtype_name,
         deterministic=False,
         max_work_items=int(max_work_items),
     )
@@ -428,91 +714,177 @@ def _hist_core_fwd(
     # Only `unique` enumerates unordered pairs once; `directed_half` walks all
     # ordered i != j pairs and halves the contribution (PLAN.md 6.5).
     triangular = pair_convention == "unique"
-    centers_j = jnp.asarray(centers_np, dtype=jnp.float64)
-    eps = 1e-30 if q_np.dtype == np.float32 else 1e-60
-    r_safe_val = _r_safe(float(boxsize), np.dtype(q_np.dtype).name)
+    eps = 1e-30 if dtype_name == "float32" else 1e-60
+    r_safe_val = _r_safe(float(boxsize), dtype_name)
     pair_scale = 0.5 if pair_convention == "directed_half" else 1.0
 
     # Production path on the GPU: one device op walks the packed planes and
-    # returns the interaction list (PLAN_ADDENDUM Rev 3, G1/G2/G5).  There is
-    # no Python level loop here and no device data touches the host: the walk,
-    # its scan compaction and the box pass all run in kernels.
-    planes = None
-    if jax.default_backend() == "gpu" and self_query:
-        planes = _try_planes(pos_q, leaf_size=int(leaf_size))
+    # returns the interaction list (Rev 4 G1/G2/G3).  There is no Python level
+    # loop here and no device data touches the host: the walk, its scan
+    # compaction and the box pass all run in kernels.
+    planes_q = None
+    planes_s = None
+    failure = None
+    ntot_q, ntot_s = plane_num_totals
+    if jax.default_backend() == "gpu":
+        planes_q, failure = _try_planes(pos_q, leaf_size=leaf_eff,
+                                        side="query", num_total=ntot_q)
+        if planes_q is not None and not self_query:
+            planes_s, source_failure = _try_planes(
+                pos_s, leaf_size=leaf_eff, side="source", num_total=ntot_s)
+            failure = failure or source_failure
 
-    if planes is not None:
-        posz, idz, th = planes
-        nlevels = int(th.ispl_n2n.ispl.shape[0]) - 1
-        n_nodes = int(th.ispl_n2n.data.shape[0]) - nlevels
-        work_cap = min(max(1024, 16 * n_nodes), int(max_work_items))
+    status = None
+    if planes_q is not None and (self_query or planes_s is not None):
+        posz_q, idz_q, th_q = planes_q
+        # The packed node buffer is a static upper bound on the live node
+        # count.  Using its shape avoids a device-to-host read of `ispl`
+        # before the traversal; `max_work_items` still bounds the allocation.
+        # jztree may over-allocate this buffer, so the bound is conservative.
+        n_nodes_q = int(th_q.ispl_n2n.data.shape[0])
+        n_nodes_s = (n_nodes_q if self_query
+                     else int(planes_s[2].ispl_n2n.data.shape[0]))
+        n_nodes_bound = n_nodes_q + (0 if self_query else n_nodes_s)
         prune_tol = (
             8.0 * np.finfo(np.float64).eps * float(boxsize) if boxsize > 0 else 0.0
         )
-        work_j, counts = ffi.traverse(
-            th.ispl_n2n.data,
-            th.ispl_n2n.ispl,
-            th.ispl_n2l.data,
-            th.ispl_n2l.ispl,
-            posz,
-            work_cap=work_cap,
-            self_query=True,
-            unique_pairs=triangular,
-            r_max=float(r_max),
-            prune_tol=prune_tol,
-            boxsize=float(boxsize),
-        )
-        if int(np.asarray(counts)[1]):
-            raise WorkQueueOverflow(
-                "device traversal interaction list overflowed "
-                f"max_work_items={int(max_work_items)}"
+
+        def _caps():
+            # Static estimates only (Rev 4 A2): derived from packed-buffer
+            # shapes, never from device data.  Two resources are sized: the
+            # interaction list and the frontier.  For a cross walk the frontier
+            # holds pairs from *two* trees, so its natural scale is the product
+            # of the node counts -- a multiple of max(q, s) cannot represent it
+            # (measured: N=1e4, r_max=0.3L needed ~2.3e5 pairs against a 64x
+            # bound of 8e4, which aborted the walk before any leaf was emitted).
+            if self_query:
+                work = min(max(1024, 16 * n_nodes_bound), int(max_work_items))
+                front = min(1 << 22, max(4096, 64 * n_nodes_bound))
+            else:
+                product = n_nodes_q * n_nodes_s
+                work = min(max(1024, product), int(max_work_items))
+                front = min(1 << 22, max(4096, product))
+            # A traced call cannot grow and retry, so the static node-count
+            # hint must not silently cap an explicitly larger request: dense
+            # radii need more work rows than 16 * n_nodes.  A cap in the dense
+            # regime (>= 1 << 27) is read as the caller's requested capacity;
+            # ordinary caps keep the static estimate, so small problems do not
+            # allocate the cap.
+            if traced and int(max_work_items) >= (1 << 27):
+                work = int(max_work_items)
+                # The frontier is a *separate* resource from the interaction
+                # list: a dense walk holds more simultaneous node pairs than it
+                # ever emits leaf rows.  The traversal handler allows up to
+                # kFrontierMax (1 << 26), so the same dense request raises the
+                # Python ceiling to match -- otherwise the walk aborts before it
+                # reaches the leaves (measured: leaf 128 at s_max = 149 Mpc/h
+                # needed ~14M frontier pairs and returned NaN under the 1 << 22
+                # default; leaf 64 on the same request needs more than 1 << 24).
+                front = min(1 << 26, max(front, 64 * n_nodes_bound))
+            return work, front
+
+        if self_query:
+            def run(cap, fcap):
+                return ffi.traverse(
+                    th_q.ispl_n2n.data,
+                    th_q.ispl_n2n.ispl,
+                    th_q.ispl_n2l.data,
+                    th_q.ispl_n2l.ispl,
+                    posz_q,
+                    work_cap=cap,
+                    frontier_cap=fcap,
+                    self_query=True,
+                    unique_pairs=triangular,
+                    r_max=float(r_max),
+                    prune_tol=prune_tol,
+                    boxsize=float(boxsize),
+                )
+            perm_q = idz_q
+            perm_s = idz_q
+            q_sorted = posz_q
+            s_sorted = posz_q
+        else:
+            posz_s, idz_s, th_s = planes_s
+
+            def run(cap, fcap):
+                return ffi.traverse_cross(
+                    th_q.ispl_n2n.data,
+                    th_q.ispl_n2n.ispl,
+                    th_q.ispl_n2l.data,
+                    th_q.ispl_n2l.ispl,
+                    posz_q,
+                    th_s.ispl_n2n.data,
+                    th_s.ispl_n2n.ispl,
+                    th_s.ispl_n2l.data,
+                    th_s.ispl_n2l.ispl,
+                    posz_s,
+                    work_cap=cap,
+                    frontier_cap=fcap,
+                    unique_pairs=False,
+                    r_max=float(r_max),
+                    prune_tol=prune_tol,
+                    boxsize=float(boxsize),
+                )
+            perm_q = idz_q
+            perm_s = idz_s
+            q_sorted = posz_q
+            s_sorted = posz_s
+
+        if traced:
+            # No host read inside a trace: one attempt at the static capacity,
+            # and the status word becomes the NaN flag below (D016).
+            work_cap, frontier_cap = _caps()
+            work_j, status = run(work_cap, frontier_cap)
+        else:
+            # Eager: the single status read G3 allows, plus the grow-and-retry
+            # that makes the static estimate safe for dense radii (D021).
+            work_j, status, work_cap, frontier_cap = _traverse_plane_eager(
+                run, *_caps(), int(max_work_items)
             )
-        perm_q = idz
-        perm_s = idz
-        q_sorted = posz
-        s_sorted = posz
         wq_sorted = jnp.take(wq, perm_q, axis=0)
         ws_sorted = jnp.take(ws, perm_s, axis=0)
         n_work = work_cap
-    else:
-        tree_q, tree_s, derived_self = build_radius_trees(
-            q_np, None if self_query else s_np, boxsize=float(boxsize),
-            leaf_size=int(leaf_size),
+    elif jax.default_backend() == "gpu":
+        # The GPU production path is the plane traversal.  Do not silently
+        # fall back to the old host-flattened work queue: that reintroduces
+        # the exact host work this phase removes.  The original cause is kept
+        # so a jztree allocation failure is not mistaken for a platform gap.
+        raise failure or JzRadiusError(
+            "GPU plane traversal unavailable; refusing to fall back to the "
+            "legacy host-tree GPU path"
         )
-        if derived_self != bool(self_query):
-            raise JzRadiusError("internal error: tree self-query mismatch")
-        # Device-side level-by-level queue on GPU (D013); the interpreted
-        # descent stays on CPU, where the tests cross-check it.
-        if jax.default_backend() == "gpu":
-            work = build_work_items_device(
-                tree_q,
-                tree_s,
-                r_max=float(r_max),
-                boxsize=float(boxsize),
-                max_work_items=int(max_work_items),
-                unique_pairs=triangular,
+    else:
+        if traced:
+            raise JzRadiusError(
+                "jax.jit currently supports the GPU plane traversal only; "
+                "the CPU mirror still builds trees on the host "
+                "(jzradius.cpu_path)"
             )
-        else:
-            work = build_work_items(
-                tree_q,
-                tree_s,
-                r_max=float(r_max),
-                boxsize=float(boxsize),
-                max_work_items=int(max_work_items),
-                unique_pairs=triangular,
-            )
-        work_j = jnp.asarray(work, dtype=jnp.int32)
-        n_work = int(work_j.shape[0])
-        perm_q = jnp.asarray(tree_q.sorted_to_orig, dtype=jnp.int32)
-        perm_s = jnp.asarray(tree_s.sorted_to_orig, dtype=jnp.int32)
-        q_sorted = jnp.take(pos_q, perm_q, axis=0)
-        s_sorted = jnp.take(pos_s, perm_s, axis=0)
-        wq_sorted = jnp.take(wq, perm_q, axis=0)
-        ws_sorted = jnp.take(ws, perm_s, axis=0)
+        host = cpu_path.host_work_items(
+            pos_q,
+            pos_s,
+            wq,
+            ws,
+            self_query=bool(self_query),
+            triangular=triangular,
+            boxsize=float(boxsize),
+            r_max=float(r_max),
+            leaf_size=leaf_eff,
+            max_work_items=int(max_work_items),
+        )
+        work_j = host["work"]
+        n_work = host["n_work"]
+        perm_q = host["perm_q"]
+        perm_s = host["perm_s"]
+        q_sorted = host["q_sorted"]
+        s_sorted = host["s_sorted"]
+        wq_sorted = host["wq_sorted"]
+        ws_sorted = host["ws_sorted"]
+    n_bins = int(centers_j.shape[0]) - (1 if mode == "hard" else 0)
     params = ffi.build_params(
-        n_q=int(q_np.shape[0]),
-        n_s=int(s_np.shape[0]),
-        n_bins=int(centers_np.size),
+        n_q=int(pos_q.shape[0]),
+        n_s=int(pos_s.shape[0]),
+        n_bins=n_bins,
         n_work=n_work,
         self_query=bool(self_query),
         triangular=triangular,
@@ -523,14 +895,29 @@ def _hist_core_fwd(
         eps=eps,
         r_safe=r_safe_val,
         pair_scale=pair_scale,
+        max_leaf_size=leaf_eff,
+        unique_cross=bool(unique_cross),
     )
 
-    # `perm_q` orients unordered self-pairs by *input* index inside the
-    # kernel (PLAN.md 6.5 / D010); it is unused for cross-correlation.
+    # `perm_q`/`perm_s` orient unordered pairs by *input* index: the plain
+    # self path uses perm_q for both sides (identical array), and the sharded
+    # self cross walk needs the source's own permutation to apply the global
+    # index rule across shard boundaries (Phase 2).  Both are unused for
+    # cross-correlation.
     hist = ffi.forward(
         q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted, perm_q,
-        params,
+        params, orig_s=perm_s,
     )
+    bad = None
+    if traced and status is not None:
+        # A trace cannot raise: overflow would leave the interaction list
+        # truncated (sentinel-padded) and the kernels would quietly skip the
+        # missing rectangles, i.e. an under-count that looks like a number.
+        # Fold it -- plus the one value-dependent bin check that has a device
+        # form -- into NaN so the failure is loud (Rev 4 overflow gate).  The
+        # eager branches already raise (see `cpu_path`, `_check_status_eager`).
+        bad = (status[1] != 0) | ~config_ok
+        hist = jnp.where(bad, jnp.full_like(hist, jnp.nan), hist)
     res = (
         perm_q,
         perm_s,
@@ -541,6 +928,7 @@ def _hist_core_fwd(
         s_sorted,
         wq_sorted,
         ws_sorted,
+        bad,
     )
     return hist, res
 
@@ -558,19 +946,37 @@ def _hist_core_bwd(
     has_ws,
     fold_ws_into_wq,
     fold_wq_into_ws,
+    plane_num_totals,
+    unique_cross,
     res,
     g,
 ):
-    perm_q, perm_s, centers_j, work_j, params, q_sorted, s_sorted, wq_sorted, ws_sorted = res
+    (
+        perm_q, perm_s, centers_j, work_j, params, q_sorted, s_sorted,
+        wq_sorted, ws_sorted, bad,
+    ) = res
     g = jnp.asarray(g, dtype=q_sorted.dtype)
+    # Hard mode goes through the same kernel: `pair_statistics` returns
+    # B = C = 0 there, so coordinate cotangents vanish while the weight
+    # cotangents stay the exact derivative of a count (D017).
     gq_s, gs_s, gwq_s, gws_s = ffi.backward(
         q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted, perm_q, g,
-        params,
+        params, orig_s=perm_s,
     )
     gq = jnp.zeros_like(q_sorted).at[perm_q].add(gq_s).astype(q_sorted.dtype)
     gs = jnp.zeros_like(s_sorted).at[perm_s].add(gs_s).astype(s_sorted.dtype)
     gwq = jnp.zeros_like(wq_sorted).at[perm_q].add(gwq_s)
     gws = jnp.zeros_like(ws_sorted).at[perm_s].add(gws_s)
+
+    if bad is not None:
+        # Carry the forward NaN channel into every cotangent, so a traced call
+        # whose pair list overflowed cannot yield finite gradients.
+        gq = jnp.where(bad, jnp.full_like(gq, jnp.nan), gq)
+        gs = jnp.where(bad, jnp.full_like(gs, jnp.nan), gs)
+        if gwq is not None:
+            gwq = jnp.where(bad, jnp.full_like(gwq, jnp.nan), gwq)
+        if gws is not None:
+            gws = jnp.where(bad, jnp.full_like(gws, jnp.nan), gws)
 
     if fold_ws_into_wq:
         # ws was ones, so gws is the cotangent wrt a constant: drop it.

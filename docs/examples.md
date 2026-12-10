@@ -4,8 +4,10 @@ Runnable scripts live in `examples/`. They mirror the demonstrations in
 pyfcfc's `examples/example_soft_hist_jax.py` and
 `examples/example_soft_hist_fit.py`, the closest external counterpart to this
 library.  The whole script takes ~3 minutes on the CPU mirror here (two Adam
-fits of 250 steps each); on a GPU the same script is much faster because the
-per-step cost is dominated by the host-side tree build (D012).
+fits of 250 steps each). On a GPU the per-step cost is dominated by the device
+tree build plus Python dispatch rather than by the kernels; under `jax.jit` the
+Python part is traced away (Rev 4 A5), while the jztree build stays per call
+unless the caller hoists it (`docs/limitations.md` item 11).
 
 Run anything from the repository root, after building the extension once:
 
@@ -65,14 +67,17 @@ Four parts:
 
    | quantity | result |
    |---|---|
-   | counts vs pyfcfc | `5.1e-15` relative, max abs |
-   | counts vs brute-force oracle | `2.5e-12` |
-   | coordinate gradients vs `soft_hist_vjp` | `2.3e-13` relative, max abs |
+   | hard counts vs pyfcfc | exact (`tests/test_phase_o_gate.py`) |
+   | soft counts vs pyfcfc | `5.1e-15` relative, max abs |
+   | coordinate gradients vs pyfcfc cross adjoint | `2.3e-13` relative, max abs |
 
-   This is an independent implementation of the same soft-histogram weight and
-   its adjoint (pyfcfc: tree-based FCFC + C adjoint; jzradius: Morton-tree
-   traversal + CUDA VJP kernel), so it validates both the forward counts and
-   the reverse-mode derivative, not just internal self-consistency.
+   pyfcfc's original purpose is hard pair counting; its soft-histogram adjoint
+   is an additional feature. The self-pair soft gradient is taken from
+   pyfcfc's cross adjoint on two identical catalogues because pyfcfc 0.2.0 and
+   0.3.0's auto-pair adjoint disagrees with its own finite-difference counts
+   once the tree splits. This still validates both forward counts and the reverse-mode
+   derivative against an independent implementation (pyfcfc: tree-based FCFC +
+   C adjoint; jzradius: Morton-tree traversal + CUDA VJP kernel).
 
 ### Why the histograms are smooth (and what it costs)
 
@@ -95,20 +100,23 @@ sign before noticing this).
 
 The price is pair count: the smooth configuration has ~2.4e5 pairs versus a few
 thousand in the spiky one, so a forward+backward step costs ~0.3-0.5 s on the
-CPU mirror instead of ~0.05 s. The kernels themselves are happy with this (the
-CUDA path is used at far larger N in `docs/benchmarks.md`); the per-step cost
-here is dominated by the host-side tree build, which is the D012 gap.
+CPU mirror instead of ~0.05 s. That figure is the host-side tree build of the
+CPU mirror (D012/D019), not the CUDA path: on a GPU the same step is a device
+program, and `docs/benchmarks.md` measures it at far larger N.
 
 ### Building pyfcfc for the cross-check
 
-`pyfcfc` is not on PyPI; build the branch that has the adjoint:
+`pyfcfc` is not on PyPI; build the current `main` branch:
 
 ```bash
-git clone --depth 1 -b pyfcfc-0.2.0 https://github.com/dforero0896/pyfcfc.git .thirdparty/pyfcfc
+git clone --depth 1 -b main https://github.com/dforero0896/pyfcfc.git .thirdparty/pyfcfc
 PYFCFC_NO_LTO=1 pip install --no-build-isolation --no-deps \
     --target .pyfcfc_site .thirdparty/pyfcfc
 # then add $PWD/.pyfcfc_site to PYTHONPATH when running the example
 ```
+
+The soft-histogram oracle passes `soft_pad=0.0`: pyfcfc 0.3.0 pads the soft
+counting range by default, while jzradius has no buffer bins.
 
 It needs the system GSL headers (`/usr/include/gsl`, present on this cluster)
 and Cython at build time. When `pyfcfc` cannot be imported the example prints a

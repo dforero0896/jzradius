@@ -8,6 +8,7 @@ recursive-include src *.cpp *.cu *.cuh
 recursive-include scripts *.py
 recursive-include tests *.py
 recursive-include docs *.md
+recursive-include patches *.patch
 
 # Native libraries are compiled by setup.py at build time; a checkout's
 # developer-built ones (including a CUDA library for whatever toolkit the

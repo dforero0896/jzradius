@@ -33,6 +33,11 @@ copies occur for them:
 |---|---|---|
 | `self_query`, `unique_pairs`, `mode` | `int32` | pair-convention switches |
 | `r_max`, `boxsize`, `temperature`, `eps`, `r_safe`, `pair_scale` | `double` | numerics |
+| `max_leaf_size` | `int32` | CUDA shared-memory staging capacity (G4); must match the `leaf_size` the tree was built with |
+
+The traversal ops carry their own attributes (`work_cap`, `prune_tol`, and the
+plane buffers) and take no stream-dependent state: `ffi.traverse` receives the
+packed planes as ordinary buffers.
 
 Both kernels take `Ctx<PlatformStream<cudaStream_t>>` (CUDA) or the CPU stream
 context, so launches run on the XLA-provided stream; no secondary stream is
@@ -51,10 +56,14 @@ the CPU mirror. This was found the hard way: the first end-to-end run produced
 
 ```
 src/cuda/jzradius_kernels.cuh   shared arithmetic (host & device), no CUDA-only types
-src/cuda/jzradius_cuda.cu       __global__ kernels + typed-FFI handlers (nvcc)
-src/cpu/jzradius_cpu.cpp        CPU mirror using the same header (g++)
+src/cuda/jzradius_cuda.cu       forward/backward kernels + typed-FFI handlers (nvcc)
+src/cuda/jzradius_traverse.cuh  packed-plane layout + plan_pair reuse (host & device)
+src/cuda/jzradius_traverse.cu   plane-native traversal op, self and cross (nvcc)
+src/cpu/jzradius_cpu.cpp        CPU mirror of the kernels using the same header (g++)
+src/cpu/jzradius_traverse_cpu.cpp CPU mirror of the traversal op
 jzradius/ffi.py                 ctypes loading, registration, attrs, calls
-jzradius/histogram.py           custom_vjp wrapper around forward/backward
+jzradius/histogram.py           custom_vjp wrapper: device path, jit-able
+jzradius/cpu_path.py            host-tree / eager mirror (test + CPU CI only, D019)
 scripts/build_ext.py            incremental build of both artifacts
 ```
 
@@ -97,19 +106,55 @@ python scripts/build_ext.py --no-cuda
 
 ## Why `custom_vjp` (and not `jax.custom_jit` / `pure_callback`)
 
-`ffi_call` is opaque to autodiff, and tree construction is host-side (jztree
-runs its own FFI kernels and allocates host arrays). The chosen split is:
+`ffi_call` is opaque to autodiff, so the derivative has to be supplied by hand.
+The chosen split is:
 
-- forward `custom_vjp` rule: validate + build tree + `build_work_items` +
-  `ffi.forward`, returning the histogram and a residual tuple;
+- forward `custom_vjp` rule: validate + build the device hierarchy
+  (`jztree_planes`) + one `ffi.traverse` op + `ffi.forward`, returning the
+  histogram and a residual tuple;
 - backward rule: `ffi.backward` with the incoming histogram cotangent, then
   scatter-add back to the original index order.
 
-Consequence: the public call must be **eager** in v1. The tree build needs
-concrete host data, so `jax.jit(jax.grad(...))` around the public function
-raises `JzRadiusError` with an explanatory message rather than silently
-mis-tracing. `jax.grad` / `jax.value_and_grad` work eagerly, which covers the
-intended use. This is recorded as deviation D008.
+Every stage traces, so on a GPU backend `jax.jit`, `jax.grad`,
+`value_and_grad` and `jit(grad(...))` all work: the jztree hierarchy is a JAX
+program, the traversal takes static capacities and reports its status as a
+device value, and the kernels are typed-FFI calls. The eager-only deviation D008
+is closed by D016; `tests/test_jit_path.py` and
+`tests/test_production_hygiene.py` pin it.
+
+Two things still cannot happen inside a trace, and both are handled on the
+device rather than the host:
+
+* a value-dependent capacity cannot be *read*, so `work_cap` is derived from
+  static buffer shapes (A2) and an overflow poisons the output with `NaN`
+  instead of raising (D016);
+* jztree's allocation guards are `io_callback` branches, so the traced build
+  runs inside `disabled_raise_if()` (D015).
+
+The CPU mirror (`jzradius/cpu_path.py`) still builds trees on the host and
+therefore stays eager-only; tracing there raises `JzRadiusError` (D019).
+
+## The traversal op
+
+`ffi.traverse` / `ffi.traverse_cross` return `(work, counts)`:
+
+* `work` is a `(work_cap, 4)` int32 interaction list in Morton-sorted particle
+  space, rows `[q0, q1, s0, s1)` with exclusive ends, **sentinel-padded with -1
+  from `n_work` to `work_cap`** by `pad_kernel`. The kernels launch one block
+  per row of the static capacity and return early on a negative `q0`, so a
+  padded tail costs a thread block, not a wrong count;
+* `counts` is `(3,)` int32 `[n_work, status, steps]`, written by a final kernel.
+  `status` 1 = capacity overflow, 2 = malformed packed planes. The op returns
+  `ffi::Error::Success()` even on overflow so the flag stays observable as a
+  device value (an FFI error would abort the whole XLA program). On the CPU
+  mirror the same defects are detected in the handler and returned as
+  `InvalidArgument`, so `ffi.traverse` raises there and flags on CUDA -- the
+  public API raises on both, through `_check_status_eager` (D018).
+* `src/cuda/jzradius_traverse.cu` contains no `cudaMemcpy…Host`, no
+  `cudaStreamSynchronize` and does not advertise `kCmdBufferCompatible` (it
+  allocates per-call scratch with `cudaMallocAsync`, which CUDA 12.3 cannot add
+  to a captured graph). `test_cuda_traverse_source_has_no_host_syncs` greps the
+  source to keep it that way.
 
 ## Determinism
 

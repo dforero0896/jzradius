@@ -22,6 +22,7 @@ from .config import (
     validate_temperature,
 )
 from .histogram import radius_softmax_histogram
+from .mesh import create_sharding_mesh
 from .errors import (
     ApproximateModeWarning,
     JzRadiusError,
@@ -72,6 +73,7 @@ __all__ = [
     "build_radius_tree_from_jztree",
     "build_radius_tree_from_levels",
     "check_tree_invariants",
+    "create_sharding_mesh",
     "dW_dr",
     "default_r_max",
     "gaussian_weights",

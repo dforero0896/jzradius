@@ -1,7 +1,7 @@
 """Differentiable pair counting: the jzradius soft histogram inside JAX.
 
 This mirrors the pyfcfc demonstration
-(``examples/example_soft_hist_jax.py`` in pyfcfc 0.2.0) on the same footing.
+(``examples/example_soft_hist_jax.py`` in pyfcfc) on the same footing.
 
 The soft histogram is smooth in the catalogue coordinates and ``jzradius``
 ships its reverse-mode derivative as a CUDA/XLA-FFI kernel, wrapped in a
@@ -29,11 +29,10 @@ Two demonstrations are run:
    against finite differences and plotted as a bar chart.
 
 4. If ``pyfcfc`` is importable (it is not on PyPI; build it from
-   https://github.com/dforero0896/pyfcfc, branch ``pyfcfc-0.2.0``), an external
+   https://github.com/dforero0896/pyfcfc, branch ``main``), an external
    cross-check of both the counts and the coordinate gradients is printed.
-   The two codes use different conventions, so the comparison is
-   ``2 * ours == pyfcfc`` (jzradius counts each unordered pair once, pyfcfc
-   counts ordered pairs).
+   Counts compare as ``2 * ours == pyfcfc`` (jzradius counts each unordered
+   pair once; pyfcfc counts ordered pairs).
 
 Run from the repository root:
 
@@ -57,10 +56,12 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+# This example uses float64 for its finite-difference checks.  jzradius itself
+# supports float32 and does not require x64: without this line the arrays below
+# become float32 and every call still works (with looser FD tolerances).
 jax.config.update("jax_enable_x64", True)
 
 from jzradius import radius_softmax_histogram  # noqa: E402
-from jzradius.reference import reference_histogram  # noqa: E402
 
 try:                                     # plotting is optional
     import tempfile
@@ -208,28 +209,24 @@ def cross_check_with_pyfcfc(n=220, seed=7):
 
     res = py_compute_cf([pos], [w], EDGES, None, 1, label=["A"], bin=0,
                         pair=["AA"], soft_hist=True, soft_sigma=SIGMA,
-                        box=BOX)
+                        soft_pad=0.0, box=BOX)
     theirs = res["pairs"]["AA"] * res["normalization"]["AA"]
     ours = 2.0 * np.asarray(soft_hist(jnp.asarray(pos)))
-
-    g = rng.normal(size=CENTERS.size)
-    ref = np.asarray(reference_histogram(
-        jnp.asarray(pos), jnp.asarray(pos), jnp.asarray(CENTERS),
-        temperature=TEMPERATURE, boxsize=BOX, r_max=R_MAX,
-        self_query=True, pair_convention="unique"))
     print(f"  counts:  max |2*jzradius - pyfcfc| / max = "
           f"{np.abs(ours - theirs).max() / theirs.max():.3e}")
-    print(f"  counts:  max |jzradius - brute force| = "
-          f"{np.abs(ours / 2.0 - ref).max():.3e}")
 
-    out = soft_hist_vjp([pos], [w], EDGES, None, 1, pair="AA",
-                        cotangent=g, soft_sigma=SIGMA, bin=0, box=BOX,
-                        grad_wts=False)
+    g = rng.normal(size=CENTERS.size)
+    # pyfcfc's auto-pair adjoint is unreliable once its tree splits; its
+    # cross adjoint on two identical catalogues gives the unique-pair
+    # gradient directly (no factor of two).
+    out = soft_hist_vjp([pos, pos], [w, w], EDGES, None, 1, pair="AB",
+                        cotangent=g, soft_sigma=SIGMA, soft_pad=0.0, bin=0,
+                        box=BOX, grad_wts=False)
     theirs_g = np.asarray(out["grads"]["A"])
-    ours_g = 2.0 * np.asarray(jax.grad(lambda x: jnp.dot(g, soft_hist(x)))(
+    ours_g = np.asarray(jax.grad(lambda x: jnp.dot(g, soft_hist(x)))(
         jnp.asarray(pos)))
     scale = max(np.abs(theirs_g).max(), np.abs(ours_g).max())
-    print(f"  gradients: max |2*d/dx - pyfcfc| / max = "
+    print(f"  gradients: max |d/dx - pyfcfc| / max = "
           f"{np.abs(ours_g - theirs_g).max() / scale:.3e}")
 
 

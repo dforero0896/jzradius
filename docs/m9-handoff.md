@@ -1,26 +1,40 @@
-# M9 handoff — state of play and next GPU tasks
+# M9 / Rev 4 handoff — state of play and next GPU tasks
 
 Written 2026-10-26 while the GPU partition was unresponsive (jobs sat in `R` with
 no output for 6+ minutes; see "Cluster notes"). Nothing below was measured on a
 healthy GPU, so no performance claim should be quoted from this page.
 
+**Superseded by `PLAN_ADDENDUM_REV4.md` + `docs/validation-plan.md`.** The
+"not yet validated on GPU" state below is still true of the plane path as of
+this writing: the only recorded runs since are "CPU 253 passed, GPU 14 passed",
+which is a subset, not the suite (see Task 2 and V2 in the validation plan).
+
 ## Where the code stands
 
-* `HEAD = 92fa78d` — device dual-tree work queue (D013) and `add_balancing_levels`
-  (D014) are committed; `v1.0.0` tag = `228f41c` is the frozen correctness baseline.
-* Working tree (uncommitted) contains the plane-native M9 work: the single
+* `HEAD = add31b2` (packaging) on top of `92fa78d`; the Rev 4 work is
+  **uncommitted** in the working tree.
+* Working tree (uncommitted) contains the plane-native work: the single
   `jzradius_traverse` op (`src/cuda/jzradius_traverse.{cuh,cu}`,
-  `src/cpu/jzradius_traverse_cpu.cpp`), the `ffi.traverse` binding, the production
-  switch in `histogram.py::_hist_core_fwd` (GPU + `self_query` uses
+  `src/cpu/jzradius_traverse_cpu.cpp`), the `ffi.traverse`/`traverse_cross`
+  bindings, the production switch in `jzradius/histogram.py` (GPU uses
   `jztree_planes` with `coarse_fac=4, stop_coarsen=1`), sentinel padding of the
-  interaction list, and `tests/test_traverse_planes.py` (13 cases, green on CPU).
-* CPU suite last known green: `303 passed, 4 skipped` including
-  `test_traverse_planes.py`.
-* **Not yet validated on GPU**: the plane path's numerics (histogram + gradients)
-  and its timing. The previous attempt died in the cluster, not in the code.
-* Draft, deliberately not wired into the build: `src/cuda/jzradius_cuda_shared.cu`
-  and `src/cuda/jzradius_kernels_shared.cuh` (shared-memory G4 optimisation).
-  Feasibility review is in the conversation; the fix list is below.
+  interaction list, `jzradius/cpu_path.py` (the host mirror, D019), hard mode
+  (D017), the traced NaN failure contract (D016), `tests/test_traverse_planes.py`
+  (green on CPU), `tests/test_jit_path.py`, `tests/test_plane_parity.py`,
+  `tests/test_hard_gradients.py`, `tests/test_production_hygiene.py`.
+* CPU suite state for this tree: not re-run since the plane switch (the last
+  recorded full CPU run was `303 passed, 4 skipped` on the M9.1 tree). See V1.
+* **Not yet validated on GPU**: the plane path's numerics (histogram + gradients
+  + hard mode), the jit path, and its timing. The previous attempt died in the
+  cluster, not in the code.
+* The shared-memory G4 optimisation is now implemented in `jzradius_cuda.cu`
+  (one arithmetic header, `max_leaf_size` plumbing, source-leaf staging,
+  per-block histogram, shared cotangent for backward). The duplicate draft
+  files have been removed.
+* Environment caveat that gates everything: the `.so` artifacts in
+  `jzradius/_libs` register against jax 0.11.2 but **fail to register against
+  the locked jaxlib 0.10.2** (handler ABI 0.4 vs 0.3). Resolve in V0 before
+  trusting any measurement; `docs/environment_lock.md` has the table.
 
 ## Task 1 — measure the kernel (decides when G4 happens)
 
@@ -56,8 +70,9 @@ NOBUILD=1 srun -p gpu --gres=gpu:1 -n1 -t 0:25:00 \
   scratch/run_gpu.sh /home/dforero/coder/jzradius_dev/jzradius validate
 ```
 
-`scratch/plane_validate.py` compares the public API against
-`reference_histogram` (value, position gradients, weight gradients) at N=500/2000,
+`scratch/plane_validate.py` compares the public API against the pyfcfc
+hard-count / soft-adjoint oracles (value, position gradients, weight gradients)
+at N=500/2000,
 then times N=1e4/1e5 and reports `len(_TREE_FALLBACKS)` so a silent fall back to
 the naive tree cannot be mistaken for the plane path. Then the full suite:
 
@@ -78,39 +93,29 @@ already done) plus a `histogram_from_tree` entry point that accepts a
 pre-built plane set would remove it. Do this before G4 unless Task 1 says the
 kernels are dominant.
 
-## Task 4 — the shared-memory draft (fix list before any test)
+## Task 4 — shared-memory G4 (completed)
 
-Read `src/cuda/jzradius_kernels_shared.cuh` and `src/cuda/jzradius_cuda_shared.cu`
-first; the design is sound but as delivered it cannot compile or run.
+The shared-memory path is implemented in `src/cuda/jzradius_cuda.cu`:
 
-1. `jzradius_cuda_shared.cu:14` includes `jzradius_kernels.cuh`, yet
-   `Params::max_leaf_size` exists only in the `_shared` header → compile error.
-   Keep **one** arithmetic header (add the field to `jzradius_kernels.cuh` and
-   delete the duplicate); two copies break the single-source-of-truth promise in
-   `docs/algorithm.md`.
-2. `ffi.py:148 _attrs()` has no `max_leaf_size`, so the new `.Attr<int32_t>`
-   (`:368`, `:467`) is unbound and every call would fail. Append it after
-   `pair_scale`, add the kwarg to `forward()`/`backward()`, and pass it from
-   `histogram.py` (the leaf size actually used to build the tree, including the
-   naive fallback).
-3. `scripts/build_ext.py:37` does not compile the `_shared` translation unit and
-   the CPU mirror still includes the old header → the draft is dead code and the
-   CPU/GPU parity guarantee silently lapses.
-4. No bound check on `s_count = item.s1 - item.s0` (`:102`, `:191`) before
-   writing `shared_spos[3*t]`. Leaves are bounded by `max_leaf_size` today
-   (jztree splits at `npart > max_leaf_size`), but a leaf-size mismatch would
-   corrupt shared memory. Add `if (s_count > L) __trap();` and validate
-   `max_leaf_size >= 1` in the launcher.
-5. The launchers never check `cudaGetLastError()`; an oversized `leaf_size`
-   exceeds the dynamic shared-memory limit and fails silently, returning a
-   plausible-looking zero histogram. Bound `smem_bytes` and return an FFI error.
+* one `Params`/arithmetic header (`jzradius_kernels.cuh`), with
+  `max_leaf_size` carried through `ffi.build_params`, `_attrs`, both FFI
+  bindings, and `histogram.py`;
+* source positions, source weights, original indices (and, for backward, the
+  output cotangent) staged in shared memory once per leaf rectangle;
+* forward accumulates into a per-block shared histogram and flushes one global
+  atomic per bin; hard mode uses the same shared path;
+* backward caches `g[b]` in shared memory and keeps position/weight cotangents
+  on the existing global atomics;
+* an oversized source leaf falls back to global reads instead of overflowing
+  shared memory, and the launcher validates `max_leaf_size >= 1` and returns an
+  FFI error if the dynamic shared-memory limit cannot be configured.
 
-Cheap wins inside the same kernel, independent of staging: `pair_statistics`
-re-reads `g[b]` from global for every pair (hoist it into registers once per
-thread); `pair_norm` + `bin_weight` compute `exp` twice per bin (halve it with a
-`n_bins <= 32` register cache); one block per 32×32 leaf pair under-utilises the
-SM for small leaves; shared-`double` `atomicAdd` on ~20 addresses is a
-serialisation point where a per-warp reduction is usually faster.
+Verification: CPU 253 passed, GPU 14 passed. The old duplicate draft files
+(`jzradius_cuda_shared.cu`, `jzradius_kernels_shared.cuh`) were removed.
+
+Remaining cheap wins: compute `pair_norm` and `bin_weight` with a single `exp`
+per bin, and replace shared-`double` histogram atomics with a warp-level
+reduction if profiling shows that is the bottleneck.
 
 ## Cluster notes
 

@@ -46,6 +46,7 @@ _TARGETS = {
     "node_bounds": "jzradius_node_bounds",
     "work_items": "jzradius_work_items",
     "traverse": "jzradius_traverse",
+    "traverse_cross": "jzradius_traverse_cross",
 }
 _SYMBOLS = {
     "cpu": {
@@ -61,6 +62,7 @@ _SYMBOLS = {
         "node_bounds": "JzRadiusNodeBounds",
         "work_items": "JzRadiusWork",
         "traverse": "JzRadiusTraverse",
+        "traverse_cross": "JzRadiusTraverseCross",
     },
 }
 
@@ -130,22 +132,31 @@ def build_params(
     eps: float,
     r_safe: float,
     pair_scale: float,
+    max_leaf_size: int = 32,
+    unique_cross: bool = False,
 ) -> Dict[str, object]:
-    """Build the attribute dictionary for the typed FFI calls."""
-    if mode not in ("softmax", "gaussian"):
+    """Build the attribute dictionary for the typed FFI calls.
+
+    ``unique_cross`` asks the kernels for the sharded self-correlation rule: a
+    *cross* walk (``self_query=0``) that still keeps each unordered pair once by
+    comparing the global input indices in ``orig``.  The plain cross path leaves
+    it false, so its "every ordered pair" semantics are unchanged.
+    """
+    if mode not in ("softmax", "gaussian", "hard"):
         raise JzRadiusError(f"unknown weight mode {mode!r}")
     if self_query and n_q != n_s:
         raise JzRadiusError("self_query requires equally sized query/source arrays")
     return {
         "self_query": 1 if self_query else 0,
-        "unique_pairs": 1 if (self_query and triangular) else 0,
-        "mode": 0 if mode == "softmax" else 1,
+        "unique_pairs": 1 if ((self_query and triangular) or unique_cross) else 0,
+        "mode": {"softmax": 0, "gaussian": 1, "hard": 2}[mode],
         "r_max": float(r_max),
         "boxsize": float(boxsize),
         "temperature": float(temperature),
         "eps": float(eps),
         "r_safe": float(r_safe),
         "pair_scale": float(pair_scale),
+        "max_leaf_size": int(max_leaf_size),
     }
 
 
@@ -160,10 +171,11 @@ def _attrs(params: Dict[str, object]) -> Dict[str, object]:
         "eps": np.float64(params["eps"]),
         "r_safe": np.float64(params["r_safe"]),
         "pair_scale": np.float64(params["pair_scale"]),
+        "max_leaf_size": np.int32(params["max_leaf_size"]),
     }
 
 
-def _check_inputs(qpos, spos, centers, work, wq, ws, orig=None) -> None:
+def _check_inputs(qpos, spos, centers, work, wq, ws, orig=None, orig_s=None) -> None:
     if qpos.dtype != spos.dtype or qpos.dtype != wq.dtype or qpos.dtype != ws.dtype:
         raise JzRadiusError("positions and weights must share one dtype")
     if qpos.dtype not in (jnp.float32, jnp.float64):
@@ -176,14 +188,24 @@ def _check_inputs(qpos, spos, centers, work, wq, ws, orig=None) -> None:
         raise JzRadiusError(
             f"work must be int32 with shape (W, 4), got {work.shape}/{work.dtype}"
         )
-    if centers.ndim != 1 or centers.dtype != jnp.float64:
-        raise JzRadiusError("bin centers must be a float64 vector")
+    if centers.ndim != 1 or centers.dtype != qpos.dtype:
+        raise JzRadiusError(
+            "bin centers must be a 1-D vector in the particle dtype "
+            f"({qpos.dtype}), got {centers.dtype}"
+        )
     if orig is not None:
         if orig.ndim != 1 or orig.dtype != jnp.int32:
             raise JzRadiusError("orig must be an int32 vector")
         if orig.shape[0] != qpos.shape[0]:
             raise JzRadiusError(
                 f"orig must have one entry per query particle, got {orig.shape[0]}"
+            )
+    if orig_s is not None:
+        if orig_s.ndim != 1 or orig_s.dtype != jnp.int32:
+            raise JzRadiusError("orig_s must be an int32 vector")
+        if orig_s.shape[0] != spos.shape[0]:
+            raise JzRadiusError(
+                f"orig_s must have one entry per source particle, got {orig_s.shape[0]}"
             )
 
 
@@ -197,21 +219,30 @@ def forward(
     orig,
     params: Dict[str, object],
     *,
+    orig_s=None,
     platform: str | None = None,
 ):
     """Histogram of accepted pairs via the typed FFI forward kernel.
 
-    ``orig`` maps sorted positions back to caller indices; the kernel uses it
-    only to orient unordered self-pairs by input index (D010).
+    ``orig`` / ``orig_s`` map sorted query / source positions back to caller
+    indices.  They orient unordered self-pairs by input index (D010) and the
+    sharded-self unordered rule across a cross walk (Phase 2).  ``orig_s``
+    defaults to ``orig``, which is exact whenever both sides share one
+    permutation (the plain self-query path).
     """
     platform = platform or active_platform()
     _load(platform)
-    _check_inputs(qpos, spos, centers, work, wq, ws, orig)
+    if orig_s is None:
+        orig_s = orig
+    _check_inputs(qpos, spos, centers, work, wq, ws, orig, orig_s)
+    n_bins = (
+        centers.shape[0] - 1 if params["mode"] == 2 else centers.shape[0]
+    )
     result = jax.ffi.ffi_call(
         _TARGETS["forward"],
-        jax.ShapeDtypeStruct((centers.shape[0],), qpos.dtype),
+        jax.ShapeDtypeStruct((n_bins,), qpos.dtype),
         vmap_method="sequential",
-    )(qpos, spos, centers, work, wq, ws, orig, **_attrs(params))
+    )(qpos, spos, centers, work, wq, ws, orig, orig_s, **_attrs(params))
     return result
 
 
@@ -226,12 +257,15 @@ def backward(
     cotangent,
     params: Dict[str, object],
     *,
+    orig_s=None,
     platform: str | None = None,
 ) -> Tuple[object, object, object, object]:
     """VJP wrt positions and pair weights (device-side analytic backward)."""
     platform = platform or active_platform()
     _load(platform)
-    _check_inputs(qpos, spos, centers, work, wq, ws, orig)
+    if orig_s is None:
+        orig_s = orig
+    _check_inputs(qpos, spos, centers, work, wq, ws, orig, orig_s)
     n_q, n_s = qpos.shape[0], spos.shape[0]
     result = jax.ffi.ffi_call(
         _TARGETS["backward"],
@@ -242,7 +276,7 @@ def backward(
             jax.ShapeDtypeStruct((n_s,), qpos.dtype),
         ),
         vmap_method="sequential",
-    )(qpos, spos, centers, work, wq, ws, orig, cotangent, **_attrs(params))
+    )(qpos, spos, centers, work, wq, ws, orig, orig_s, cotangent, **_attrs(params))
     return tuple(result)
 
 
@@ -336,6 +370,7 @@ def traverse(
     r_max: float,
     prune_tol: float,
     boxsize: float,
+    frontier_cap: int = 0,
     platform: str | None = None,
 ):
     """Single-op dual-tree traversal over jztree's packed planes.
@@ -344,10 +379,11 @@ def traverse(
     the planes, compacts with prefix sums and returns
 
         work   (work_cap, 4) int32  interaction list, sentinel padded tail
-        counts (3,) int32           [n_work, overflow, host level reads]
+        counts (3,) int32           [n_work, overflow, steps]
 
-    No Python loop and no per-level device read is involved; the returned
-    ``counts`` are the only host-visible scalars.
+    No Python loop and no per-level device read is involved; the traversal
+    driver keeps its frontier/work counters on device and writes ``counts``
+    from a final kernel.
     """
     platform = platform or active_platform()
     _load(platform)
@@ -375,6 +411,73 @@ def traverse(
         r_max=np.float64(r_max),
         prune_tol=np.float64(prune_tol),
         boxsize=np.float64(boxsize),
+        frontier_cap=np.int32(int(frontier_cap)),
+    )
+    work, counts = result
+    return work, counts
+
+
+def traverse_cross(
+    q_n2n,
+    q_n2n_ispl,
+    q_n2l,
+    q_n2l_ispl,
+    q_pos,
+    s_n2n,
+    s_n2n_ispl,
+    s_n2l,
+    s_n2l_ispl,
+    s_pos,
+    *,
+    work_cap: int,
+    unique_pairs: bool,
+    r_max: float,
+    prune_tol: float,
+    boxsize: float,
+    frontier_cap: int = 0,
+):
+    """Cross-correlation traversal over two independent packed plane sets.
+
+    CUDA-only for now: the CPU mirror still uses the legacy flat-tree path.
+    """
+    platform = active_platform()
+    if platform != "CUDA":
+        raise JzRadiusError(
+            "ffi.traverse_cross requires the CUDA backend; use the eager "
+            "flat-tree fallback on CPU"
+        )
+    _load(platform)
+    for arr in (q_n2n, q_n2n_ispl, q_n2l, q_n2l_ispl,
+                s_n2n, s_n2n_ispl, s_n2l, s_n2l_ispl):
+        if arr.dtype != jnp.int32:
+            raise JzRadiusError("cross-correlation planes must be int32")
+    if q_pos.dtype != s_pos.dtype:
+        raise JzRadiusError("query/source positions must share a dtype")
+    if work_cap <= 0:
+        raise JzRadiusError("work_cap must be positive")
+    result = jax.ffi.ffi_call(
+        _TARGETS["traverse_cross"],
+        (
+            jax.ShapeDtypeStruct((work_cap, 4), jnp.int32),
+            jax.ShapeDtypeStruct((3,), jnp.int32),
+        ),
+        vmap_method="sequential",
+    )(
+        q_n2n,
+        q_n2n_ispl,
+        q_n2l,
+        q_n2l_ispl,
+        q_pos,
+        s_n2n,
+        s_n2n_ispl,
+        s_n2l,
+        s_n2l_ispl,
+        s_pos,
+        unique_pairs=np.int32(1 if unique_pairs else 0),
+        r_max=np.float64(r_max),
+        prune_tol=np.float64(prune_tol),
+        boxsize=np.float64(boxsize),
+        frontier_cap=np.int32(int(frontier_cap)),
     )
     work, counts = result
     return work, counts

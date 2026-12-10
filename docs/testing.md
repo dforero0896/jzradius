@@ -65,6 +65,11 @@ env PYTHONPATH="$PWD:$V:$W:$PWD/.pyfcfc_site" JAX_PLATFORMS=cpu \
 - `clustered_points` — 5 lognormal-scale clusters (σ = 0.01 L), wrapped
 - `boundary_points` — near the 0/L faces, including seam-crossing samples
 
+`tests/test_float32_dtype.py` deliberately turns x64 off inside the test (and
+restores it) to check that float32 positions, weights and centres work end to
+end, including the jitted GPU path and its gradients.  The library itself never
+sets `jax_enable_x64`.
+
 Clustered data is mandatory for pruning tests (PLAN §18.4).
 
 ## Test inventory
@@ -77,13 +82,19 @@ Clustered data is mandatory for pruning tests (PLAN §18.4).
 | `test_bounds.py` | `periodic_interval_gap` vs NumPy oracle, seam boxes, **mandatory lower-bound ≤ true min distance property test** (PLAN §10.5), sphere bounds, prune tolerance |
 | `test_tree_adapter.py` | mapping invertibility, leaf partition, conservative boxes, radius = ½ box diagonal, synthetic level planes, invariant checker, GPU-gated real `TreeHierarchy` |
 | `test_traversal_cpu.py` | stats consistency, pruning effectiveness, tiny-radius/no-pair edge cases, determinism, leaf-size independence, validation |
-| `test_pair_set_equivalence.py` | **exact pair set** vs brute force: N ∈ {2,3,17,64,257}, 3 distributions, L ∈ {1,100}, all seeds, `unique`/`directed_half`/cross, weighted/unweighted histograms |
+| `test_pair_set_equivalence.py` | **exact pair set** vs the O(N²) unit reference: N ∈ {2,3,17,64,257}, 3 distributions, L ∈ {1,100}, all seeds, `unique`/`directed_half`/cross, weighted/unweighted histograms |
 | `test_ffi_forward.py` | typed-FFI forward through the real `custom_vjp` API vs `reference_histogram`: softmax/Gaussian, f32/f64, L ∈ {1,100}, 3 distributions; raw kernel vs CPU traversal; `directed_half == unique`; empty interaction list; GPU smoke (gated) |
-| `test_ffi_backward.py` | typed-FFI backward vs `jax.grad(reference_histogram)`: positions and weights, self and cross correlation, f32/f64, `grad_wq`/`grad_ws` independence, unused-weight zero, explicit `jit`-unsupported error |
+| `test_ffi_backward.py` | typed-FFI backward vs `jax.grad(reference_histogram)`: positions and weights, self and cross correlation, f32/f64, `grad_wq`/`grad_ws` independence, unused-weight zero, and the backend-dependent `jit` behaviour (works on GPU, raises on the CPU mirror) |
 | `test_device_workitems.py` | device dual-tree work queue (D013) vs the host descent: leaf-rectangle set equality over N, seeds, `r_max`, `unique_pairs`, cross correlation, `WorkQueueOverflow`, no-pair case, typed/contiguous node arrays, GPU-gated CUDA run |
-| `test_traverse_planes.py` | single `jzradius_traverse` op driven by synthetic packed planes (no `jztree` needed): histogram vs `reference_histogram` for softmax/Gaussian, `directed_half == unique`, `-1` padding of the tail, determinism, overflow flag, empty result, malformed `ispl` rejected |
-| `test_integration.py` | PLAN §18.1 integration tier: N=1000/4000 vs `traverse_tree_pairs` and brute force; marked `integration` + `gpu` |
-| `test_external_pyfcfc.py` | optional cross-check against pyfcfc 0.2.0 (counts and coordinate adjoint), marked `slow`, module-level `importorskip` |
+| `test_traverse_planes.py` | single `jzradius_traverse` op driven by synthetic packed planes (no `jztree` needed): histogram vs `reference_histogram` for softmax/Gaussian, `directed_half == unique`, `-1` padding of the tail, determinism, overflow flag, empty result, malformed `ispl` rejected, over-allocated plane buffers accepted, and (GPU) a source grep that the CUDA op contains no device-to-host copy or stream sync |
+| `test_plane_parity.py` | **Rev 4 traversal gate on real jztree planes** (GPU): the packed layout satisfies the handler's invariants (dense packing, no empty plane below the root, roots tile the particle array), the interaction list induces exactly the accepted pair set of the host descent *and* of brute force, and it is byte-identical across repeats |
+| `test_hard_gradients.py` | hard mode vs a brute-force bin indicator: values, exact weight gradient (central differences + oracle), coordinate gradient exactly zero |
+| `test_jit_path.py` | Rev 4 A6/G5 (GPU): `jit`, `jit(grad)`, `jit(value_and_grad)` match eager for self and cross, the jaxpr has no host callback, eager overflow raises, and a traced overflow / hard edges beyond `r_max` poison the histogram and the gradients with `NaN` instead of under-counting |
+| `test_production_hygiene.py` | Rev 4 C1: AST/import rules on `histogram.py` and `ffi.py` -- no device read outside an `*_eager` scope, no `while` loop, no loop inside the traced rules, no retired host-path import, no host-callback primitive; plus (GPU) that the CPU mirror is unreachable on a GPU backend |
+| `test_integration.py` | PLAN §18.1 integration tier: N=1000/4000 vs `traverse_tree_pairs`; marked `integration` + `gpu` |
+| `test_oracle_pyfcfc.py` | pyfcfc wrapper conventions: raw vs normalized counts, ordered auto counts, half-open hard bins, soft counts and two-particle adjoint checks |
+| `test_phase_o_gate.py` | pyfcfc **hard counts** exactness at N=220/2 000/10 000, self/cross, weighted/unweighted, uniform/clustered, `rtol=1e-12` |
+| `test_external_pyfcfc.py` | optional cross-check against pyfcfc (hard/soft counts, cross coordinate gradients, self gradients via the cross adjoint), marked `slow`, module-level `importorskip` |
 
 ## Tolerances (PLAN §18.3)
 
@@ -111,24 +122,35 @@ compared at 1e-12, histograms at 1e-9 absolute.
 - FFI outputs come back in original input order; do not unsort them again.
 - `build_work_items(unique_pairs=...)` controls whether both orientations are
   emitted for self-query: `True` for `unique`, `False` for `directed_half`.
-- The gradients must always be checked against
-  `jax.grad(reference_histogram)` with the same conventions, not against a
-  hand-rolled formula.
+- Unit-scale gradients are checked against `jax.grad(reference_histogram)` with
+  the same conventions; realistic-size gradients are checked against pyfcfc's
+  cross adjoint (for self pairs, duplicate the catalogue and use `pair="AB"`),
+  not against a hand-rolled formula. pyfcfc 0.2.0/0.3.0's auto-pair adjoint is
+  not a valid oracle once its tree splits.
 
 ## Skips
 
-GPU markers are skipped explicitly on CPU hosts. A skipped GPU test is never
-counted as a pass. On a GPU host nothing is skipped any more; the CPU suite's
-skips are the `@pytest.mark.gpu` tree-adapter test, whose upstream tree
-construction is
-itself an FFI kernel.
+`tests/conftest.py::pytest_collection_modifyitems` skips every item carrying the
+`gpu` keyword when `jax.default_backend() != "gpu"`; before D020 was fixed the
+marker only existed in `pyproject.toml` and a bare `pytest tests` on a login node
+errored the device tests on `import jztree`. A skipped GPU test is never counted
+as a pass, and the reported numbers always separate the two skip reasons:
+
+- *requires a CUDA GPU backend* -- the machine could not check it (V2 does);
+- *optional external cross-check* -- `pyfcfc` missing, i.e. **the oracle gate was
+  not validated**. Put `.pyfcfc_site` on `PYTHONPATH` and re-run, or say the gate
+  is unvalidated.
+
+CPU reference run (V1, 2026-12-07): `385 collected, 362 passed, 23 skipped, 0
+failed, 102.7 s`, with all 23 skips in the first category.
 
 The CPU FFI tests need `jzradius/_libs/libjzradius_cpu.so`; the `ffi_cpu`
 session fixture builds it via `scripts/build_ext.py --no-cuda` when absent and
 skips (with the build error) if `g++`/the headers are unavailable. The CUDA
 artifact is built by the same script but only loaded when
-`jax.default_backend() == "gpu"`, so a stale CUDA `.so` can never mask a CPU
-run.
+`jax.default_backend() == "gpu"`, so a stale CUDA `.so` can never mask a CPU run
+-- but see `docs/environment_lock.md`: an `.so` built by a *different jaxlib*
+than the loading interpreter fails registration outright.
 
 ## Backend parity
 
@@ -138,9 +160,9 @@ CPU artifact through the same `jax.ffi.register_ffi_target` +
 `jax.ffi.ffi_call` + `custom_vjp` path used on GPU, so a passing CPU suite
 checks tree construction, work-item generation, FFI plumbing, bin math and the
 VJP. The CUDA artifact is additionally exercised on-device: the whole suite
-(including `test_forward_on_cuda_backend` and weight/position gradient parity
-against `jax.grad(reference_histogram)`) passes on an A30 with
-`JAX_PLATFORMS=cuda,cpu`.
+(including `test_forward_on_cuda_backend`, unit-scale parity against
+`jax.grad(reference_histogram)`, and pyfcfc hard/soft oracle checks) passes on
+an A30 with `JAX_PLATFORMS=cuda,cpu`.
 
 `self_query=True, pair_convention="unique"` orients each unordered pair by
 **input** index (`orig` buffer, D010); with asymmetric query/source weights

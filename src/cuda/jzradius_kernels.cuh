@@ -36,6 +36,7 @@ namespace jzradius {
 enum : int32_t {
   kModeSoftmax = 0,
   kModeGaussian = 1,
+  kModeHard = 2,
 };
 
 struct Params {
@@ -52,11 +53,26 @@ struct Params {
   double eps;
   double r_safe;
   double pair_scale;     // 1.0 or 0.5
+  int32_t max_leaf_size; // shared-memory leaf capacity for the CUDA kernels
 };
 
 JZ_HD inline double mic_component(double d, double boxsize) {
   if (boxsize <= 0.0) return d;
   return d - boxsize * round(d / boxsize);
+}
+
+// Minimum image without a division: the cell offset is `rint(d * (1/L))` and
+// the remainder is an FMA, which is exact for |d| <= L (Sterbenz), so the
+// result is bit-identical to mic_component.  The only case where `rint` and
+// `round` disagree is |d| exactly L/2, where they return +/- L/2 -- the same
+// separation.  The pair loop calls this three times per pair, so removing the
+// three FP64 divisions is the cheapest large win on an Ada-class card, where
+// FP64 runs at 1/64 of FP32.  `inv_boxsize` is hoisted out of the loop.
+JZ_HD inline double mic_component_fast(double d, double boxsize,
+                                       double inv_boxsize) {
+  if (boxsize <= 0.0) return d;
+  const double k = rint(d * inv_boxsize);
+  return fma(-k, boxsize, d);
 }
 
 JZ_HD inline double logit(double r, double center, double alpha) {
@@ -68,6 +84,25 @@ JZ_HD inline double logit_deriv(double r, double center, double alpha) {
   return -2.0 * alpha * (r - center);
 }
 
+// Hard bin for separation `r`: the unique k with
+// edges[k] <= r < edges[k + 1], or -1 when r is outside [edges[0], edges[n]).
+// This is pyfcfc's convention (half-open bins, upper edge excluded).
+template <typename TC>
+JZ_HD inline int hard_bin(double r, const TC* edges, int n_bins) {
+  if (r < edges[0] || r >= edges[n_bins]) return -1;
+  int lo = 0;
+  int hi = n_bins;
+  while (hi - lo > 1) {
+    const int mid = (lo + hi) >> 1;
+    if (edges[mid] <= r) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 // Normalization state for one pair: max logit and softmax denominator.
 // Gaussian mode is *not* normalized (PLAN.md 6.2); since q_b <= 0 its weights
 // are plain exp(q_b), which cannot overflow.
@@ -77,7 +112,8 @@ struct PairNorm {
   bool softmax;
 };
 
-JZ_HD inline PairNorm pair_norm(double r, const double* centers, int n_bins,
+template <typename TC>
+JZ_HD inline PairNorm pair_norm(double r, const TC* centers, int n_bins,
                                 double temperature, int32_t mode) {
   const double alpha = 1.0 / (temperature * temperature);
   PairNorm out;
@@ -108,12 +144,29 @@ JZ_HD inline double bin_weight(double r, double center, double temperature,
 
 // Streaming softmax/Gaussian statistics for one pair.  Returns A, B, C:
 //   A = sum_b g_b W_b, B = sum_b W_b q'_b, C = sum_b g_b W_b q'_b.
-template <typename T>
-JZ_HD inline void pair_statistics(double r, const double* centers, int n_bins,
+//
+// Hard mode is the degenerate case W_b = 1[b == k(r)] (half-open bin k, cf.
+// `hard_bin`): the bin *assignment* is piecewise constant in r, so q'_b = 0 and
+// therefore B = C = 0 and dL/dr = 0 -- coordinate cotangents vanish.  The pair
+// *weight* still multiplies the indicator, so A = g_k is not zero and
+// dL/dw_q = pair_scale * w_s * g_k is the exact derivative of a hard count.
+// Returning zeros there would be wrong, so hard mode flows through the same
+// backward kernel as the smooth modes.
+template <typename T, typename TC>
+JZ_HD inline void pair_statistics(double r, const TC* centers, int n_bins,
                                   double temperature, int32_t mode,
                                   const T* g, double* A, double* B,
                                   double* C, double* weight_sum,
                                   double* max_logit) {
+  if (mode == kModeHard) {
+    const int k = hard_bin(r, centers, n_bins);
+    *A = k >= 0 ? static_cast<double>(g[k]) : 0.0;
+    *B = 0.0;
+    *C = 0.0;
+    if (weight_sum != nullptr) *weight_sum = 1.0;
+    if (max_logit != nullptr) *max_logit = 0.0;
+    return;
+  }
   const double alpha = 1.0 / (temperature * temperature);
   const PairNorm n = pair_norm(r, centers, n_bins, temperature, mode);
   double a = 0.0, bb = 0.0, c = 0.0;
@@ -133,8 +186,8 @@ JZ_HD inline void pair_statistics(double r, const double* centers, int n_bins,
 }
 
 // Forward contribution of one accepted pair.
-template <typename T>
-JZ_HD inline void accumulate_pair_forward(double r, const double* centers,
+template <typename T, typename TC>
+JZ_HD inline void accumulate_pair_forward(double r, const TC* centers,
                                           int n_bins, double temperature,
                                           int32_t mode, double pair_weight,
                                           double pair_scale, T* hist) {
@@ -146,9 +199,9 @@ JZ_HD inline void accumulate_pair_forward(double r, const double* centers,
 }
 
 // Backward contribution of one accepted pair: position and weight cotangents.
-template <typename T>
+template <typename T, typename TC>
 JZ_HD inline void accumulate_pair_backward(double r, const double d[3],
-                                           const double* centers, int n_bins,
+                                           const TC* centers, int n_bins,
                                            double temperature, int32_t mode,
                                            double wq, double ws,
                                            double pair_scale,

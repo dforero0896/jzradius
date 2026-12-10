@@ -1,0 +1,45 @@
+diff --git a/src/jztree/jax_ext.py b/src/jztree/jax_ext.py
+index 8c69aa0..add65c2 100644
+--- a/src/jztree/jax_ext.py
++++ b/src/jztree/jax_ext.py
+@@ -2,6 +2,7 @@
+ #              This module contains extensions or variations of jax's build in methods             #
+ # ------------------------------------------------------------------------------------------------ #
+ 
++import contextlib
+ import inspect
+ import numpy as np
+ from typing import Tuple, TypeAlias, Any
+@@ -176,8 +177,32 @@ def _format_trace(frames):
+         lines.append(f'  File "{fi.filename}", line {fi.lineno}, in {fi.function}')
+     return lines
+ 
++_RAISE_IF_ENABLED = True
++
++
++@contextlib.contextmanager
++def disabled_raise_if():
++    """Disable ``raise_if`` guards while tracing a fully device-side program.
++
++    The guards are implemented with ``io_callback`` branches, which are fine
++    eagerly but leave host callbacks in a jitted program.  Callers that provide
++    their own static capacity/overflow handling can suppress them.  The scope
++    is process-global and must only be used around tracing, not concurrent
++    builds.
++    """
++    global _RAISE_IF_ENABLED
++    old = _RAISE_IF_ENABLED
++    _RAISE_IF_ENABLED = False
++    try:
++        yield
++    finally:
++        _RAISE_IF_ENABLED = old
++
++
+ def raise_if( pred, msg, *fmt_args, exc=RuntimeError, max_trace_depth=12, **fmt_kwargs, ):
+     pred = jnp.asarray(pred)
++    if not _RAISE_IF_ENABLED:
++        return jnp.int32(0)
+ 
+     # Capture trace-time call chain starting at the *callsite* of raise_if
+     frames = _capture_frames_above_raise_if(depth_from_here=2, max_depth=max_trace_depth)

@@ -84,3 +84,20 @@ def ffi_cpu():
     if not ffi.ffi_available("cpu"):
         pytest.skip("CPU FFI library could not be loaded")
     return lib
+
+
+def pytest_collection_modifyitems(config, items):
+    """Skip `gpu`-marked tests when no CUDA backend is available.
+
+    `docs/testing.md` promises "GPU markers are skipped explicitly on CPU hosts.
+    A skipped GPU test is never counted as a pass", but nothing enforced it: a
+    bare `pytest tests` on a login node ran the device tests and failed them on
+    `import jztree`. Skipping here keeps one command valid on both hosts and
+    makes the skip count the honest signal of what a machine cannot check.
+    """
+    if jax.default_backend() == "gpu":
+        return
+    skip_gpu = pytest.mark.skip(reason="requires a CUDA GPU backend")
+    for item in items:
+        if "gpu" in item.keywords:
+            item.add_marker(skip_gpu)

@@ -1,8 +1,9 @@
 # Known limitations (PLAN.md §23)
 
-Status: v1. Forward and backward kernels have been executed and validated on a
-real GPU (A30); the remaining limitations are the ones below, primarily
-performance (item 11) and the eager-only API (item 12).
+Status: Rev 4. Forward/backward kernels and the plane-native traversal run on
+device, and the public call is `jax.jit`-able on a GPU. The live limitations are
+below; the ones that bind most in practice are performance evidence (item 11),
+the traced failure contract (item 12) and the CPU mirror (item 13).
 
 ## 1. Minimum-image regime only (`r_max < L/2`)
 
@@ -64,11 +65,22 @@ pair convention are static arguments of the `custom_vjp` core
 forward and recompiles the FFI calls. Changing `n_bins` also changes the output
 shape, so a caller looping over bin counts triggers one compilation per count.
 
-## 8. Single device
+## 8. Devices and sharding
 
-v1 targets one GPU. There is no sharding, no multi-GPU interaction list, and no
-halo exchange. `jztree`'s multi-device tree facility exists upstream but is not
-wired into `jzradius`.
+`sharding_mesh=None` (the default) keeps the single-device path. Passing a mesh
+from `jzradius.create_sharding_mesh()` shards the **query** catalogue along the
+mesh axis, replicates the source, and sums the per-device histograms: cross
+correlations and `pair_convention="unique"` self-correlations are supported on
+one node's GPUs (Phases 1-2 of `docs/multidevice-plan.md`, validated exactly at
+`D = 1..3`). The self path walks a per-device suffix of the padded catalogue so
+the work stays at `N^2/2`; its memory cost is one replicated copy of the source
+per device, which is the limit for catalogue sizes.
+
+Not implemented yet: multi-node meshes and `exchange=True` (Phase 5),
+`pair_convention="directed_half"` under sharding, and the CPU backend under
+`shard_map` (the host mirror is eager-only). Those raise with a pointer to the
+plan rather than returning a wrong count. `max_work_items` and the frontier
+ceiling describe **one shard**, not the whole job.
 
 ## 9. Upstream attribution
 
@@ -99,38 +111,108 @@ remains of D012. The PLAN §21 targets (1e6 particles in seconds) are still not
 demonstrated: N=1e6 needs the §2.5 scale-tier approval, and removing the Python
 overhead needs the jit-able entry point (next item).
 
-## 12. Eager-only public API
+## 12. GPU jit support, traced failure contract, eager CPU fallback
 
-Because the forward rule needs concrete host arrays, `jax.jit` around
-`radius_softmax_histogram` raises an explicit `JzRadiusError` (D008).
-`jax.grad`/`value_and_grad` work eagerly, and the gradient is the analytic
-kernel VJP rather than autodiff through a fallback.
+On the GPU, `jax.jit` works for both self-query and cross-correlation calls:
+the jztree hierarchy, plane traversal and pair counting are device programs.
+Tracing requires an explicit `r_max`; the median-spacing default needs a host
+read. `jax.grad`/`value_and_grad` use the analytic kernel VJP.
+
+The CPU path still needs host-side trees (`jzradius/cpu_path.py`) and remains
+eager-only. The GPU path never falls back to the legacy host-flattened work
+queue; if the packed-plane hierarchy cannot be built it raises with the jztree
+cause attached instead of silently switching paths.
+
+Failure contract asymmetry (D016), the one thing callers must know:
+
+| condition | eager | inside `jax.jit` |
+|---|---|---|
+| interaction list exceeds `max_work_items` | `WorkQueueOverflow` | histogram and all cotangents are `NaN` |
+| malformed packed planes (status 2) | `JzRadiusError` | `NaN` |
+| hard `bin_edges` / centres beyond `r_max` | `RadiusConfigError` | `NaN` |
+
+A trace cannot read a device scalar or raise on it, so the traced branch
+poisons the output rather than returning an under-counted histogram. Size
+`max_work_items` conservatively for traced calls and assert finiteness if the
+result feeds an optimizer; `jax.experimental.checkify` composes with the eager
+form.
+
+Note on sizing (D021/D022): the traversal has **two** static capacities -- the
+interaction list (`work_cap`) and the frontier (`frontier_cap`) -- and both are
+estimates derived from packed-plane shapes, never from device data. Emitted rows
+grow with density (`r_max/L`, clustering) and, for cross-correlation, with the
+*product* of the two trees' node counts, so no fixed multiple of the node count
+is safe. Eagerly both are grown and retried (4x per attempt) up to
+`max_work_items` / `1<<22`; under `jax.jit` there is no retry, so a wide or dense
+radius needs an explicit, generous `max_work_items` -- worst case about the
+leaf-pair count `n_leaves^2 / 2` for self, `n_leaves_q * n_leaves_s` for cross --
+since an overflow becomes `NaN` rather than an exception.
+
+Also (D023): the effective leaf size is clamped to `min(leaf_size, N//2)`,
+because jztree returns a zero-leaf hierarchy when the catalogue is no larger than
+`max_leaf_size`. The same value is used as the CUDA shared-memory staging bound,
+so tree, traversal and kernels agree by construction; `leaf_size` above that
+clamp is silently reduced rather than rejected.
 
 ## 13. Small-input tree fallback
 
 `jztree`'s leaf-buffer estimate can raise "Tree-Leaf allocation too small" for
-small/irregular inputs (e.g. N=17 with `max_leaf_size=32`). In that case
-`jzradius` falls back to its own median-split tree, which is exact (same
-traversal and kernels) but slower to build. See D011.
+small/irregular inputs (e.g. N=17 with `max_leaf_size=32`). The eager CPU
+compatibility path may still use the in-house median-split tree, which is exact
+but slower to build (D011). The GPU production path refuses that fallback and
+uses a conservative static allocation factor instead -- which means that under
+`jax.jit`, where jztree's guard is suppressed (D015), an undersized allocation
+shows up as a traversal status word / `NaN`, not as a jztree exception.
+
+## 14. Hard mode gradients (D017)
+
+`mode="hard"` is differentiable in the weights and *not* in the positions: the
+bin assignment is piecewise constant in `r`, so `dL/dr = 0` and coordinate
+cotangents are exactly zero, while `dL/dwq_i = pair_scale * sum_j ws_j g_{k(r)}`
+is the exact count derivative. A caller who needs a differentiable radial
+distribution must use `softmax`/`gaussian` mode; hard mode is the counting and
+validation path.
+
+## 15. `cross` traversal is CUDA-only
+
+`ffi.traverse_cross` has no CPU symbol; on the CPU backend cross-correlation
+runs through the legacy host descent. The plane-native cross path is therefore
+only exercised on a GPU (`tests/test_jit_path.py`,
+`tests/test_plane_parity.py`) (D019).
 
 ## Verification status
 
-- CPU mirror of the shared arithmetic: compiled (`libjzradius_cpu.so`) and
-  exercised through the **same typed-FFI/custom_vjp path** as the GPU build;
-  303 passed, 4 skipped (skips: the two `@pytest.mark.gpu` tests, the
-  jztree-dependent FFI test when jztree is not on `PYTHONPATH`, and the optional
-  pyfcfc cross-check; on a GPU node only the pyfcfc skip remains).
+The counts below are the ones a run must reproduce; they are recorded per run in
+`STATUS.md`. The CPU column is measured for this tree; the CUDA runtime column
+is pending `docs/validation-plan.md` V2.
+
+- CPU mirror of the shared arithmetic: compiled (`libjzradius_cpu.so`, g++ 12.4
+  against jaxlib 0.10.2 headers) and exercised through the **same
+  typed-FFI/custom_vjp path** as the GPU build. Measured 2026-12-07:
+  **385 collected, 362 passed, 23 skipped, 0 failed, 102.7 s**, with pyfcfc 0.3.0
+  importable so the oracle tiers ran (`test_phase_o_gate.py` 24,
+  `test_hard_mode.py` 5, `test_oracle_pyfcfc.py` 8, `test_external_pyfcfc.py` 5).
+  All 23 skips are GPU-marked tests (D020).
 - CUDA: `nvcc` 12.3 builds `libjzradius_cuda.so` for `sm_80/86/89/90` and
-  exports `JzRadiusForward`, `JzRadiusBackward`, `JzRadiusNodeBounds`.
-- CUDA **runtime**: exercised on one A30 (driver 610.57.04). The complete suite
-  passes on the device -- 293 passed, 1 skipped in ~4 min with `JAX_PLATFORMS=cuda,cpu` --
-  including forward parity against `reference_histogram` for f32/f64,
-  softmax/Gaussian, and position/weight gradients against
-  `jax.grad(reference_histogram)` for self and cross correlation.
+  exports `JzRadiusForward`, `JzRadiusBackward`, `JzRadiusNodeBounds`,
+  `JzRadiusWork`, `JzRadiusTraverse`, `JzRadiusTraverseCross` (verified with
+  `nm -D`, and both handlers register under the locked jaxlib 0.10.2).
+- CUDA **runtime**: pending for this tree (V2: validate driver + full suite +
+  `compute-sanitizer`). Historical records: v1/M9.1 `293 passed, 1 skipped` on an
+  A30 in ~4 min; the Rev 4 partial runs reached only "CPU 253 passed, GPU 14
+  passed" (`docs/m9-handoff.md`), which is a subset, not the suite. Until V2
+  completes, GPU execution of the plane path, the shared-memory kernels and the
+  jit entry point is *unproven*, and note that the in-tree artifacts once failed
+  to register at all because they had been built by a newer jaxlib -- see
+  `docs/environment_lock.md`.
 - External cross-check (independent implementation and adjoint): pyfcfc
-  `0.2.0`'s soft histogram and `soft_hist_vjp`. Counts match to `5e-15`
-  relative and coordinate gradients to `2e-13` (N = 220, 8 bins, T = 0.01,
-  `sigma = T/sqrt(2)`, factor 2 for ordered vs unordered counting). Run with
-  `examples/example_soft_hist_jax.py` or `tests/test_external_pyfcfc.py`.
-- Timing (not a correctness gate) is in `docs/benchmarks.md`; it reflects
-  host-side construction, see item 11.
+  `0.3.0`. Hard counts match exactly (`tests/test_phase_o_gate.py`); soft
+  counts match to `5e-15` relative and cross-adjoint gradients to `2e-13`
+  (N = 220, 8 bins, T = 0.01, `sigma = T/sqrt(2)`). pyfcfc's **auto-pair**
+  `soft_hist_vjp` is not used as an oracle: it disagrees with pyfcfc's own
+  finite-difference counts once its index-preserving tree splits. Self
+  gradients are obtained from the correct cross adjoint on two identical
+  catalogues. Run with `examples/example_soft_hist_jax.py`,
+  `tests/test_external_pyfcfc.py`, or `tests/test_phase_o_gate.py`.
+- Timing (not a correctness gate) is in `docs/benchmarks.md`; the recorded table
+  reflects the M9.1 host-side construction, see item 11.

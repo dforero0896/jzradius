@@ -1,0 +1,41 @@
+{
+  "device": "NVIDIA L40S",
+  "jax_version": "0.10.2",
+  "cucount_root": "/home/dforero/coder/cucount_dev",
+  "cucount_version": null,
+  "cwd": "/tmp/jzr.BTnuCo",
+  "repeats": 5,
+  "box": 1.0,
+  "r_max": 0.2,
+  "n_bins": 20,
+  "max_work_items": 4194304,
+  "convention": "hard bins; cucount ordered (2 copies) vs jzradius unique",
+  "cases": [
+    {
+      "N": 10000,
+      "box": 1.0,
+      "r_max": 0.2,
+      "n_bins": 20,
+      "leaf_size": 32,
+      "meshsize": [
+        17,
+        17,
+        17
+      ],
+      "jzradius_jit_forward_s": {
+        "median": 0.0031669680029153824,
+        "min": 0.002915292978286743,
+        "max": 0.003234458970837295
+      },
+      "cucount_jit_forward_s": {
+        "median": 0.015216008992865682,
+        "min": 0.015177488094195724,
+        "max": 0.015318340039812028
+      },
+      "speedup": 4.8045982715513516,
+      "count_max_rel_diff": 0.0,
+      "sum_jzradius": 1674078.0,
+      "sum_cucount_half": 1674078.0
+    }
+  ]
+}

@@ -29,7 +29,10 @@ invertible `sorted_to_orig`/`orig_to_sorted`, disjoint complete leaf
 partitioning, child-count consistency, box containment, `root.count == N`.
 
 `build_naive_radius_tree` implements the same flat layout with median splits
-for CPU tests; it is a test scaffold, never the production tree.
+for CPU tests; it is a test scaffold, never the production tree. Both
+`build_radius_tree_from_levels` and `build_radius_tree_from_jztree` are used only
+by the CPU mirror (`jzradius/cpu_path.py`) and by parity tests: the GPU
+production path never flattens, it hands the packed planes to `ffi.traverse`.
 
 ## 2. Periodic lower bounds (`jzradius/bounds.py`)
 
@@ -65,49 +68,53 @@ for both the forward and the backward target. Properties:
 - work items depend only on geometry and `r_max`, so the backward pass reuses
   the forward's list instead of re-traversing with different rounding.
 
-### Device-side work queue (`jzradius/work_queue.py`)
+### Plane-native traversal (`src/cuda/jzradius_traverse.cu`, production)
 
-The interpreted descent above costs O(number of node-pair visits) in Python,
-which was 88% of an N=1e5 call (2.59 s of 2.91 s, D012/D013). The public call
-therefore uses a device queue on a GPU: `build_work_items_device` drives one
-typed-FFI kernel per breadth-first level (`JzRadiusWork` on CUDA,
-`JzRadiusWorkCpu` as the CPU mirror), and only the three-int32 level summary is
-read back.
+Both host-side routes above cost O(node-pair visits) in Python or per-level host
+round-trips: 88% of an N=1e5 call (2.59 s of 2.91 s, D012/D013). The production
+path therefore consumes jztree's **packed planes directly** in one typed-FFI
+call, `ffi.traverse` / `ffi.traverse_cross` (Rev 4 G1–G3):
 
-- The prune/emit/expand decision lives in exactly one place,
-  `src/cuda/jzradius_kernels.cuh::plan_pair`, compiled by both `nvcc` and `g++`.
-  CUDA and the CPU mirror cannot drift because there is only one decision
-  function.
-- Each level pre-allocates a next-frontier buffer and a work-item buffer sized
-  from the node count. If a level overflows, the kernel sets an overflow flag
-  and returns partial counts; the driver re-runs that level with 4x the buffers.
-  Repeated failure or exceeding `max_work_items` raises `WorkQueueOverflow` --
-  the same fail-loud contract as the host path.
-- Both paths must return the identical set of rectangles; that parity is the
-  hard gate in `tests/test_device_workitems.py` (self and cross, `unique` and
-  ordered, several N and `r_max`) and is asserted on every case of
-  `scripts/bench_components.py`.
-- The host descent is kept as the CPU implementation and as the parity oracle
-  for the deviceless case.
+1. `plane_meta_kernel` derives `id_base`, node/leaf counts, the root plane and
+   the initial frontier size on device, and sets `kMetaError` (status word 2)
+   if the planes are not a dense bottom-up packing or a plane below the root is
+   empty;
+2. `structure_kernel` materialises the canonical node arrays
+   (`start/count/left/right`) from the packed planes, and `leaf_boxes_kernel` +
+   `internal_boxes_kernel` build the conservative AABBs bottom-up (jztree stores
+   centres only);
+3. a fixed C++ loop over `2*nlevels+1` steps runs
+   refine → block scan → scatter → advance: the frontier size, the emit count,
+   the work cursor and the overflow flag are *device* scalars, so there is no
+   host read between levels and no Python level loop. Compaction is
+   prefix-sum based, so the interaction list is deterministic (byte-identical
+   across repeats), and `pad_kernel` sentinel-fills the unused tail with `-1`;
+4. `counts = [n_work, status, steps]` comes back as a device vector.
 
-### Balancing levels over a flat jztree hierarchy (D014)
+The prune/emit/expand decision is still the single `plan_pair` in
+`src/cuda/jzradius_kernels.cuh`, shared with the CPU mirror
+(`src/cpu/jzradius_traverse_cpu.cpp`), so CUDA and CPU cannot drift. Capacities
+are static: `work_cap = min(max(1024, 16 * n_nodes_bound), max_work_items)` with
+`n_nodes_bound` the packed-buffer length, so sizing the interaction list needs no
+device read (A2).
 
-jztree decides the tree depth from `TreeConfig(coarse_fac=6.0,
-stop_coarsen=1024)`, so below ~6e4 particles it returns a *flat* hierarchy: one
-leaf plane plus the synthetic root, with the root directly parenting every
-leaf. A dual-tree descent over that shape degenerates to leaf-by-leaf
-comparison -- 2.31e6 node-pair visits at N=5e4, versus 5.0e5 at N=1e5, which is
-why the old N=5e4 timing looked pathological.
+Failure contract (Rev 4 overflow gate, D016): eagerly the status word raises
+`WorkQueueOverflow` (1) or `JzRadiusError` (2); inside `jax.jit` a program
+cannot raise, so the same condition turns the histogram (and every cotangent)
+into `NaN`. An under-counted pair set can therefore never be mistaken for a
+number.
 
-`add_balancing_levels(levels, group=4)` inserts synthetic parent planes above
-the coarsest real plane: consecutive groups of at most `group` nodes get a
-parent, repeated until the top fan-out is <= `group`. Because the new levels
-only regroup existing nodes, the leaf set, the particle ranges and the accepted
-pair set are unchanged; the new bounding boxes are conservative unions
-(`node_lo/node_hi` are a `min`/`max` reduction over children, so a parent box
-always contains its children). N=5e4 drops to 2.17e5 visits and 0.180 s wall
-time, and `test_add_balancing_levels_preserves_leaves_and_boxes` pins the
-invariant that the leaf set and the pair set do not change.
+### Retired production paths (test-only)
+
+`jzradius/work_queue.py::build_work_items_device` (per-level device queue, D013)
+and `jzradius/tree_adapter.py::add_balancing_levels` (D014, the fix for jztree's
+flat hierarchies below ~6e4 particles) are kept as reference implementations and
+parity oracles (`tests/test_device_workitems.py`,
+`tests/test_tree_adapter.py`); the public call no longer uses either. jztree's
+own `coarse_fac=4, stop_coarsen=1` configuration now supplies a balanced depth,
+which is why the host re-balancing pass disappeared.
+`jzradius/cpu_path.py` holds the host-tree branch (D011's naive-tree fallback
+included) and is reachable only when `jax.default_backend()` is not `gpu`.
 
 ## 4. Pair conventions
 
@@ -146,7 +153,50 @@ Gaussian mode uses **unnormalized** `W_b = exp(q_b)` (PLAN §6.4). The
 max-shift is applied only in softmax mode, where it is needed for stability;
 for Gaussian `q_b <= 0`, so `exp(q_b)` cannot overflow.
 
+Hard mode (`mode="hard"`, `bin_edges` required) replaces the smooth weights by
+the half-open bin indicator `W_b(r) = 1[edges[b] <= r < edges[b+1]]`
+(`jzradius::hard_bin`, binary search). The rule matches pyfcfc's, including
+dropping pairs with `r < edges[0]` or `r >= edges[-1]`, and `edges` has
+`n_bins + 1` entries -- both FFI handlers derive `n_bins` from the buffer length
+accordingly (D017).
+
 Histogram: `H_b += a_ij * W_b`, with `a_ij = wq[i] * ws[j] * pair_scale`.
+
+Histogram: `H_b += a_ij * W_b`, with `a_ij = wq[i] * ws[j] * pair_scale`.
+
+### Single-image rectangles (production kernels)
+
+`mic_component` costs a division per axis per pair; `mic_component_fast`
+(`rint(d / L)` + one FMA) removes the division and is bit-identical (see the
+header comment). The kernels go one step further: a leaf rectangle usually fits
+inside **one** periodic image on all three axes, in which case the image vector
+is a per-rectangle constant and the inner loop collapses to plain subtractions.
+
+* `block_minmax6` reduces the staged source leaf's and the query leaf's
+  coordinate ranges across the block (warp shuffles, two barriers).
+* `leaf_image` accepts the fast path only when the *exact* difference interval
+  `[qlo - shi, qhi - slo]` fits inside one image cell per axis. It is derived
+  from the leaf coordinates, not the node bounds, so a rectangle that passes
+  cannot contain a pair with a different image. `m * L` is rounded once, which
+  makes the shifted arithmetic bit-identical to the per-pair form; rectangles
+  that fail run the per-pair loop unchanged.
+* The choice is made outside the pair loop by instantiating the loop twice
+  (`forward_pairs<T, C, Uniform>`), so there is no per-pair branch.
+* `kImageGatePairs = 2048` skips the machinery for small rectangles: the bound
+  reduction costs about a dozen FP64 pair evaluations per block, so at leaf 32
+  (1024 pairs/block, uniform box, 28% of rectangles failing the image test) it
+  measured ~20% *slower* than the plain loop, while leaf 64/128 gained 1.13x and
+  1.40x on the real catalogue.
+* Same treatment in `backward_kernel` (`backward_pairs`), plus the division-free
+  MIC: the backward went 17.34 s -> 11.26 s -> 9.04 s on the linear grid.
+
+Measured and reverted: an FP32 pre-rejection filter on the same shared staging
+(reject `r2 > (r_max + 2*sqrt(3)*FLT_EPSILON*bmax)^2` in float before doing the
+FP64 arithmetic, which cannot drop an accepted pair). It bought 1% on the linear
+grid and cost 13% on the log grid, i.e. the loop is latency-bound, not
+FP64-throughput-bound, and the extra float staging pass plus shared traffic is
+not free. The FP32 route to a large speedup therefore has to move the *accepted*
+arithmetic too, not just the rejection test.
 
 ## 6. VJP derivation (`custom_vjp`)
 
@@ -175,18 +225,59 @@ scratch, so `n_bins` is unbounded); the forward does a second pass to write
 `H`. Accumulation into particles and weights uses `atomicAdd` on GPU and plain
 `+=` in the CPU mirror.
 
+**Hard mode** is the degenerate case `W_b = 1[b == k(r)]`: `q'_b = 0`, hence
+`B = C = 0` and `dL/dr = 0`, so coordinate cotangents vanish *and* the same
+backward kernel still yields the exact weight cotangent
+`grad wq[i] += pair_scale * ws[j] * g_{k(r)}` (`A = g_k`, D017). A hard count is
+linear in the weights, so returning zeros there would be wrong; the Python
+backward rule no longer short-circuits hard mode.
+
+### Shared-memory leaf rectangles (`src/cuda/jzradius_cuda.cu`, G4)
+
+One block owns one interaction rectangle:
+
+* the source leaf's positions, weights and `orig` indices are cooperatively
+  staged into `extern __shared__` once per block (and, in backward, the output
+  cotangent `g[b]` too), followed by `__syncthreads()`;
+* each thread owns a query particle and loops over the shared source, so the
+  source leaf is read `s_count` times per block instead of once per pair;
+* forward accumulates into a **per-block shared histogram** and flushes one
+  global `atomicAdd` per bin, instead of one global atomic per pair per bin;
+* a source leaf larger than `max_leaf_size` (or `max_leaf_size <= 0`) falls back
+  to global reads instead of overrunning shared memory, and the launcher returns
+  an FFI error if `cudaFuncSetAttribute` cannot raise the dynamic shared-memory
+  limit -- never a silently zeroed histogram.
+
+`max_leaf_size` is an FFI attribute carried from `ffi.build_params` through
+`_attrs` to both handlers, and it is the same `leaf_size` used to build the tree
+(so the staging bound is the invariant the traversal actually guarantees).
+
 `custom_vjp` is used because `ffi_call` is not differentiable. The forward
 returns the histogram and closes over the residual
-`(perm_q, perm_s, centers, work, params, sorted positions/weights)`; the
+`(perm_q, perm_s, centers, work, params, sorted positions/weights, bad)`; the
 backward runs the VJP target and scatters gradients back with
 `jnp.zeros(...).at[perm].add(...)`. For self-query, forward and backward share
 the same position array, so the backward's query and source gradients are
 summed along with the two weight gradients (`fold_ws_into_wq`), avoiding
-double-counting of the same residual in the outer `jax.grad`.
+double-counting of the same residual in the outer `jax.grad`. The `bad` flag is
+the device-side overflow/bin flag described above; when present it poisons every
+cotangent, so a truncated pair list cannot yield finite gradients.
+
+### jit residency (Rev 4 G5)
+
+On a GPU backend every stage is a device program, so `jax.jit`,
+`jit(jax.grad(...))` and `jit(value_and_grad(...))` all work: `zsort` and
+`build_tree_hierarchy` are JAX code (the latter built under jztree's
+`disabled_raise_if()` so its `io_callback` guards do not enter the jaxpr, A1/D015),
+`ffi.traverse` takes only static capacities, and the kernels take the padded
+interaction list. `tests/test_jit_path.py` asserts the jaxpr contains no host
+callback; `tests/test_production_hygiene.py` asserts the modules contain no
+untagged device read, no `while` loop and no loop inside the traced rules.
 
 ## 7. Complexity
 
 With `N` particles, leaf size `l`, and `P` accepted pairs, the traversal is
 `O(N log N)` for tree construction plus `O(P)` for the pair work; pruning makes
 the constant depend on density and `r_max`, not on `N^2`. Work-item generation
-is `O(number of leaf pairs within range)`.
+is `O(number of leaf pairs within range)`, executed as `O(nlevels)` kernel
+launch batches rather than `O(visits)` Python steps.

@@ -10,6 +10,7 @@ jzradius/_libs/*.so
 # Agent/planning internals (kept out of the public repo)
 PLAN.md
 PLAN_ADDENDUM.md
+PLAN_ADDENDUM_REV4.md
 STATUS.md
 budget.json
 budget_ledger.jsonl
@@ -17,6 +18,5 @@ budget_ledger.jsonl
 # Node-local GPU runner log (written on compute nodes)
 gpulog.txt
 
-# Work-in-progress shared-memory kernel draft (not built; see docs/m9-handoff.md)
-src/cuda/*_shared.cu
-src/cuda/*_shared.cuh
+# Benchmark/probe run logs collected from GPU jobs
+logs/

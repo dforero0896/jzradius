@@ -1,0 +1,145 @@
+{
+  "device": "NVIDIA L40S",
+  "jax_version": "0.10.2",
+  "cucount_root": "/home/dforero/coder/cucount_dev",
+  "cucount_version": null,
+  "cwd": "/tmp/jzr.prNpw2",
+  "repeats": 5,
+  "box": 1.0,
+  "r_max": 0.05,
+  "n_bins": 20,
+  "max_work_items": 4194304,
+  "convention": "hard bins; cucount ordered (2 copies) vs jzradius unique",
+  "cases": [
+    {
+      "N": 1000,
+      "box": 1.0,
+      "r_max": 0.05,
+      "n_bins": 20,
+      "leaf_size": 32,
+      "meshsize": [
+        7,
+        7,
+        7
+      ],
+      "jzradius_jit_forward_s": {
+        "median": 0.0010400350438430905,
+        "min": 0.0010331650264561176,
+        "max": 0.0011165370233356953
+      },
+      "cucount_jit_forward_s": {
+        "median": 0.0011797669576480985,
+        "min": 0.0011643170146271586,
+        "max": 0.001203757943585515
+      },
+      "speedup": 1.134353082266033,
+      "count_max_rel_diff": 0.0,
+      "sum_jzradius": 252.0,
+      "sum_cucount_half": 252.0
+    },
+    {
+      "N": 10000,
+      "box": 1.0,
+      "r_max": 0.05,
+      "n_bins": 20,
+      "leaf_size": 32,
+      "meshsize": [
+        17,
+        17,
+        17
+      ],
+      "jzradius_jit_forward_s": {
+        "median": 0.0019104779930785298,
+        "min": 0.0018954670522361994,
+        "max": 0.0019437778973951936
+      },
+      "cucount_jit_forward_s": {
+        "median": 0.0011778470361605287,
+        "min": 0.0011464169947430491,
+        "max": 0.0012086880160495639
+      },
+      "speedup": 0.6165195518753686,
+      "count_max_rel_diff": 0.0,
+      "sum_jzradius": 26012.0,
+      "sum_cucount_half": 26012.0
+    },
+    {
+      "N": 50000,
+      "box": 1.0,
+      "r_max": 0.05,
+      "n_bins": 20,
+      "leaf_size": 32,
+      "meshsize": [
+        29,
+        29,
+        29
+      ],
+      "jzradius_jit_forward_s": {
+        "median": 0.005989267025142908,
+        "min": 0.005757843959145248,
+        "max": 0.006040988024324179
+      },
+      "cucount_jit_forward_s": {
+        "median": 0.0030238329200074077,
+        "min": 0.002987232990562916,
+        "max": 0.0030405240831896663
+      },
+      "speedup": 0.5048752889649726,
+      "count_max_rel_diff": 0.0,
+      "sum_jzradius": 654491.0,
+      "sum_cucount_half": 654491.0
+    },
+    {
+      "N": 100000,
+      "box": 1.0,
+      "r_max": 0.05,
+      "n_bins": 20,
+      "leaf_size": 32,
+      "meshsize": [
+        36,
+        36,
+        36
+      ],
+      "jzradius_jit_forward_s": {
+        "median": 0.01279384596273303,
+        "min": 0.012775916955433786,
+        "max": 0.01284152700100094
+      },
+      "cucount_jit_forward_s": {
+        "median": 0.005593082052655518,
+        "min": 0.005585471983067691,
+        "max": 0.005654003005474806
+      },
+      "speedup": 0.43716971964079515,
+      "count_max_rel_diff": 0.0,
+      "sum_jzradius": 2619288.0,
+      "sum_cucount_half": 2619288.0
+    },
+    {
+      "N": 300000,
+      "box": 1.0,
+      "r_max": 0.05,
+      "n_bins": 20,
+      "leaf_size": 32,
+      "meshsize": [
+        53,
+        53,
+        53
+      ],
+      "jzradius_jit_forward_s": {
+        "median": 0.05010578199289739,
+        "min": 0.04990357195492834,
+        "max": 0.0502677820622921
+      },
+      "cucount_jit_forward_s": {
+        "median": 0.03821620799135417,
+        "min": 0.0382019680691883,
+        "max": 0.038565802038647234
+      },
+      "speedup": 0.7627105390106755,
+      "count_max_rel_diff": 0.0,
+      "sum_jzradius": 23560098.0,
+      "sum_cucount_half": 23560098.0
+    }
+  ]
+}
