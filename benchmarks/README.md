@@ -28,9 +28,10 @@ numbers"). Two things that will bite on a new machine:
    reference node, `OMP_NUM_THREADS=32`). On 16 cores the same pyfcfc run takes
    19.5 s instead of 13 s on the linear grid, which would flatter jzradius
    silently. The scripts print `simd=… threads=…`; check that line.
-2. **`jax.jit` needs the patched jztree** (`patches/jztree-disabled_raise_if.patch`,
-   see `docs/installation.md`). Without it the eager path still runs, so a
-   benchmark that "works" is not evidence that the jitted path does.
+2. **`jax.jit` needs jztree with switchable checks.** `pip install jzradius`
+   pulls the fork (see `docs/installation.md`); the `real_stages` and
+   `leaf_kernel` records report `jit_*` columns only when the traced path works,
+   so check those instead of assuming a run that "works" exercised it.
 
 The scripts locate the catalogue with an absolute path at the top
 (`CAT` in `bench_real_catalog_2pcf.py`, `--n` for a prefix subsample); point it
