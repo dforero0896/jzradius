@@ -38,6 +38,12 @@ classifiers = [
 dependencies = [
     "jax>=0.8.0",
     "numpy>=2.2",
+    # The tree build is traced, so jzradius needs a jztree whose runtime checks
+    # can be switched off for one trace: jztree >= 1.2 exposes them in
+    # `jztree.checks`, and the scoped `skip_checks()` lives in the fork.
+    # `#subdirectory=packaging/jztree` selects the pure-Python packaging project;
+    # building the repository root would compile jztree's CUDA backend.
+    "jztree @ git+https://github.com/dforero0896/jztree.git@907d6169ad5590da73ea8bd207aa12df8e34c18d#subdirectory=packaging/jztree",
 ]
 
 [project.optional-dependencies]
@@ -45,11 +51,12 @@ test = [
     "pytest>=8",
     "scipy",
 ]
-# jztree ships its CUDA backend as separate wheels; the extra selects one.
+# jztree ships its CUDA backend as separate wheels; the extra selects one.  The
+# pure-Python jztree above and the backend must agree (1.2.1 <-> 1.2.0).
 # Set JZTREE_SKIP_JAX_CUDA_CHECK=1 when the backend's CUDA major differs from
 # the JAX build (D002 in docs/discrepancies.md).
-cuda12 = ["jztree-cu12>=1.1"]
-cuda13 = ["jztree-cu13>=1.1"]
+cuda12 = ["jztree-cu12==1.2.0"]
+cuda13 = ["jztree-cu13==1.2.0"]
 
 [project.urls]
 Homepage = "https://github.com/dforero0896/jzradius"

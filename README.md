@@ -41,8 +41,11 @@ Python layer only (`FfiUnavailable` on the kernel entry point), and
 `JAXLIB_INCLUDE` points the build at the XLA FFI headers when `jax` is not
 importable at build time. The GPU stack must match jztree's backend (see
 `docs/environment_lock.md`); wheels are `py3-none-linux_x86_64` because they
-carry shared objects but link no Python ABI. Full matrix, verification snippet
-and packaging gaps: [`docs/installation.md`](docs/installation.md).
+carry shared objects but link no Python ABI. `jztree` itself is a dependency
+(a pinned commit of the fork, installed as a pure-Python wheel) and the
+`cuda12`/`cuda13` extra pulls its matching backend wheel, so
+`pip install ".[cuda13]"` is enough for the GPU path. Full matrix, verification
+snippet and packaging gaps: [`docs/installation.md`](docs/installation.md).
 
 ## Minimal usage
 

@@ -16,32 +16,51 @@ about PyPI, which does not host a `jzradius` release yet.
 | `jax`, `numpy` | always | installed as dependencies |
 | a C++17 compiler (`g++`) | the CPU FFI library | mirrors the CUDA arithmetic, and is the test harness |
 | `nvcc` + CUDA toolkit | the CUDA FFI library | only needed for device execution |
-| `jztree` (`jztree-cu12`/`jztree-cu13`) | GPU tree construction | optional; without it the GPU path falls back to the median-split scaffold, and tests using the real hierarchy skip |
-| patched `jztree` (`patches/jztree-disabled_raise_if.patch`) | `jax.jit` | released jztree lacks `disabled_raise_if`; eager calls work without it (D015, see below) |
+| `jztree` | tree construction | installed automatically from the fork (see below); the install needs `git` and network access |
+| `jztree-cu12`/`jztree-cu13` | GPU tree construction | the `cuda12`/`cuda13` extra; without a backend the GPU path falls back to the median-split scaffold, and tests using the real hierarchy skip |
 | JAX's CUDA major == jztree backend major | GPU tree construction | otherwise jztree refuses to import (D002); `JZTREE_SKIP_JAX_CUDA_CHECK=1` bypasses the check |
 
 The build hook finds the XLA FFI headers through `jax.ffi.include_dir()`. Set
 `JAXLIB_INCLUDE=/path/to/jaxlib/include` when `jax` cannot be imported into the
 build environment (or when building for another Python).
 
-### The jztree guard patch (required for `jax.jit`)
+### jztree (installed from the fork)
 
-jztree's `raise_if` guards are `io_callback` branches, which work eagerly but
-leave host callbacks inside a traced program (D015). jzradius needs to suppress
-them for one tree build, through a small context manager
-(`jztree.jax_ext.disabled_raise_if`) that the released package does not ship.
-Apply the bundled patch to a jztree checkout:
+`jztree` is a hard dependency, taken from the fork
+[`dforero0896/jztree`](https://github.com/dforero0896/jztree) at a pinned commit:
 
-```bash
-git clone https://github.com/jstuecker/jztree.git
-cd jztree
-git checkout 39eea8e            # the revision this patch was written against
-git apply /path/to/jzradius/patches/jztree-disabled_raise_if.patch
-pip install -e .                # or -e ".[cuda12]"/"cuda13"
+```toml
+jztree @ git+https://github.com/dforero0896/jztree.git@907d6169...#subdirectory=packaging/jztree
 ```
 
-The eager path works without it; a traced call raises `JzRadiusError` naming
-the patch rather than a bare `ImportError` (D015).
+Two details matter and are easy to get wrong:
+
+* **`#subdirectory=packaging/jztree`.** jztree's repository root builds its CUDA
+  backend with CMake and `nvcc`, which fails without a toolkit and an arch list.
+  `packaging/jztree` is the pure-Python project upstream uses for its own PyPI
+  wheel, so pip builds a 200 KB `py3-none-any` wheel in seconds. The binary
+  backend stays a separate distribution (`jztree-cu13`, pulled by the extra).
+* **The commit is pinned, not `main`.** `jzradius` builds its tree through
+  jztree's level-packed hierarchy, whose layout is not a stable API; the pin says
+  which one was validated.
+
+The fork adds `jztree.checks.skip_checks()`, a scoped switch for the runtime
+checks. A traced tree build must not contain them: a guard that aborts inside a
+`jax.jit` program is exactly what the traced path cannot have, and jzradius
+reports traversal overflow and unreachable hard edges through its own device
+status instead (D015). `jzradius.histogram._jztree_check_scope` picks whichever
+switch the installed jztree has:
+
+| jztree | switch used |
+|---|---|
+| fork, `>= 1.2` | `jztree.checks.skip_checks()` (scoped) |
+| upstream `>= 1.2` | `jztree.checks.set_skip_checks()` (process-wide, restored after the trace) |
+| `39eea8e` + `patches/jztree-disabled_raise_if.patch` | `jztree.jax_ext.disabled_raise_if()` |
+| `39eea8e` unpatched (`<= 1.1`) | none: a traced call raises `JzRadiusError` (D015) |
+
+The bundled patch and the checkout recipe it needs are kept only for the pinned
+`39eea8e` environment described in `docs/environment_lock.md`; an install from
+`pyproject.toml` does not need them.
 
 ## Install from a source checkout
 
@@ -147,5 +166,8 @@ to `self_query=False` and then counts ordered pairs, including `i == i`.
   `scripts/build_ext.py` hardcodes the `g++`/`nvcc` invocation style.
 - The wheel is deliberately not pure (`py3-none-<plat>`): installing it on an
   incompatible platform would otherwise silently hide the missing library.
-- `jztree` is not vendored and not a hard dependency; the CUDA extras only pull
-  the matching backend wheel.
+- `jztree` is a direct-URL dependency (a git checkout of the fork), which PyPI
+  and most dependency resolvers treat as unpublishable; a release would need a
+  wheel of the fork on an index or as a release asset.
+- The `jztree` pin and the backend extra must agree (`jztree` 1.2.1 with
+  `jztree-cu13==1.2.0`); upgrading one without the other is untested.

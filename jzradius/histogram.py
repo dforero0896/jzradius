@@ -27,6 +27,7 @@ backend keeps the host-side mirror and remains eager-only.
 
 from __future__ import annotations
 
+import contextlib
 from functools import partial
 from typing import Optional
 
@@ -53,6 +54,62 @@ def _is_tracer(x) -> bool:
     return isinstance(x, jax.core.Tracer)
 
 
+@contextlib.contextmanager
+def _set_skip_checks_scope(checks):
+    """Disable jztree's checks through ``set_skip_checks`` and restore the flag."""
+    old = bool(getattr(checks, "_skip_checks", False))
+    checks.set_skip_checks(True)
+    try:
+        yield
+    finally:
+        checks.set_skip_checks(old)
+
+
+def _jztree_check_scope():
+    """Context manager that makes jztree's runtime checks inert for one trace.
+
+    ``raise_if`` guards are unnecessary for jzradius -- traversal overflow and
+    hard edges beyond ``r_max`` are reported through our own device status --
+    and a guard that aborts inside a traced program is exactly what the traced
+    path must avoid (D015).  Which switch exists depends on the jztree build:
+
+    * ``jztree.checks.skip_checks()`` (scoped; jztree >= 1.2 with the fork's
+      context manager),
+    * ``jztree.checks.set_skip_checks()`` (jztree >= 1.2, process-wide; the
+      previous value is restored here),
+    * ``jztree.jax_ext.disabled_raise_if()`` (the 39eea8e revision plus
+      ``patches/jztree-disabled_raise_if.patch``).
+    """
+    try:
+        from jztree.checks import skip_checks
+    except ImportError:
+        pass
+    else:
+        return skip_checks()
+
+    try:
+        import jztree.checks as checks
+    except ImportError:
+        checks = None
+    if checks is not None and hasattr(checks, "set_skip_checks"):
+        return _set_skip_checks_scope(checks)
+
+    try:
+        from jztree.jax_ext import disabled_raise_if
+    except ImportError:
+        pass
+    else:
+        return disabled_raise_if()
+
+    raise JzRadiusError(
+        "jax.jit needs a jztree whose runtime checks can be switched off, which "
+        "neither this jztree nor the bundled patch provides. Install the fork "
+        "with `pip install \"jzradius[cuda13]\"` (it pulls jztree >= 1.2), or "
+        "apply `patches/jztree-disabled_raise_if.patch` to the 39eea8e "
+        "checkout (see docs/installation.md); eager calls work without it."
+    )
+
+
 def jztree_planes(pos, *, leaf_size: int, num_total: Optional[int] = None):
     """Morton sort + a balanced jztree hierarchy, entirely on the device.
 
@@ -62,8 +119,9 @@ def jztree_planes(pos, *, leaf_size: int, num_total: Optional[int] = None):
     needed (this replaces the ``add_balancing_levels`` host fix of D014).  The
     allocation factor is retried eagerly because jztree's node-count estimate
     can come up short on irregular inputs (D011); under tracing there is no
-    retry, so a single conservative factor is used and jztree's ``io_callback``
-    guards are suppressed to keep the whole program device-resident.
+    retry, so a single conservative factor is used and jztree's runtime checks
+    are switched off (:func:`_jztree_check_scope`) to keep the whole program
+    device-resident.
 
     ``num_total`` is the *global* particle count the hierarchy is sized from.
     Outside a mesh it is ``None`` and jztree falls back to the local length;
@@ -85,20 +143,10 @@ def jztree_planes(pos, *, leaf_size: int, num_total: Optional[int] = None):
         posz_for_tree = posz
     if _is_tracer(pos):
         # Under jit there is no retry: use a static, conservative allocation
-        # factor and suppress jztree's io_callback error guards so the whole
-        # program remains device-resident.  jzradius reports traversal
-        # overflow through its own device status (see `_hist_core_fwd`).
-        try:
-            from jztree.jax_ext import disabled_raise_if
-        except ImportError as exc:  # released jztree without the D015 patch
-            raise JzRadiusError(
-                "jax.jit needs jztree's `disabled_raise_if` context manager, "
-                "which is not in the released package (D015). Apply "
-                "`patches/jztree-disabled_raise_if.patch` to the jztree "
-                "checkout (see docs/installation.md), or call eagerly."
-            ) from exc
-
-        with disabled_raise_if():
+        # factor and switch off jztree's error guards so the whole program
+        # remains device-resident.  jzradius reports traversal overflow through
+        # its own device status (see `_hist_core_fwd`).
+        with _jztree_check_scope():
             th = build_tree_hierarchy(
                 posz_for_tree,
                 TreeConfig(

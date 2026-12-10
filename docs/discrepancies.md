@@ -177,12 +177,20 @@ context manager that makes `raise_if` return an unused int32 instead of
 installing a callback branch. Allocation failures are then covered by our own
 device status word (`plane_meta_kernel` -> `counts[1]`), not by jztree's guard.
 
-**Dependency:** `disabled_raise_if` does not exist upstream -- it is an
-uncommitted local edit of the pinned clone (`jztree/src/jztree/jax_ext.py:184`
-on top of `39eea8e`). A released `jztree` wheel has no such symbol, so the GPU
-jit path is only usable with the patched clone. Either upstream the guard
-switch or pin/ship the clone; see `docs/environment_lock.md`.
-Classification: PLATFORM / UPSTREAM_MODIFICATION.
+**Dependency (resolved):** `disabled_raise_if` does not exist upstream -- it was
+an uncommitted local edit of the pinned clone (`jztree/src/jztree/jax_ext.py:184`
+on top of `39eea8e`). Upstream has since rewritten the guards (commit `739784f`,
+jztree 1.2): `raise_if` lives in `jztree/checks.py`, runs as a `RuntimeCheck`
+XLA-FFI kernel rather than an `io_callback`, and reads at trace time so it never
+installs a Python callback in the jaxpr; `JZ_SKIP_CHECKS`/`set_skip_checks()`
+switch it off. jzradius now depends on the fork
+(`dforero0896/jztree`, pinned commit) which adds the scoped
+`jztree.checks.skip_checks()`, and `jzradius.histogram._jztree_check_scope`
+selects whichever of the three switches the installed jztree provides, so the
+traced path also works with unpatched upstream >= 1.2. The old patch is kept only
+for the `39eea8e` environment (`docs/environment_lock.md`).
+Classification: PLATFORM / UPSTREAM_MODIFICATION. Status: RESOLVED (fork
+dependency, see `docs/installation.md`).
 
 ## D016 — Traced calls cannot raise: overflow poisons the output (plan §Rev4 overflow gate)
 
