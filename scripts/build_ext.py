@@ -11,7 +11,13 @@ CPU artifact is an exact behavioural mirror, not a different algorithm.
 
 Usage
 -----
-    python scripts/build_ext.py [--force] [--no-cuda] [--out DIR]
+    python scripts/build_ext.py [--force] [--cuda | --no-cuda] [--out DIR]
+
+The CUDA artifact is built by default whenever ``nvcc`` is found, so a plain
+``pip install`` on a machine with a CUDA toolkit produces both libraries.  Use
+``--cuda`` (or ``JZRADIUS_BUILD_CUDA=1``) to make a missing ``nvcc`` an error
+instead of a CPU-only build, and ``--no-cuda`` (or ``JZRADIUS_BUILD_CUDA=0``) to
+skip the device artifact deliberately.
 
 ``JAXLIB_INCLUDE`` points the compiler at the XLA FFI headers when ``jax`` is not
 importable in the building interpreter (the pip build hook uses it), ``CXX`` and
@@ -143,14 +149,14 @@ def cuda_arches() -> tuple[str, ...]:
     return DEFAULT_ARCHES
 
 
-def build_cuda(include: str, force: bool, out: Path = OUT) -> Path | None:
+def build_cuda(include: str, force: bool, out: Path = OUT,
+               nvcc: str | None = None) -> Path | None:
     artifact = out / "libjzradius_cuda.so"
     if not needs_build(artifact, force):
         print(f"up to date: {artifact}")
         return artifact
-    nvcc = nvcc_path()
-    if nvcc is None:
-        print("nvcc not found: skipping the CUDA artifact", file=sys.stderr)
+    nvcc = nvcc or nvcc_path()
+    if nvcc is None:  # reported by main(), which knows whether this is an error
         return None
     out.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -175,10 +181,36 @@ def build_cuda(include: str, force: bool, out: Path = OUT) -> Path | None:
     return artifact
 
 
+def cuda_requested(args) -> bool | None:
+    """Whether to build the CUDA artifact: True (required), False (never), None (auto).
+
+    `--cuda`/`--no-cuda` win over the environment, so the pip hook can pin the
+    behaviour it wants, while `JZRADIUS_BUILD_CUDA` lets the same switch be set
+    once for a whole session.  Unset means auto: build it when nvcc is found.
+    """
+    if getattr(args, "cuda", False):
+        return True
+    if getattr(args, "no_cuda", False):
+        return False
+    env = os.environ.get("JZRADIUS_BUILD_CUDA", "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true")
-    parser.add_argument("--no-cuda", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--cuda",
+        action="store_true",
+        help="require the CUDA artifact and fail without nvcc (the default is to "
+             "build it whenever nvcc is found)",
+    )
+    group.add_argument("--no-cuda", action="store_true", help="skip the CUDA artifact")
     parser.add_argument(
         "--out",
         type=Path,
@@ -191,9 +223,30 @@ def main() -> int:
     print(f"jaxlib include: {include}")
     cpu = build_cpu(include, args.force, args.out)
     print(f"cpu artifact: {cpu}")
-    if not args.no_cuda:
-        cuda = build_cuda(include, args.force, args.out)
-        print(f"cuda artifact: {cuda}")
+
+    mode = cuda_requested(args)
+    if mode is False:
+        print("cuda artifact: skipped (--no-cuda)")
+        return 0
+    nvcc = nvcc_path()
+    if nvcc is None:
+        message = (
+            "nvcc not found: the CUDA artifact (libjzradius_cuda.so) cannot be "
+            "built. Load a CUDA toolkit (e.g. `module load cuda`) or point NVCC "
+            "at one."
+        )
+        if mode is True:
+            print(f"jzradius: error: {message}", file=sys.stderr)
+            return 2
+        print(
+            f"jzradius: {message} Building the CPU artifact only; the GPU path "
+            "raises FfiUnavailable until it is built.",
+            file=sys.stderr,
+        )
+        return 0
+    print(f"using nvcc: {nvcc}")
+    cuda = build_cuda(include, args.force, args.out, nvcc=nvcc)
+    print(f"cuda artifact: {cuda}")
     return 0
 
 

@@ -31,8 +31,7 @@ gradients — see `STATUS.md` and `docs/limitations.md`.
 git clone git@github.com:dforero0896/jzradius.git
 cd jzradius
 python -m venv --system-site-packages .venv
-.venv/bin/python -m pip install -e .          # builds the CPU FFI library
-JZRADIUS_BUILD_CUDA=1 .venv/bin/python -m pip install -e .   # + CUDA library
+.venv/bin/python -m pip install -e .          # CPU library (+ CUDA if nvcc is found)
 ```
 
 The pip build hook runs `scripts/build_ext.py`, so a wheel or sdist install

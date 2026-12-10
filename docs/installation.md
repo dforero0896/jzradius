@@ -76,13 +76,31 @@ artifacts into the wheel's `jzradius/_libs/`. Both run
 `scripts/build_ext.py` — the same driver used by the tests and the documented
 workflow — so there is exactly one build recipe.
 
-Set `JZRADIUS_BUILD_CUDA=1` to also compile the device library:
+The device library is built automatically **when `nvcc` is on `PATH`**, so on a
+machine with a loaded CUDA toolkit there is nothing to configure:
 
 ```bash
-JZRADIUS_BUILD_CUDA=1 .venv/bin/python -m pip install -e .
+module load cuda            # or export PATH=/usr/local/cuda/bin:$PATH
+.venv/bin/python -m pip install -e .
 # optional: a single arch, instead of the sm_80/86/89/90 default
-JZRADIUS_CUDA_ARCH=sm_90 JZRADIUS_BUILD_CUDA=1 .venv/bin/python -m pip install .
+JZRADIUS_CUDA_ARCH=sm_90 .venv/bin/python -m pip install .
 ```
+
+`JZRADIUS_BUILD_CUDA` overrides the detection when that is not what you want:
+
+| value | behaviour |
+|---|---|
+| unset (default) | build `libjzradius_cuda.so` if `nvcc` is found, otherwise the CPU mirror only |
+| `1` | require it: a missing `nvcc` aborts the install instead of quietly producing a CPU-only tree |
+| `0` | never build it |
+
+Two consequences of the default worth knowing. A CUDA-only decision made on a
+login node is invisible later: `pip` swallows the build output, so check
+`jzradius/_libs/` (or `ffi.ffi_available()` on a GPU) instead of trusting a
+successful install. And an editable reinstall **deletes** `jzradius/_libs/*.so`
+before rebuilding, so reinstalling without a loaded toolkit removes the device
+library you built earlier; keep the toolkit loaded, or pass
+`JZRADIUS_BUILD_CUDA=1` so it fails loudly instead.
 
 ## Install from an sdist
 
