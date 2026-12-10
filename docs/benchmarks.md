@@ -508,6 +508,39 @@ Artifacts: `benchmarks/real_catalog_2pcf.json`,
 `scripts/probe_leaf_size.py`; the optimisation campaign's variants and counts
 digests in `benchmarks/leaf_kernel_experiments.json`.
 
+## Adjoint: forward+backward on the real catalogue
+
+A hard pair count is piecewise constant in the pair separation, so its coordinate
+gradient is identically zero; an adjoint benchmark therefore has to use soft
+weights. `bench_real_catalog_2pcf.py` records hard and soft as **separate cases**
+(`--mode hard|soft|both`, default `both`, with `--adjoint`/`--no-adjoint` for the
+soft ones) and times `jax.value_and_grad` for jzradius against cucount's
+`count2_soft` analytic vjp, with the gradient agreement as a diagnostic.
+
+One caveat decides where the soft case runs: the three codes do not define the
+soft weight the same way for unequal bins, so on the log grid there is nothing
+to compare (D026 in `docs/discrepancies.md`). The soft/adjoint case is therefore
+restricted to the uniform grid, where the estimators coincide to `1.6e-3` in the
+counts.
+
+Smoke run, N=2e5, 149 bins of 1 Mpc/h, L40S, median of 2 after warm-up (not the
+headline 7.18M numbers):
+
+| case | jzradius | cucount | ratio |
+|---|---|---|---|
+| hard forward | 0.094 s | 0.061 s | 1.55x |
+| soft forward | 2.162 s | 0.125 s | 17x |
+| soft forward+backward | 4.225 s | 0.318 s | 13x |
+
+The soft kernel is 20x the hard one for jzradius because every pair evaluates 149
+exponentials (one per bin) instead of resolving a single bin index. The adjoint
+itself costs about one extra forward (2.16 s -> 4.23 s), which is the same
+one-pass-per-direction ratio cucount reports (0.125 s -> 0.318 s). Gradient
+agreement is recorded but not gated: both adjoints match their own central
+finite differences at this size (D026), while the fields correlate at 0.05
+because the remaining count difference sits at the range edges where the
+gradient is largest.
+
 ## Multi-device scaling: sharded cross and self correlations
 
 ![Multi-device scaling](../figures/multidevice_scaling.png)

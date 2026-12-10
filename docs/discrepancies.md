@@ -498,3 +498,43 @@ dense failure was, and the two must not be conflated. The GPU oracle tier passin
 evidence that the dense CUDA path counts exactly.
 Classification: CORRECTNESS (silent data loss) -- for the childless-node case;
 the GPU symptom was TEST_BUG.
+
+## D026 — Soft binning is not the same estimator as cucount/pyfcfc's (benchmark §adjoint)
+
+Rev 4 benchmarks compare *hard* pair counts, where jzradius, cucount and pyfcfc
+agree to the last bit (`count_max_rel_diff == 0.0`). Adding an adjoint forces
+the soft path, because a hard count is piecewise constant in `r` and its
+coordinate gradient is identically zero — and there the agreement ends.
+
+Measured on the real catalogue, log grid (0.5-40 Mpc/h, 25 bins), N=2e5:
+jzradius versus cucount per-bin count ratios are `2.49, 1.90, 1.52, 1.28, ...`
+approaching 1 with radius, pyfcfc sits between them, and the three histograms
+still sum to the same number of pairs. On the uniform grid (1 Mpc/h bins) the
+counts agree to `1.6e-3`, with the difference concentrated in the first and
+last bin.
+
+Cause: the three codes define the soft weight differently for unequal bin
+widths. jzradius's `mode="softmax"` is a categorical softmax over the bin
+centres, `W_i = exp(-(r-c_i)^2/T^2) / sum_j exp(...)`, with no reference to bin
+width. cucount's `count2_soft` (and pyfcfc's `soft_hist`) carry the Gaussian
+quadrature prefactor `A_i ∝ dmui/(sqrt(2 pi) sigma_i)`, i.e. they weight each
+bin by its width; `soft_norm='softmax'` removes `A_i` from the *normalisation*
+but not from the geometry of the truncated window. On equal-width bins `A_i` is
+constant and the two estimators nearly coincide, which is why the uniform-box
+comparisons in `bench_vs_pyfcfc.py` agree to `1e-14`.
+
+Consequence for gradients: even where the histograms agree to `1.6e-3`, the
+adjoint fields do not. Both are correct for their own loss — checked against
+central finite differences at N=2e5 (jzradius analytic `1.19699e6` vs FD
+`1.19696e6`; cucount analytic `1.58009e7` vs FD `1.58007e7`) — but the small,
+smooth count difference sits exactly at the range edges, where
+`dW/dr ∝ (r-c)/T^2` is largest, so `d(sum h^2)/dx` differs by up to 100x at
+individual components and the two gradient fields correlate at only `0.05`.
+
+Decision: `bench_real_catalog_2pcf.py` reports soft as its **own** case and only
+on the uniform grid, times the adjoint of each code, and records the gradient
+agreement as a diagnostic (`grad_max_abs_diff_over_scale`, `grad_correlation`)
+rather than a parity gate. Claiming gradient parity across libraries would
+require jzradius to adopt a width-weighted kernel, which would change the
+public soft semantics — a product decision, not a benchmark fix (PLAN.md 6.3).
+Classification: BENCHMARK / SEMANTICS — not a bug in either library.

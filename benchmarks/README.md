@@ -7,7 +7,7 @@ checked against the rivals in the same run.
 
 | file | script | what it measures |
 |---|---|---|
-| `real_catalog_2pcf.json` | `bench_real_catalog_2pcf.py` | **headline**: jzradius vs cucount vs pyfcfc on 25 log bins and 149 linear bins (`xi` arrays included) |
+| `real_catalog_2pcf.json` | `bench_real_catalog_2pcf.py` | **headline**: jzradius vs cucount vs pyfcfc on 25 log bins and 149 linear bins (`xi` arrays included), plus separate soft cases and their forward+backward (adjoint) times |
 | `real_catalog_2pcf_n500k.json` | same, `--n 500000` | the same comparison at a size where cucount's mesh is not yet amortized |
 | `real_stages*.json` | `probe_real_stages.py` | stage split (planes / traverse / leaf kernel / backward), preset and leaf sweeps |
 | `leaf_kernel_experiments.json` | `probe_real_stages.py`, `probe_leaf_size.py` | the leaf-kernel optimisation campaign: one record per variant, plus counts digests so exactness is checkable without the arrays |
@@ -60,6 +60,31 @@ the catalogue you point at (2000 Mpc/h for the AbacusSummit LRG boxes).
 `bench_components.py`, `bench_vs_pyfcfc.py` and `bench_vs_cucount.py` use uniform
 random boxes and need no catalogue at all.
 
+### Hard, soft and the adjoint
+
+`bench_real_catalog_2pcf.py` writes three kinds of case into one artifact:
+
+* **hard** (log and linear grids) — pair counts. This is the headline table, and
+  the only place where counts are compared bit for bit; `xi` is computed here.
+* **soft** (uniform/linear grid only) — jzradius's softmax weights against
+  cucount's `count2_soft`, the only setting where the two codes implement the
+  same estimator. `--mode hard` or `--mode soft` restricts the run.
+* **adjoint** (`--adjoint`, on by default for soft) — `jax.value_and_grad` of
+  `sum(h^2)` for both codes. A hard count has a zero coordinate gradient, so
+  there is no hard adjoint to time.
+
+Do not read the soft counts as pair counts, and do not compare gradients across
+libraries as a parity check: the codes agree on the counts only to `1.6e-3` on a
+uniform grid, and their gradient fields correlate at `0.05` even though both
+match their own finite differences (D026 in `docs/discrepancies.md` explains
+why: cucount and pyfcfc weight bins by width, jzradius applies a categorical
+softmax). The artifact records `grad_max_abs_diff_over_scale` and
+`grad_correlation` as diagnostics.
+
+The soft kernel costs about 20x the hard one per call at 149 bins, because every
+pair evaluates one exponential per bin. Expect the default `--mode both` run to
+take several times longer than the hard-only run of the published table.
+
 ### Commands
 
 All of them are ordinary Python entry points; wrap them in whatever launcher the
@@ -69,7 +94,9 @@ rival's threads (see the fairness rules below).
 | goal | command |
 |---|---|
 | component breakdown, no rival, no catalogue | `python scripts/bench_components.py --n 10000 50000 100000 --repeats 5 --out $PWD/benchmarks/components.json` |
-| **headline** comparison on the real catalogue | `python scripts/bench_real_catalog_2pcf.py --out $PWD/benchmarks/real_catalog_2pcf.json --fig $PWD/figures/real_catalog_2pcf` |
+| **headline** comparison on the real catalogue (hard + soft + adjoint) | `python scripts/bench_real_catalog_2pcf.py --out $PWD/benchmarks/real_catalog_2pcf.json --fig $PWD/figures/real_catalog_2pcf` |
+| … hard only, the published v1 numbers | same, `--mode hard` |
+| … soft + adjoint only | same, `--mode soft` (uniform grid; see below) |
 | … smaller catalogue (mesh not yet amortized) | same, `--n 500000 --out …/real_catalog_2pcf_n500k.json` |
 | stage split of the plane path | `python scripts/probe_real_stages.py --case linear --leaf 256 --out $PWD/benchmarks/real_stages_stepB_linear.json` |
 | leaf-size sweep through the public API | `python scripts/probe_leaf_size.py --case both --leaves 64 128 256 --out $PWD/benchmarks/real_stages_leafsweep.json` |
