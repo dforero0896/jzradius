@@ -18,23 +18,91 @@ checked against the rivals in the same run.
 
 `docs/benchmarks.md` is the narrative; this directory is the raw record.
 
-## Re-running on another cluster
+## Running the benchmarks
 
-`docs/benchmarks.md` has the exact commands ("How to reproduce the GPU
-numbers"). Two things that will bite on a new machine:
+These scripts produce the artifacts above; nothing else is needed to reproduce a
+row. On the target machine you need:
 
-1. **pyfcfc must be the AVX2+LTO build** (`PYFCFC_WITH_SIMD=1` plus LTO) and
-   must get the same core allocation as the jzradius job (`-c 32` on the
-   reference node, `OMP_NUM_THREADS=32`). On 16 cores the same pyfcfc run takes
-   19.5 s instead of 13 s on the linear grid, which would flatter jzradius
-   silently. The scripts print `simd=… threads=…`; check that line.
-2. **`jax.jit` needs jztree with switchable checks.** `pip install jzradius`
+- `jzradius` installed **with the CUDA library** — `pip install -e ".[cuda13]"`
+  with a CUDA toolkit loaded, or the build silently falls back to CPU-only and
+  every number here is wrong (check `from jzradius import ffi;
+  ffi.ffi_available()` on a GPU node, and `ffi.active_platform()`, which follows
+  the JAX backend);
+- `cucount` and `pyfcfc` importable in the same interpreter;
+- `astropy` (the FITS catalogue) and `matplotlib` (figures);
+- a GPU allocation. Every script is single-process, so one GPU per job is enough
+  except for `bench_multidevice.py`.
+
+The scripts live in the checkout (`scripts/`), not in the installed package, so
+run them from a clone. Check which `jzradius` you are measuring with
+`python -c "import jzradius; print(jzradius.__file__)"`: running from the
+repository root imports the checkout, not an installed copy.
+
+### Catalogue
+
+The real-catalogue scripts read an absolute path from a `CAT` constant near the
+top of the file (`bench_real_catalog_2pcf.py:50`, `bench_multidevice.py:50`,
+`probe_leaf_size.py:42`, `probe_real_jz.py:17`, and `CATALOG` in
+`probe_real_stages.py`). Point it at the local copy once; `--n` then takes a
+prefix subsample without touching the file. `bench_components.py`,
+`bench_vs_pyfcfc.py` and `bench_vs_cucount.py` use uniform random boxes and need
+no catalogue at all.
+
+### Commands
+
+All of them are ordinary Python entry points; wrap them in whatever launcher the
+cluster uses (`srun`, `sbatch`, `bsub`, …) with one GPU and enough cores for the
+rival's threads (see the fairness rules below).
+
+| goal | command |
+|---|---|
+| component breakdown, no rival, no catalogue | `python scripts/bench_components.py --n 10000 50000 100000 --repeats 5 --out $PWD/benchmarks/components.json` |
+| **headline** comparison on the real catalogue | `python scripts/bench_real_catalog_2pcf.py --out $PWD/benchmarks/real_catalog_2pcf.json --fig $PWD/figures/real_catalog_2pcf` |
+| … smaller catalogue (mesh not yet amortized) | same, `--n 500000 --out …/real_catalog_2pcf_n500k.json` |
+| stage split of the plane path | `python scripts/probe_real_stages.py --case linear --leaf 256 --out $PWD/benchmarks/real_stages_stepB_linear.json` |
+| leaf-size sweep through the public API | `python scripts/probe_leaf_size.py --case both --leaves 64 128 256 --out $PWD/benchmarks/real_stages_leafsweep.json` |
+| uniform-box regime map vs a rival | `python scripts/bench_vs_pyfcfc.py --n 1000 10000 50000 100000 300000 --repeats 5 --out … --fig …` (same shape for `bench_vs_cucount.py`) |
+| multi-device scaling (needs 3 GPUs) | `python scripts/bench_multidevice.py --corr cross --devices 1 2 3 --repeats 3 --out $PWD/benchmarks/multidevice_scaling.json` |
+| replot an existing JSON | add `--plot-only` to `bench_real_catalog_2pcf.py` / `bench_multidevice.py` |
+
+`bench_multidevice.py` runs `--corr cross` and `--corr self` separately
+(`multidevice_scaling.json`, `multidevice_scaling_self.json`); its combined
+figure is drawn by passing both JSONs to `--plot-only --plot`.
+
+`--plot-only` does not avoid the rival imports in
+`bench_real_catalog_2pcf.py`: `cucount` and `pyfcfc` must still be importable,
+even though only the JSON is read. Run replots with `JAX_PLATFORMS=cpu` so they
+do not take a GPU.
+
+### Environment variables the scripts read
+
+| variable | effect |
+|---|---|
+| `OMP_NUM_THREADS` | threads pyfcfc uses. **Must equal the cores you allocated** (see below). |
+| `CUCOUNT_ROOT` | only for a `cucount` built from source: the script puts it and its `.devlib` on `sys.path` before importing. With `cucount` pip-installed, leave it unset — a non-existent path is ignored, an existing one shadows the installed package. |
+| `JZRADIUS_ROOT` | where relative `--out`/`--fig` paths are resolved. Set it when the job runs from a copy of the tree (a runner that copies to node-local `/tmp` would otherwise write the artifacts into a directory that disappears with the job). |
+| `JAX_PLATFORMS` | leave unset for timing runs; a leftover `cpu` from a replot is the classic way to benchmark the Host backend by accident. |
+| `XLA_PYTHON_CLIENT_PREALLOCATE=false` | set by the scripts themselves; keep it that way for the multi-device runs. |
+
+### Fairness rules
+
+1. **pyfcfc must be the AVX2+LTO build** (`PYFCFC_WITH_SIMD=1` plus LTO) and must
+   get the same core allocation as the jzradius job (`OMP_NUM_THREADS=32` with
+   `-c 32` on the reference node). On 16 cores the same pyfcfc run takes 19.5 s
+   instead of 13 s on the linear grid, which would flatter jzradius silently.
+   The scripts print `simd=… threads=…`; read that line.
+2. **Check the counts before the timings.** Each case in
+   `real_catalog_2pcf.json` carries `count_max_rel_diff` (vs cucount) and
+   `count_max_rel_diff_pyfcfc`; on the reference data these are exactly `0` and
+   `1.5e-16`. A timing on mismatched counts is not a result.
+3. **`jax.jit` needs jztree with switchable checks.** `pip install jzradius`
    pulls the fork (see `docs/installation.md`); the `real_stages` and
    `leaf_kernel` records report `jit_*` columns only when the traced path works,
    so check those instead of assuming a run that "works" exercised it.
+4. Report the device, `jax`/`cucount`/`pyfcfc` versions, `N`, `r_max`, leaf
+   size, repeats and the core allocation with any number you quote; the JSON
+   records all of them.
 
-The scripts locate the catalogue with an absolute path at the top
-(`CAT` in `bench_real_catalog_2pcf.py`, `--n` for a prefix subsample); point it
-at the local copy. `scratch/run_gpu.sh` builds into a `/tmp` copy of the tree —
-artifacts written to a node-local `/tmp` are lost, so keep `--out` on shared
-storage.
+The original cluster-specific commands (including `scratch/run_gpu.sh`, which
+rebuilds in a `/tmp` copy) are in `docs/benchmarks.md`, section "How to reproduce
+the GPU numbers".
