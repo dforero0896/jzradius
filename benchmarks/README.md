@@ -68,7 +68,10 @@ random boxes and need no catalogue at all.
   the only place where counts are compared bit for bit; `xi` is computed here.
 * **soft** (log and linear grids) — the width-scaled quadrature Gaussian
   (`sigma_b = soft_alpha * ds_b`, `--soft-alpha`, default 0.5) against cucount's
-  `count2_soft(soft_norm="gaussian", soft_pad=0, soft_sigma=None)`. pyfcfc only
+  `count2_soft(soft_norm="gaussian", soft_pad=0, soft_sigma=None)`. Older
+cucount releases predate `soft_norm`/`soft_pad`/`soft_accum`; the script drops
+the kwargs such a release rejects (its default is the same quadrature Gaussian)
+and prints a notice, so the bench also runs on those clusters. pyfcfc only
   implements the legacy softmax normalisation, so its soft counts are timed but
   not compared (`count_max_rel_diff_pyfcfc` is `null`). `--mode hard` or
   `--mode soft` restricts the run.

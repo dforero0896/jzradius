@@ -170,11 +170,7 @@ def run_adjoint(pos: np.ndarray, *, edges: np.ndarray, soft_alpha: float,
         )
 
     def cc_soft(q):
-        return ccsoft.count2_soft(
-            Particles(q), Particles(q), battrs=battrs, soft_sigma=None,
-            soft_norm="gaussian", soft_pad=0.0, soft_accum="float64",
-            mattrs=mattrs,
-        )["weight"]
+        return _cucount_soft(ccsoft, q, battrs, mattrs)["weight"]
 
     def jz_loss(q):
         return jnp.sum(jz_soft(q) ** 2)
@@ -225,6 +221,39 @@ def _rel(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.max(np.abs(a - b) / denom)) if b.size else 0.0
 
 
+def _cucount_soft(ccsoft, q, battrs, mattrs):
+    """Call ``count2_soft`` with the quadrature normalisation.
+
+    Newer cucount spells the estimator knobs ``soft_norm`` / ``soft_pad`` /
+    ``soft_accum``; older releases (the one on some clusters) predate them and
+    default to the same quadrature Gaussian.  Drop only the kwargs that the
+    installed version explicitly rejects, so the bench still runs there.
+    """
+    kwargs = dict(soft_sigma=None, soft_norm="gaussian", soft_pad=0.0,
+                  soft_accum="float64")
+    while True:
+        try:
+            return ccsoft.count2_soft(
+                Particles(q), Particles(q), battrs=battrs, mattrs=mattrs,
+                **kwargs,
+            )
+        except TypeError as exc:
+            msg = str(exc)
+            if "unexpected keyword argument" not in msg:
+                raise
+            dropped = next(
+                (k for k in kwargs
+                 if k != "soft_sigma" and f"'{k}'" in msg),
+                None,
+            )
+            if dropped is None:
+                raise
+            print(f"cucount has no {dropped!r} kwarg; using its default "
+                  "(older releases default to the quadrature Gaussian)",
+                  flush=True)
+            kwargs.pop(dropped)
+
+
 def run_case(pos: np.ndarray, edges: np.ndarray, *, repeats: int,
              leaf_size: int, max_work_items: int, jz_jit: bool,
              mode: str = "hard", soft_alpha: float = 0.5,
@@ -260,11 +289,7 @@ def run_case(pos: np.ndarray, edges: np.ndarray, *, repeats: int,
         def cc_forward(q):
             import cucount.jax.soft as ccsoft
 
-            return ccsoft.count2_soft(
-                Particles(q), Particles(q), battrs=battrs, soft_sigma=None,
-                soft_norm="gaussian", soft_pad=0.0, soft_accum="float64",
-                mattrs=mattrs,
-            )["weight"]
+            return _cucount_soft(ccsoft, q, battrs, mattrs)["weight"]
     else:
         def jz_forward(q):
             return radius_softmax_histogram(
