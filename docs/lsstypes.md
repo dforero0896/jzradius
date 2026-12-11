@@ -84,7 +84,8 @@ The shim is deliberately narrow, and every unsupported request raises instead
 of being ignored:
 
 * isotropic separation bins only (`BinAttrs(s=...)`); `mu`, `pole`, `theta`
-  and `k` raise;
+  and `k` raise.  Multipole support (`Count2Poles`) is planned in
+  `PLAN_MULTIPOLES.md`;
 * no jackknife splits (`spattrs` with `nsplits`), selections (`sattrs`),
   spin/bitwise weights (`wattrs`), `exchange`, or sharding;
 * no `count3`;

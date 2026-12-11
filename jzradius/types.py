@@ -15,7 +15,8 @@ signature and the returned ``{name: lsstypes.Count2}`` mapping follow cucount.
 Only the isotropic separation axis is served: ``BinAttrs(s=edges)`` for hard
 and soft Gaussian counts.  Multipoles (``mu``/``pole``), jackknife splits,
 spin/bitwise weights, selections and ``count3`` are not implemented and raise
-``NotImplementedError`` rather than being silently ignored.
+``NotImplementedError`` rather than being silently ignored; the multipole
+design is in ``PLAN_MULTIPOLES.md``.
 
 Conventions, so the numbers mean the same as cucount's:
 

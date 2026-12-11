@@ -220,6 +220,10 @@ is pending `docs/validation-plan.md` V2.
 ## `jzradius.types` is isotropic only
 
 The cucount-style frontend (`docs/lsstypes.md`) serves `BinAttrs(s=...)` and
-plain weights.  Multipoles, jackknife splits, selections, spin/bitwise weights
-and `count3` are not implemented; the wrappers raise `NotImplementedError`
-instead of silently counting something else.
+plain weights.  Multipoles (`BinAttrs(pole=...)`), jackknife splits,
+selections, spin/bitwise weights and `count3` are not implemented; the wrappers
+raise `NotImplementedError` instead of silently counting something else.
+
+Redshift-space multipoles are planned: `PLAN_MULTIPOLES.md` at the repository
+root specifies the hard and soft kernels, the LOS conventions (cucount
+compatible), the adjoint and the validation/benchmark gates.
