@@ -209,9 +209,22 @@ than a shared bug.  What it can and cannot validate must be stated up front:
   midpoint LOS.  FCFC computes `pi` squared, so it reports `|pi|`; compare
   with non-negative jzradius `pi` edges and add the two sign bins.  This is
   the independent oracle for the Cartesian-projection kernel (both axes).
-* **No angular binning.**  FCFC 2pt has only `iso`, `(s, mu)` and
-  `(s_perp, pi)`; there is no `theta` axis.  Angular correlation counts are
-  checked against cucount's angular mesh and the brute-force oracle only.
+* **Hard `theta`, via the chord reduction.**  FCFC 2pt has no `theta` binning
+  axis, but `pyfcfc.utils.compute_wtheta` (PR #23, present in 0.3.0)
+  converts `{RA, Dec}` to unit-sphere Cartesian positions, maps
+  `theta -> s = 2 sin(theta/2)` and runs the ordinary isotropic counter; the
+  map is monotone, so the resulting chord-bin counts are exactly the theta-bin
+  counts.  Call it with `pair=['DD']`, `cf=[]` (or read `pairs['DD']`) and
+  compare directly with jzradius's `binning="theta"` output on the same
+  edges; it returns the theta centres/edges and accepts degrees (default) or
+  radians.  Equivalently, call `pyfcfc.sky.py_compute_cf` with unit-sphere
+  positions and `sedges = 2 sin(theta_edges/2)`.  The function rescales the
+  sphere by `1/chord_max` internally for FCFC's bin lookup, which leaves the
+  counts unchanged.
+  This is a *hard-count* oracle only: `soft_hist=True` smooths the **chord**
+  axis, not the angle, so it is not the same estimator as jzradius's soft
+  theta (width-scaled in `dtheta`).  Soft theta is checked against brute force
+  and finite differences.
 * **Soft `s_perp` / soft `pi`.**  `soft_hist=True` softens the `s` (or
   `s_perp`) axis, `soft_pi=True` softens `pi`, and both can be combined.
   That is the softmax kernel, i.e. jzradius `mode="softmax"`, and gives an
@@ -396,7 +409,9 @@ and `n_bins2 == 1`, so the layout and the code path are those of today.
 **theta.**  Positions are unit vectors; `cos_theta = clamp(x_q . x_s)` and the
 bin lookup can compare `cos_theta` directly with `cos(edges)` (monotone
 decreasing) to avoid an `acos` per pair; the value is only materialised for
-the adjoint.  The traversal window is the chord interval
+the adjoint.  This is the same unit-sphere/chord reduction pyfcfc's
+`compute_wtheta` uses, which makes the hard counts directly comparable.  The
+traversal window is the chord interval
 `[2 sin(tmin/2), 2 sin(tmax/2)]`, computed on the host from the theta edges and
 fed through the existing `r_max` machinery; the tree, pruning and plane walk
 are unchanged.  `theta` uses no `mu`, no `boxsize`, no periodic image, and no
@@ -562,10 +577,11 @@ flush.  For `n_ells == 1` the layout is identical to today.
     (per-axis minimum image), and non-periodic/sky against `pyfcfc.sky`
     (no wrap, local midpoint LOS); the cubic periodic path must stay
     bit-identical to today;
-  - `theta`: hard counts vs cucount's angular mesh and the NumPy oracle on
-    unit-sphere catalogues (uniform and clustered), log/linear degree bins,
-    weights; gradient vs finite differences including pairs near `theta=0`
-    and `theta=pi`; a non-unit-vector catalogue must raise;
+  - `theta`: hard counts vs cucount's angular mesh, vs
+    `pyfcfc.compute_wtheta` (chord reduction, `pair=['DD']`), and vs the NumPy
+    oracle on unit-sphere catalogues (uniform and clustered), log/linear
+    degree bins, weights; gradient vs finite differences including pairs near
+    `theta=0` and `theta=pi`; a non-unit-vector catalogue must raise;
   - `(rp, pi)`: hard counts vs cucount (signed `pi`, cubic and anisotropic
     boxes, every LOS) and vs `pyfcfc.boxes`/`pyfcfc.sky` (periodic z / sky
     midpoint, `|pi|` folded and sign bins summed); gradient vs finite
@@ -601,8 +617,8 @@ Targets on the L40S, N=7.2M catalogue, relative to the current numbers
 
 Benchmarks: add `--ells`, `--binning {s,theta,rp_pi}` (and keep `--mode`) to
 `scripts/bench_real_catalog_2pcf.py`, compare against cucount hard and soft
-multipoles, cucount hard theta/rp-pi, and pyfcfc for `(s, mu)`/`(s_perp, pi)`;
-publish the table in `docs/benchmarks.md`.  A dedicated
+multipoles, cucount hard theta/rp-pi, and pyfcfc for `(s, mu)`/`(s_perp, pi)`
+and theta (via `compute_wtheta`); publish the table in `docs/benchmarks.md`.  A dedicated
 `scripts/bench_anisotropic.py` is only worth it if the case sweep grows.
 
 ## 8. Milestones
@@ -634,10 +650,11 @@ clustering analyses before any soft extension.
   conversion).
 * **Oracle coverage is asymmetric.**  cucount covers signed mu, every LOS,
   hard theta and hard rp/pi; pyfcfc covers even multipoles (`boxes` z-LOS,
-  `sky` midpoint), hard `(s_perp, pi)` (with `|pi|`) and the softmax kernel.
-  Neither covers soft theta, soft `(rp, pi)` in the Gaussian quadrature, or
-  odd moments with pyfcfc.  Keep an explicit oracle matrix in the comparison
-  script so a missing oracle is visible, not silently skipped.
+  `sky` midpoint), hard theta via `compute_wtheta`'s chord reduction, hard
+  `(s_perp, pi)` (with `|pi|`) and the softmax kernel.  Neither covers soft
+  theta, soft `(rp, pi)` in the Gaussian quadrature, or odd moments with
+  pyfcfc.  Keep an explicit oracle matrix in the comparison script so a
+  missing oracle is visible, not silently skipped.
 * **Soft mu-grid parity.**  Matching cucount's defaults (40 cells, `dmu =
   0.05`, `sigma_mu = 0.025`) is required for `1e-13` counts; any deviation
   becomes a visible systematic in the quadrupole.
