@@ -54,9 +54,37 @@ soft modes.  Do not drop it: it is the only soft estimator pyfcfc can oracle
 (§3.2).
 
 **Line of sight.**  Mirror cucount's `compute_pair_mu` / `LOS_TYPE`:
-`'z'` (and `'x'`, `'y'`), `'midpoint'`, `'firstpoint'`, `'endpoint'`.  `mu` is
-never folded; periodic images are applied first and the LOS is built from the
-imaged positions (this matters for midpoint/firstpoint/endpoint).
+`'z'` (and `'x'`, `'y'`), `'midpoint'`, `'firstpoint'`, `'endpoint'`.  The first
+three are *global* axes (planar/box coordinates); the last three are *local*
+lines of sight built from the particles themselves, which is what a sky
+catalogue needs:
+
+* `'midpoint'`: `mu = (r1 - r2) . (r1 + r2) / (|r1 + r2| |r1 - r2|)`, the
+  direction of the pair midpoint as seen from the origin.  This is FCFC's
+  definition (`pi = (r1-r2).(r1+r2)/|r1+r2|`, `mu = |pi|/s`) and the natural
+  local LOS for RA/Dec/redshift catalogues;
+* `'firstpoint'` / `'endpoint'`: the unit vector of the first / second
+  particle's position.
+
+`mu` is never folded here (cucount keeps it signed); pyfcfc folds it to
+`[0, 1]`, which is why it can only oracle even moments (§3.2).
+
+**Geometry.**  Three cases, in increasing order of work:
+
+1. *cubic periodic* (today): scalar `boxsize`, minimum image on each axis;
+2. *anisotropic periodic*: `boxsize=(Lx, Ly, Lz)`, minimum image per axis.
+   `mic_component` is already componentwise, so this is mostly plumbing
+   (`Params`, validation, the `r_max < L/2` check per axis);
+3. *non-periodic / sky*: positions are Cartesian comoving Mpc as handed in,
+   `periodic=False`, **no minimum image**, and the local LOS is
+   midpoint/firstpoint/endpoint.  `boxsize` is then irrelevant and `r_max` is
+   bounded by the catalogue extent, not the box.
+
+For periodic cases the LOS is built from the *imaged* positions, matching
+cucount.  pyfcfc has both kinds: `pyfcfc.boxes` wraps a periodic cube with
+the line of sight along z, `pyfcfc.sky` is survey-like (no wrap, local
+midpoint LOS).  Neither has an anisotropic-box oracle, so cucount covers
+`boxsize=(Lx, Ly, Lz)`.
 
 **Multipole orders.**  Non-negative integers, strictly increasing, `l <= 8`
 (cucount's `MAX_POLE`; the recurrence is cheap, so 16 is possible, but matching
@@ -97,16 +125,29 @@ scale as the isotropic adjoint (`3e-13` scaled L-inf, correlation `1.0000`).
 accumulation) and is the oracle that catches a shared misconception rather
 than a shared bug.  What it can and cannot validate must be stated up front:
 
-* **Hard multipoles, `los='z'`, even `ell` only.**  `py_compute_cf(...,
-  bin=1, nmu=N, multipole=[0, 2, 4], pair=['DD'], label=[...])` returns raw
-  pair counts `pairs['DD']` with shape `(ns, nmu)` and the accompanying
-  `normalization`.  pyfcfc folds `mu` to `[0, 1]` (`mu` is the absolute
-  value), exactly as FCFC's own `eval_cf_mp` does with
-  `fac = (2*ell+1)/nmu` and `mu = (j+0.5)/nmu`.  The oracle multipole is
-  therefore `sum_j fac * P_ell(mu_j) * pairs[:, j]`; this validates the pair
-  selection, the s bins, the mu definition and the projection for even
-  moments.  Odd moments cannot be checked this way (folding loses the sign),
-  and pyfcfc has no configurable LOS (z only), so cucount covers those.
+* **Hard multipoles, periodic cubic, `los='z'`, even `ell` only.**
+  `pyfcfc.boxes.py_compute_cf(..., bin=1, nmu=N, multipole=[0, 2, 4],
+  pair=['DD'], label=[...], box=L)` takes periodic-box coordinates with
+  "the z axis along the line of sight" and returns raw pair counts
+  `pairs['DD']` with shape `(ns, nmu)` plus `normalization`.  pyfcfc folds
+  `mu` to `[0, 1]` (`mu` is the absolute value), exactly as FCFC's own
+  `eval_cf_mp` does with `fac = (2*ell+1)/nmu` and `mu = (j+0.5)/nmu`; the
+  oracle multipole is `sum_j fac * P_ell(mu_j) * pairs[:, j]`.  This is the
+  independent check for the **periodic cubic + z-LOS** case, the one the
+  current benchmarks use.
+* **Hard multipoles, survey/sky, local LOS, even `ell` only.**
+  `pyfcfc.sky.py_compute_cf(...)` is the survey-like component: no periodic
+  wrap, positions may be `{RA, Dec, redshift}` converted internally
+  (`convert=True` + cosmology kwargs) or Cartesian, and its `pi`/`mu` use
+  the **midpoint line of sight**
+  `pi = (r1-r2).(r1+r2)/|r1+r2|` (`metric_common.c`, `soft_hist.c`).  That
+  is the oracle for `periodic=False, los='midpoint'` on a sky-like
+  catalogue, using the same `fac * P_ell` projection.  Anisotropic periodic
+  boxes have no pyfcfc counterpart (`boxes` is a cubic box); cucount covers
+  them.
+* Odd moments cannot be checked with either pyfcfc module (folding loses
+  the sign); cucount covers odd `ell` and `firstpoint`/`endpoint`/
+  `x`/`y` LOS.
 * **Pair ordering.**  pyfcfc reports auto pairs twice (ordered), the same
   convention as cucount, so its counts are compared directly with jzradius's
   autocorrelation counts (which are doubled in `jzradius.types`, or doubled
@@ -127,6 +168,13 @@ than a shared bug.  What it can and cannot validate must be stated up front:
   function*, not from counts, so it is compared only end-to-end through
   `xi = DD/RR` (analytic RR or the same random catalogue), never as a raw
   count oracle.
+* **Which pyfcfc module.**  `pyfcfc.boxes` is periodic-cubic with z as the
+  LOS; `pyfcfc.sky` is survey-like, non-periodic, with the midpoint LOS
+  (`|(r1-r2).(r1+r2)|/(|r1+r2||r1-r2|)`, `metric_common.c` / `soft_hist.c`)
+  and optional RA/Dec/redshift conversion.  Match the module to the case:
+  `boxes` for periodic cubic + `los='z'`, `sky` for `periodic=False` +
+  `los='midpoint'`.  Anisotropic boxes and signed/odd moments have no
+  pyfcfc oracle; cucount covers those.
 * Use the AVX2+LTO build (`PYFCFC_WITH_SIMD=1`) for any timing; numeric
   oracle runs are single-threaded or matched-thread and flagged as such in
   the artifact.
@@ -153,8 +201,10 @@ radius_softmax_histogram(
   (recommendation: squeeze a single ell, because `l=0` must remain a
   drop-in).
 * `los` defaults to `'z'`; validated against the five names above.
-* `RadiusHistogramConfig` gains `ells`, `los`; `_resolve_centers_and_rmax`
-  unchanged.
+* `RadiusHistogramConfig` gains `ells`, `los`, `periodic`, and `boxsize`
+  becomes scalar-or-3-vector; `_resolve_centers_and_rmax` validates
+  `r_max < min(L)/2` only when periodic.  Non-periodic calls may omit
+  `boxsize` (or pass `None`).
 * FFI: the edges buffer is reused; add one `int32[n_ells]` array argument for
   the ells, plus scalar attrs `n_ells`, `ell_max`, `los`.  No float buffer for
   mu: hard mode evaluates `P_l(mu_pair)` directly; soft mode derives the mu
@@ -162,8 +212,9 @@ radius_softmax_histogram(
 * `jzradius.types`: accept `BinAttrs(s=edges, pole=(ells, los))` and return
   `Count2Poles([Count2Pole(..., ell=l), ...])`, with the same `norm` and
   `attrs['wsum']`; autocorrelation counts stay doubled per ell (cucount's
-  convention), cross counts unchanged.  Non-isotropic `mu`/`theta`/`k` binning
-  stays out of scope.
+  convention), cross counts unchanged.  `MeshAttrs` accepts a 3-vector
+  `boxsize` and `periodic=False` (sky/survey catalogues).  Non-isotropic
+  `mu`/`theta`/`k` binning stays out of scope.
 
 ## 5. Kernel design
 
@@ -176,6 +227,8 @@ struct PairGeometry { double mu, mu2; double rhat[3], lhat[3]; };
 
 PairGeometry pair_geometry(const double d[3], const double xq[3],
                            const double xs[3], double r, int los);
+// d is the (imaged, when periodic) displacement xs - xq; xq/xs are the
+// imaged positions, so midpoint/firstpoint/endpoint use the right frame.
 double legendre(int ell, double mu);        // Bonnet recurrence, cached per pair
 double legendre_deriv(int ell, double mu, const double *P);
 ```
@@ -280,7 +333,15 @@ flush.  For `n_ells == 1` the layout is identical to today.
   before the multipole projection.
 * float32: mu/P_l in the particle dtype? Compute geometry in double inside
   the kernel as today (`Params` use doubles for scalars); positions may be
-  float32, which limits mu to ~1e-7 — acceptable for `l <= 4`, state it.
+  float32.  For sky catalogues the Cartesian coordinates are O(1e3) Mpc, so
+  float32 quantises positions at ~1e-4 Mpc and `s` differences lose digits;
+  document float64 as the recommended dtype for sky/local-LOS work and test
+  float32 separately.
+* `|r1 + r2| -> 0` for midpoint (antipodal pair through the observer):
+  guard and set `mu = 0`, as for `s = 0`.
+* Non-periodic catalogues: no wrap means no `r_max < L/2` restriction, and
+  the traversal's box pass must be disabled (it currently assumes a periodic
+  box for the plane bounds).
 * No gradient support through `ells`/`los` (integers/strings, static).
 
 ## 6. Reference, traversal and tests
@@ -302,10 +363,15 @@ flush.  For `n_ells == 1` the layout is identical to today.
   - cucount parity: hard exact, soft `~1e-13`, on random catalogues and the
     LRG catalogue; both auto and cross; `jzradius.types` `Count2Poles` values,
     norms and attrs;
-  - pyfcfc parity: hard even multipoles (`los='z'`) via its `(ns, nmu)` pair
-    counts and the `fac * P_ell` projection, on the same catalogues; softmax
-    multipoles with `soft_hist=True, soft_mu=False, soft_pad=0`; record the
-    even-only and LOS caveats in the artifact;
+  - pyfcfc parity: hard even multipoles via its `(ns, nmu)` pair counts and
+    the `fac * P_ell` projection — `pyfcfc.boxes` for periodic cubic with
+    `los='z'`, `pyfcfc.sky` for `periodic=False` with `los='midpoint'`;
+    softmax multipoles with `soft_hist=True, soft_mu=False, soft_pad=0`;
+    record the even-only and module/LOS caveats in the artifact;
+  - geometry: anisotropic periodic `boxsize=(Lx, Ly, Lz)` against cucount
+    (per-axis minimum image), and non-periodic/sky against `pyfcfc.sky`
+    (no wrap, local midpoint LOS); the cubic periodic path must stay
+    bit-identical to today;
   - input validation (`ells` order/range, unknown `los`), float32 vs float64.
 * Full GPU suite plus the existing isotropic tests must stay green.
 
@@ -333,7 +399,7 @@ it if the case sweep grows.
 
 | # | deliverable | files | estimate |
 |---|---|---|---|
-| M1 | API, config, FFI attrs, ells buffer, output shapes, `ell=0` fast path, NumPy oracle, validation | `histogram.py`, `ffi.py`, `config.py`, `reference.py`, `traversal.py`, `cpu_path.py`, `src/*` | 2-3 d |
+| M1 | API, config, FFI attrs, ells buffer, output shapes, `ell=0` fast path, NumPy oracle, validation, geometry (`boxsize` 3-vector + `periodic` flag) | `histogram.py`, `ffi.py`, `config.py`, `reference.py`, `traversal.py`, `cpu_path.py`, `src/*` | 3-4 d |
 | M2 | hard forward + backward (geometry, Legendre, dmu), CPU parity vs oracle and cucount | `jzradius_kernels.cuh`, `jzradius_cuda.cu`, `jzradius_cpu.cpp` | 2-3 d |
 | M3 | soft forward + backward (mu grid/profile, renormalisation, dM/dmu), adjoint tests | same | 3-4 d |
 | M4 | `jzradius.types` poles, the cucount/pyfcfc oracle comparison script, docs, benchmark table, D-note for any deliberate differences | `types.py`, `scripts/compare_multipoles_oracles.py`, `docs/*`, `benchmarks/*` | 2-3 d |
@@ -346,6 +412,12 @@ which is what most clustering analyses need.
 * **Midpoint/firstpoint derivatives** are the main correctness risk; write
   them from scratch, test against finite differences, and cross-check against
   cucount's adjoint rather than trusting the table above.
+* **Geometry scope creep.**  Anisotropic periodic boxes are cheap; the
+  non-periodic/sky path touches the traversal bounds and the `r_max`
+  validation, so keep it behind `periodic=False` and prove the periodic path
+  is bit-identical.  RA/Dec/redshift conversion itself stays out of
+  jzradius: take Cartesian positions (pyfcfc.sky or astropy does the
+  conversion).
 * **Oracle coverage is asymmetric.**  cucount covers signed mu, every LOS and
   both soft normalisations; pyfcfc covers even multipoles at `los='z'` and
   the softmax kernel with hard mu bins.  Do not treat a pyfcfc match as
@@ -372,6 +444,9 @@ which is what most clustering analyses need.
 
 ## 10. Explicitly out of scope
 
+* RA/Dec/redshift → Cartesian conversion (feed Cartesian positions; use
+  `pyfcfc.sky` or astropy);
+* non-Cartesian metrics (angular correlation `theta`, `s_perp`/`pi` binning);
 * `mu`/`theta`/`k` as *binning* axes (only the `pole` projection is served);
 * `Count2Jackknife` multipoles, selections, spin/bitwise weights, `count3`;
 * FMM/multipole expansions (still excluded by `PLAN.md`);
