@@ -122,7 +122,8 @@ the smoothness discussion: `docs/examples.md`.
 `examples/gradient_descent.py` — the minimal version: generate a catalogue,
 stretch it by an unknown scale, and recover that scale with Adam on
 `||h - h_true||^2`. It is self-contained (no catalogue file, no matplotlib),
-runs in float32 on CPU or GPU, and recovers `1.08 → 1.0794` in 80 steps.
+runs in float32 on CPU or GPU, and recovers `1.08 → 1.0794` in 80 steps. The
+loss is `jax.jit`-wrapped on GPU (the loop is not).
 
 A30 timings are in `docs/benchmarks.md`. The recorded table is from the M9.1
 path (device work queue + host balancing): wall-clock forward 0.162 s at 1e4,

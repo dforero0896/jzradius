@@ -7,6 +7,10 @@ compared with the histogram of the true (unscaled measurement) catalogue, and
 ``jax.value_and_grad``: jzradius ships the reverse-mode derivative of the pair
 counts as a ``custom_vjp``, so no extra primitive is needed.
 
+The loss is ``jax.jit``-wrapped: the pair counter and its adjoint are one
+compiled program (an XLA FFI ``custom_vjp``), so the per-step host overhead
+disappears.  The Adam update is scalar and stays in Python/NumPy.
+
 jzradius does not force ``jax_enable_x64``; this example runs in float32 on a
 GPU or on the CPU.
 
@@ -68,8 +72,13 @@ def main() -> None:
         h = histogram(stretch(theta))
         return jnp.mean((h - target) ** 2) / norm
 
-    # Deliberately not wrapped in jax.jit: the CPU mirror is eager-only, and
-    # at this size compilation would dominate anyway.
+    # Compile the loss, not the loop: everything expensive (tree traversal,
+    # pair kernel, adjoint) is inside loss; Adam is three scalar operations.
+    # The CPU mirror builds trees on the host and cannot be traced, so there we
+    # stay eager.
+    if jax.default_backend() != "cpu":
+        loss = jax.jit(loss)
+
     def step(theta, m, v, t):
         value, grad = jax.value_and_grad(loss)(theta)
         m = 0.9 * m + 0.1 * grad

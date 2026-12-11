@@ -21,13 +21,18 @@ import time
 from typing import Callable, Dict, List
 
 # --- cucount import bootstrap (must run before importing cucount) ----------
-CUCOUNT_ROOT = os.environ.get("CUCOUNT_ROOT", "/home/dforero/coder/cucount_dev")
-sys.meta_path[:] = [
-    f for f in sys.meta_path
-    if "ScikitBuildRedirectingFinder" not in type(f).__name__
-]
-sys.path.insert(0, os.path.join(CUCOUNT_ROOT, ".devlib"))
-sys.path.insert(0, CUCOUNT_ROOT)
+# A normal install is assumed: only do the source-tree bootstrap when the
+# caller explicitly points at a checkout (this cluster's dev layout).  On a
+# machine where cucount was pip-installed, CUCOUNT_ROOT stays unset and the
+# import below just works.
+CUCOUNT_ROOT = os.environ.get("CUCOUNT_ROOT")
+if CUCOUNT_ROOT:
+    sys.meta_path[:] = [
+        f for f in sys.meta_path
+        if "ScikitBuildRedirectingFinder" not in type(f).__name__
+    ]
+    sys.path.insert(0, os.path.join(CUCOUNT_ROOT, ".devlib"))
+    sys.path.insert(0, CUCOUNT_ROOT)
 
 # cucount's hard kernel requires double precision, so the whole benchmark runs
 # in float64 (jzradius accepts either dtype).  Set before importing jax.

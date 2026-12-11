@@ -142,9 +142,11 @@ value, grad = jax.value_and_grad(loss)(theta)
 ```
 
 Run it with `python examples/gradient_descent.py` (no catalogue file and no
-matplotlib). It runs in float32 on the CPU mirror or on a GPU; the CPU mirror
-is eager-only, so the loop is not `jax.jit`-wrapped. Measured on the CPU
-mirror: `1.0000 → 1.07941` in 80 steps (true `1.08`, loss `4.3e-09`).
+matplotlib). It runs in float32 on the CPU mirror or on a GPU. The loss is
+`jax.jit`-wrapped on GPU, where the counter and its adjoint compile to one
+program; the CPU mirror is eager-only, so there the loss stays eager too. The
+Adam loop itself is exactly that, a loop. Measured on the CPU mirror:
+`1.0000 → 1.07941` in 80 steps (true `1.08`, loss `4.3e-09`).
 
 ## Not covered here
 

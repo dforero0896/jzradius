@@ -124,7 +124,7 @@ do not take a GPU.
 | variable | effect |
 |---|---|
 | `OMP_NUM_THREADS` | threads pyfcfc uses. **Must equal the cores you allocated** (see below). |
-| `CUCOUNT_ROOT` | only for a `cucount` built from source: the script puts it and its `.devlib` on `sys.path` before importing. With `cucount` pip-installed, leave it unset — a non-existent path is ignored, an existing one shadows the installed package. |
+| `CUCOUNT_ROOT` | **leave unset for a normal install.** The scripts assume `import cucount` works. Only when benchmarking a source checkout of cucount (this dev cluster: `/home/dforero/coder/cucount_dev`) set it to that tree; the script then puts it and its `.devlib` on `sys.path` before importing. |
 | `JZRADIUS_ROOT` | where relative `--out`/`--fig` paths are resolved. Set it when the job runs from a copy of the tree (a runner that copies to node-local `/tmp` would otherwise write the artifacts into a directory that disappears with the job). |
 | `JAX_PLATFORMS` | leave unset for timing runs; a leftover `cpu` from a replot is the classic way to benchmark the Host backend by accident. |
 | `XLA_PYTHON_CLIENT_PREALLOCATE=false` | set by the scripts themselves; keep it that way for the multi-device runs. |
