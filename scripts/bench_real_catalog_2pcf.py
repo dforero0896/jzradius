@@ -487,13 +487,17 @@ def main() -> None:
 
     # run_gpu.sh executes from a node-local copy of the workspace, so relative
     # artifact paths would land in a temp directory that disappears with the
-    # job.  Resolve them against the repository checkout on shared storage.
-    root = os.environ.get("JZRADIUS_ROOT",
-                          "/home/dforero/coder/jzradius_dev/jzradius")
-    if not os.path.isabs(args.out):
+    # job.  Only remap when the launcher says where the shared checkout is;
+    # otherwise relative paths mean what they say: relative to the caller's cwd.
+    root = os.environ.get("JZRADIUS_ROOT")
+    if root and not os.path.isabs(args.out):
         args.out = os.path.join(root, args.out)
-    if not os.path.isabs(args.fig):
+    if root and not os.path.isabs(args.fig):
         args.fig = os.path.join(root, args.fig)
+    # --fig is a prefix even though users routinely pass "...png".
+    for ext in (".png", ".pdf"):
+        if args.fig.endswith(ext):
+            args.fig = args.fig[: -len(ext)]
 
     if args.plot_only:
         with open(args.out) as fh:

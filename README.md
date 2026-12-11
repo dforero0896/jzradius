@@ -119,6 +119,11 @@ check `2.1e-06`; stretch `[1.06, 0.94] → (1.00000, 1.00000)` in 250 steps;
 shift `(1.2, -0.8, 0.6) → (1.1999, -0.7999, 0.5996)` in 250 steps. Numbers and
 the smoothness discussion: `docs/examples.md`.
 
+`examples/gradient_descent.py` — the minimal version: generate a catalogue,
+stretch it by an unknown scale, and recover that scale with Adam on
+`||h - h_true||^2`. It is self-contained (no catalogue file, no matplotlib),
+runs in float32 on CPU or GPU, and recovers `1.08 → 1.0794` in 80 steps.
+
 A30 timings are in `docs/benchmarks.md`. The recorded table is from the M9.1
 path (device work queue + host balancing): wall-clock forward 0.162 s at 1e4,
 0.180 s at 5e4, 0.310 s at 1e5, `jax.grad` within 1.08x, 9.4x faster than v1 at

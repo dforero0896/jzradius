@@ -122,6 +122,30 @@ It needs the system GSL headers (`/usr/include/gsl`, present on this cluster)
 and Cython at build time. When `pyfcfc` cannot be imported the example prints a
 one-line skip and exits successfully, so the script stays runnable everywhere.
 
+## `gradient_descent.py`
+
+The smallest complete use of the counter inside a loss, kept deliberately
+separate from the plotting example above. It draws 256 points in a
+`100 Mpc` box, stretches them about the centre by `s = 1.08`, builds the
+soft histogram of the stretched catalogue with `mode="gaussian"`, and
+recovers `s` with Adam on the normalised squared histogram residual:
+
+```python
+def loss(theta):
+    h = radius_softmax_histogram(
+        centre + jnp.exp(theta) * (pos0 - centre),
+        bin_edges=EDGES, mode="gaussian", boxsize=BOX, r_max=EDGES[-1],
+    )
+    return jnp.mean((h - target) ** 2) / jnp.mean(target ** 2)
+
+value, grad = jax.value_and_grad(loss)(theta)
+```
+
+Run it with `python examples/gradient_descent.py` (no catalogue file and no
+matplotlib). It runs in float32 on the CPU mirror or on a GPU; the CPU mirror
+is eager-only, so the loop is not `jax.jit`-wrapped. Measured on the CPU
+mirror: `1.0000 → 1.07941` in 80 steps (true `1.08`, loss `4.3e-09`).
+
 ## Not covered here
 
 * GPU timings and scale-tier runs: `docs/benchmarks.md`.
