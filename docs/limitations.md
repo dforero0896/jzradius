@@ -216,3 +216,10 @@ is pending `docs/validation-plan.md` V2.
   `tests/test_external_pyfcfc.py`, or `tests/test_phase_o_gate.py`.
 - Timing (not a correctness gate) is in `docs/benchmarks.md`; the recorded table
   reflects the M9.1 host-side construction, see item 11.
+
+## `jzradius.types` is isotropic only
+
+The cucount-style frontend (`docs/lsstypes.md`) serves `BinAttrs(s=...)` and
+plain weights.  Multipoles, jackknife splits, selections, spin/bitwise weights
+and `count3` are not implemented; the wrappers raise `NotImplementedError`
+instead of silently counting something else.

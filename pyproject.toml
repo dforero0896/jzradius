@@ -57,6 +57,8 @@ test = [
 # the JAX build (D002 in docs/discrepancies.md).
 cuda12 = ["jztree-cu12==1.2.0"]
 cuda13 = ["jztree-cu13==1.2.0"]
+# Optional lsstypes frontend (jzradius.types), mirroring cucount.types.
+types = ["lsstypes>=1.1"]
 
 [project.urls]
 Homepage = "https://github.com/dforero0896/jzradius"

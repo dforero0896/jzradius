@@ -48,6 +48,7 @@ from .math import (
     softmax_weights,
 )
 from .reference import reference_histogram, reference_pair_set, reference_pairs
+from . import types
 from .traversal import TraversalResult, TraversalStats, traverse_tree_pairs
 from .tree_adapter import (
     RadiusTree,
@@ -99,6 +100,7 @@ __all__ = [
     "softmax_vjp_r",
     "softmax_weights",
     "traverse_tree_pairs",
+    "types",
     "validate_bin_centers",
     "validate_config",
     "validate_r_max",

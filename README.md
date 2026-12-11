@@ -82,6 +82,25 @@ interaction-list overflow yields `NaN` instead of a silently low histogram
 O(N²) unit oracle; realistic-size exactness and benchmarks use pyfcfc hard
 counts.
 
+### cucount-style frontend (`lsstypes`)
+
+`jzradius.types` mirrors `cucount.types` for isotropic two-point counts, so a
+cucount script switches by changing the import only:
+
+```python
+from jzradius.types import Particles, BinAttrs, MeshAttrs, count2, count2_soft
+
+dd = count2(Particles(positions=pos, weights=w), battrs=BinAttrs(s=edges),
+            mattrs=MeshAttrs(boxsize=2000.0))["weight"]   # lsstypes.Count2
+```
+
+Same constructors, same `{name: Count2}` output, cucount's pair-ordering and
+normalisation conventions, and the same soft estimator (`soft_sigma=None`
+means half a bin). Counts agree with `cucount.types` at `1e-15` on the CPU
+mirror. Multipoles, jackknife splits, spin weights and `count3` raise rather
+than being ignored. `pip install jzradius[types]` pulls `lsstypes`; details and
+the exact convention table are in [`docs/lsstypes.md`](docs/lsstypes.md).
+
 ## Tests
 
 ```bash
