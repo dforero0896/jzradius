@@ -46,6 +46,13 @@ with `W_s` the existing width-scaled Gaussian.  Two properties to preserve:
   0.5 * dmu`, 40 cells when `soft_mu_sigma is None` (cucount: `nmu = 40`,
   `dmu = 0.05`), tap cutoff `1e-13` like the s axis.
 
+The existing `mode="softmax"` (temperature-based, per-pair renormalised over
+the s bins) also needs the multipole treatment: with
+`temperature = sqrt(2) * sigma` it is pyfcfc's `soft_hist` kernel and
+cucount's `soft_norm='softmax'`, and the mu profile is renormalised in both
+soft modes.  Do not drop it: it is the only soft estimator pyfcfc can oracle
+(§3.2).
+
 **Line of sight.**  Mirror cucount's `compute_pair_mu` / `LOS_TYPE`:
 `'z'` (and `'x'`, `'y'`), `'midpoint'`, `'firstpoint'`, `'endpoint'`.  `mu` is
 never folded; periodic images are applied first and the LOS is built from the
@@ -56,7 +63,80 @@ imaged positions (this matters for midpoint/firstpoint/endpoint).
 cucount avoids a silent capability difference).  Output is s-major:
 `slot = b * n_ells + ill`, reshaped to `(n_bins, n_ells)`.
 
-## 3. Public API
+## 3. Oracles: cucount and pyfcfc
+
+Two independent implementations anchor the work; neither is optional, and a
+disagreement between them is itself a finding to resolve before touching the
+kernel.
+
+### 3.1 cucount (primary)
+
+`cucount` is the specification this feature is matching, so it is the primary
+numeric oracle for **both hard and soft** multipoles:
+
+* `count2(Particles, battrs=BinAttrs(s=edges, pole=(ells, los)), mattrs=...)`
+  for hard counts, on random catalogues and the LRG catalogue;
+* `count2_soft(..., soft_norm='gaussian')` for the quadrature Gaussian and
+  `soft_norm='softmax'` for the per-pair-renormalised variant (pyfcfc's
+  kernel); both `cucount.jax` (raw arrays, traceable) and `cucount.types`
+  (`Count2Poles`) are usable;
+* `count2_soft_vjp` (or `jax.grad` through `cucount.jax.count2_soft`) for the
+  adjoint, compared as a scaled L-infinity difference and a correlation, the
+  way the isotropic adjoint was validated;
+* all LOS values, since cucount keeps `mu` signed and exposes the same
+  `los` vocabulary.
+
+Acceptance: hard counts exact (the isotropic cases were bit-identical);
+soft Gaussian counts `~1e-13` relative with matching defaults (mu grid 40
+cells, `sigma_mu = 0.5 dmu`, cutoff `1e-13`); gradients agreeing to the same
+scale as the isotropic adjoint (`3e-13` scaled L-inf, correlation `1.0000`).
+
+### 3.2 pyfcfc (independent)
+
+`pyfcfc` is a second, independent implementation (different tree, different
+accumulation) and is the oracle that catches a shared misconception rather
+than a shared bug.  What it can and cannot validate must be stated up front:
+
+* **Hard multipoles, `los='z'`, even `ell` only.**  `py_compute_cf(...,
+  bin=1, nmu=N, multipole=[0, 2, 4], pair=['DD'], label=[...])` returns raw
+  pair counts `pairs['DD']` with shape `(ns, nmu)` and the accompanying
+  `normalization`.  pyfcfc folds `mu` to `[0, 1]` (`mu` is the absolute
+  value), exactly as FCFC's own `eval_cf_mp` does with
+  `fac = (2*ell+1)/nmu` and `mu = (j+0.5)/nmu`.  The oracle multipole is
+  therefore `sum_j fac * P_ell(mu_j) * pairs[:, j]`; this validates the pair
+  selection, the s bins, the mu definition and the projection for even
+  moments.  Odd moments cannot be checked this way (folding loses the sign),
+  and pyfcfc has no configurable LOS (z only), so cucount covers those.
+* **Pair ordering.**  pyfcfc reports auto pairs twice (ordered), the same
+  convention as cucount, so its counts are compared directly with jzradius's
+  autocorrelation counts (which are doubled in `jzradius.types`, or doubled
+  by the comparison script when the raw array API is used).
+* **Soft, softmax kernel, hard mu.**  `soft_hist=True, soft_mu=False,
+  soft_pad=0, soft_sigma=...` spreads each pair over the s bins with
+  `softmax_i(-(s-c_i)^2/(2 sigma^2))`, which is jzradius's
+  `mode="softmax"` with `temperature = sqrt(2) * sigma`.  That makes pyfcfc
+  an independent oracle for the softmax s-kernel and for the multipole
+  projection of soft counts (again after projecting its `(ns, nmu)` counts
+  with the `fac * P_ell` sum).  It is **not** an oracle for the
+  quadrature-Gaussian estimator (`mode="gaussian"`, cucount
+  `soft_norm='gaussian'`) nor for the renormalised soft-mu grid: pyfcfc's
+  mu axis is hard-binned unless `soft_mu=True`, and even then it softmaxes
+  over `[0, 1]` rather than the renormalised `[-1, 1]` profile.  The same
+  estimator mismatch was documented for the isotropic soft path (D026).
+* pyfcfc's own `multipoles` output is computed from the *correlation
+  function*, not from counts, so it is compared only end-to-end through
+  `xi = DD/RR` (analytic RR or the same random catalogue), never as a raw
+  count oracle.
+* Use the AVX2+LTO build (`PYFCFC_WITH_SIMD=1`) for any timing; numeric
+  oracle runs are single-threaded or matched-thread and flagged as such in
+  the artifact.
+
+Deliverable: `scripts/compare_multipoles_oracles.py` (or a `--oracles` path
+inside the existing benchmark) that runs a case through jzradius, cucount and
+pyfcfc and emits the three maxima, so every implementation step is checked
+against both before it is benchmarked.
+
+## 4. Public API
 
 Python (both histogram entry points and `reference_histogram`):
 
@@ -85,9 +165,9 @@ radius_softmax_histogram(
   convention), cross counts unchanged.  Non-isotropic `mu`/`theta`/`k` binning
   stays out of scope.
 
-## 4. Kernel design
+## 5. Kernel design
 
-### 4.1 Shared math header (`src/cuda/jzradius_kernels.cuh`, CPU mirror)
+### 5.1 Shared math header (`src/cuda/jzradius_kernels.cuh`, CPU mirror)
 
 Add a small geometry header shared by both kernels:
 
@@ -107,7 +187,7 @@ double legendre_deriv(int ell, double mu, const double *P);
 * `mu = 1`/`-1` limits for `P_l'` (`l(l+1)/2` at `mu=1`, `(-1)^{l+1}
   l(l+1)/2` at `mu=-1`); clamp `|mu| <= 1` for float32 round-off.
 
-### 4.2 Hard forward
+### 5.2 Hard forward
 
 `accumulate_pair_forward` gains `ells`, `n_ells`, `los`, `d`, `xq`, `xs`:
 
@@ -118,7 +198,7 @@ double legendre_deriv(int ell, double mu, const double *P);
 `n_ells == 1 && ells[0] == 0` takes the existing code path verbatim: no mu, no
 Legendre, no extra atomics.  This is the regression guard for today's speed.
 
-### 4.3 Hard backward
+### 5.3 Hard backward
 
 Today `accumulate_pair_backward` computes `A` (sum of bin weights times
 cotangent), `C` (dL/dr) and writes `dL/dr * d / r`.  Multipoles add a mu
@@ -151,7 +231,7 @@ them once more and unit-test against finite differences rather than copying
 blindly.  Note `D` is per pair and does not depend on the s bin except through
 `W_b(s)`.
 
-### 4.4 Soft forward
+### 5.4 Soft forward
 
 Fused, like cucount's `soft_add_pole`:
 
@@ -161,13 +241,15 @@ Fused, like cucount's `soft_add_pole`:
 2. walk the s window once **per ell**, depositing `scale * M[ill] * W_s,b(s)`
    into `hist[b*n_ells + ill]`.
 
-The s window normalisation (`pair_norm`) is ell-independent and computed once.
-Atomics are `taps_s * n_ells`; the mu profile is evaluated once per pair.
+The s window normalisation (`pair_norm`) is ell-independent and computed once;
+for `mode="softmax"` it is the same per-pair sum the isotropic softmax path
+already uses.  Atomics are `taps_s * n_ells`; the mu profile is evaluated once
+per pair.
 `M[0] == 1` means the monopole slot is numerically today's soft count (up to
 round-off in the renormalisation — assert `<= 1e-14` in tests, or special-case
 `ill==0` to write the plain `scale * W_s` if bit-identity is required).
 
-### 4.5 Soft backward
+### 5.5 Soft backward
 
 Given the `(n_bins, n_ells)` cotangent `g`:
 
@@ -175,12 +257,12 @@ Given the `(n_bins, n_ells)` cotangent `g`:
    `dM/dmu = (dnum - M*dsum)/sum` (same formula as cucount);
 2. the s cotangent is unchanged: `sum_{b,ill} g[b,ill] * a * M[ill] *
    W'_b(s)`;
-3. position update as in 4.3 with both terms.
+3. position update as in 5.3 with both terms.
 
 The weight cotangents (`dL/dw_i`, `dL/dw_j`) stay `pair_scale * w_other *
 sum_{b,ill} g*W*M`.
 
-### 4.6 Shared memory / atomics
+### 5.6 Shared memory / atomics
 
 The block histogram becomes `n_bins * n_ells` doubles.  For the benchmark
 grids (149 x 3) that is 3.6 KB, fine; validate the existing shared-memory
@@ -188,7 +270,7 @@ budget check (`shared_leaf` + histogram) and fall back to the global path if
 `n_bins * n_ells` exceeds it.  Keep the per-thread staging and the single
 flush.  For `n_ells == 1` the layout is identical to today.
 
-### 4.7 Edge cases
+### 5.7 Edge cases
 
 * `s = 0` (self pairs are excluded, but near-duplicates can round to 0):
   define `mu = 0`, matching cucount's guard; document it.
@@ -201,13 +283,13 @@ flush.  For `n_ells == 1` the layout is identical to today.
   float32, which limits mu to ~1e-7 — acceptable for `l <= 4`, state it.
 * No gradient support through `ells`/`los` (integers/strings, static).
 
-## 5. Reference, traversal and tests
+## 6. Reference, traversal and tests
 
 * `jzradius/reference.py`: brute-force `O(N^2)` oracle gains `ells`, `los`;
   reuse `periodic_delta`, compute mu in NumPy, return `(n_bins, n_ells)`.
   This is the primary CPU check.
 * `jzradius/traversal.py` host mirror: same, for the eager CPU path.
-* `jzradius/types.py`: pole support as in §3; the self-pair term in cucount's
+* `jzradius/types.py`: pole support as in §4; the self-pair term in cucount's
   zero mask is `(2l+1)P_l(0)` — jzradius excludes diagonals, so no correction
   is needed, but verify against cucount on a grid including `s = 0` so the
   difference is explicit.
@@ -220,10 +302,14 @@ flush.  For `n_ells == 1` the layout is identical to today.
   - cucount parity: hard exact, soft `~1e-13`, on random catalogues and the
     LRG catalogue; both auto and cross; `jzradius.types` `Count2Poles` values,
     norms and attrs;
+  - pyfcfc parity: hard even multipoles (`los='z'`) via its `(ns, nmu)` pair
+    counts and the `fac * P_ell` projection, on the same catalogues; softmax
+    multipoles with `soft_hist=True, soft_mu=False, soft_pad=0`; record the
+    even-only and LOS caveats in the artifact;
   - input validation (`ells` order/range, unknown `los`), float32 vs float64.
 * Full GPU suite plus the existing isotropic tests must stay green.
 
-## 6. Performance plan
+## 7. Performance plan
 
 Cost model: `n_ells` multiplies atomics and the s-window walk in soft mode,
 adds one `O(n_ells)` Legendre evaluation per pair in hard mode (negligible),
@@ -243,23 +329,29 @@ multipoles, and pyfcfc where it computes multipoles; publish the table in
 `docs/benchmarks.md`.  A dedicated `scripts/bench_multipoles.py` is only worth
 it if the case sweep grows.
 
-## 7. Milestones
+## 8. Milestones
 
 | # | deliverable | files | estimate |
 |---|---|---|---|
 | M1 | API, config, FFI attrs, ells buffer, output shapes, `ell=0` fast path, NumPy oracle, validation | `histogram.py`, `ffi.py`, `config.py`, `reference.py`, `traversal.py`, `cpu_path.py`, `src/*` | 2-3 d |
 | M2 | hard forward + backward (geometry, Legendre, dmu), CPU parity vs oracle and cucount | `jzradius_kernels.cuh`, `jzradius_cuda.cu`, `jzradius_cpu.cpp` | 2-3 d |
 | M3 | soft forward + backward (mu grid/profile, renormalisation, dM/dmu), adjoint tests | same | 3-4 d |
-| M4 | `jzradius.types` poles, docs, benchmark table, D-note for any deliberate differences | `types.py`, `docs/*`, `benchmarks/*` | 2 d |
+| M4 | `jzradius.types` poles, the cucount/pyfcfc oracle comparison script, docs, benchmark table, D-note for any deliberate differences | `types.py`, `scripts/compare_multipoles_oracles.py`, `docs/*`, `benchmarks/*` | 2-3 d |
 
 Total ~2 weeks of focused work; M1+M2 already give usable hard multipoles,
 which is what most clustering analyses need.
 
-## 8. Risks / open questions
+## 9. Risks / open questions
 
 * **Midpoint/firstpoint derivatives** are the main correctness risk; write
   them from scratch, test against finite differences, and cross-check against
   cucount's adjoint rather than trusting the table above.
+* **Oracle coverage is asymmetric.**  cucount covers signed mu, every LOS and
+  both soft normalisations; pyfcfc covers even multipoles at `los='z'` and
+  the softmax kernel with hard mu bins.  Do not treat a pyfcfc match as
+  evidence for odd multipoles, non-z LOS, the Gaussian quadrature soft
+  estimator or the soft-mu profile, and do not treat a cucount match as
+  independent confirmation of the tree selection.
 * **Soft mu-grid parity.**  Matching cucount's defaults (40 cells, `dmu =
   0.05`, `sigma_mu = 0.025`) is required for `1e-13` counts; any deviation
   becomes a visible systematic in the quadrupole.
@@ -278,7 +370,7 @@ which is what most clustering analyses need.
   but makes the return shape depend on the argument; alternative is always 2-D
   and a breaking change for nothing.  Recommend squeeze.
 
-## 9. Explicitly out of scope
+## 10. Explicitly out of scope
 
 * `mu`/`theta`/`k` as *binning* axes (only the `pole` projection is served);
 * `Count2Jackknife` multipoles, selections, spin/bitwise weights, `count3`;
