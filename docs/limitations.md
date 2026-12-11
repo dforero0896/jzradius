@@ -224,6 +224,8 @@ plain weights.  Multipoles (`BinAttrs(pole=...)`), jackknife splits,
 selections, spin/bitwise weights and `count3` are not implemented; the wrappers
 raise `NotImplementedError` instead of silently counting something else.
 
-Redshift-space multipoles are planned: `PLAN_MULTIPOLES.md` at the repository
-root specifies the hard and soft kernels, the LOS conventions (cucount
-compatible), the adjoint and the validation/benchmark gates.
+Redshift-space multipoles, angular (`theta`) correlations and `(s_perp, pi)`
+binning are planned together: `PLAN_MULTIPOLES.md` at the repository root
+specifies the hard and soft kernels, the LOS/geometry conventions (cucount
+compatible), the adjoint, the oracles (cucount and pyfcfc, including what each
+can and cannot validate) and the validation/benchmark gates.

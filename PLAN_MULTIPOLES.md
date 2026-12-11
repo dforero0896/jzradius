@@ -1,19 +1,32 @@
-# Plan: multipole (anisotropic) pair counts
+# Plan: anisotropic pair counts — multipoles, theta and (s_perp, pi)
 
 Status: **proposed, not started**.  Nothing in this file exists yet.
 
 ## 1. Where things stand
 
-jzradius counts the isotropic separation axis only.  `radius_softmax_histogram`
+jzradius counts one isotropic separation axis only.  `radius_softmax_histogram`
 takes `bin_edges` and returns `(n_bins,)`; the kernels never compute a
-line-of-sight angle.  The cucount-style frontend (`jzradius/types.py`) rejects
-`BinAttrs(pole=...)` with `NotImplementedError`, and `docs/limitations.md`
-records the gap.  (`PLAN.md`'s "multipole" exclusion refers to fast multipole
-*expansions*, not redshift-space multipoles, and is unrelated.)
+line-of-sight angle or a second binning coordinate.  The cucount-style frontend
+(`jzradius/types.py`) rejects `BinAttrs(pole=...)`, `theta`, `rp` and `pi` with
+`NotImplementedError`, and `docs/limitations.md` records the gap.  (`PLAN.md`'s
+"multipole" exclusion refers to fast multipole *expansions*, not redshift-space
+multipoles, and is unrelated.)
 
-The target is parity with `cucount`'s hard and soft multipoles, since the
-frontend is meant to be a drop-in.  That fixes the conventions, not just the
-API, so they are spelled out below.
+The target is parity with `cucount`'s hard kernels and with the pyfcfc/pycorr
+conventions, since the frontend is meant to be a drop-in.  Three binning
+families are in scope:
+
+1. **multipoles**: `(s, pole=(ells, los))` — the anisotropic moments of
+   `xi(s, mu)`;
+2. **angular**: `theta` in degrees on the unit sphere (angular correlation
+   function, no box);
+3. **Cartesian projections**: `(rp, pi)` = `(s_perp, pi)` along a line of
+   sight, i.e. the standard `xi(s_perp, pi)` / `w_p` decomposition.
+
+That fixes the conventions, not just the API, so they are spelled out below.
+The work is staged: multipoles first (§8), then `theta` and `(rp, pi)`; the
+kernel machinery (a second binning coordinate, LOS geometry, adjoint terms) is
+shared.
 
 ## 2. Definition and conventions
 
@@ -53,6 +66,38 @@ cucount's `soft_norm='softmax'`, and the mu profile is renormalised in both
 soft modes.  Do not drop it: it is the only soft estimator pyfcfc can oracle
 (§3.2).
 
+**Angular binning (theta).**  Positions are **unit vectors** (directions on the
+sky); no box and no periodic image.  cucount's convention:
+
+```
+theta_ij = acos(clamp(x_i . x_j))          # radians internally
+bins in degrees (cucount's BinAttrs(theta=edges))
+```
+
+The kernels bin the angle directly, but the traversal is still a distance
+query: the chord length is `r = 2 sin(theta/2)`, so a theta range
+`[tmin, tmax]` becomes the traversal window
+`r in [2 sin(tmin/2), 2 sin(tmax/2)]`, with `r_max = 2 sin(tmax/2)`.  This
+keeps the tree/pruning code unchanged.  `theta` cannot be combined with a
+Cartesian `s`/`rp`/`pi` axis, and `pole`/`mu` are not defined on the angular
+mesh.
+
+**Cartesian projections (rp, pi).**  Same LOS machinery as multipoles; with
+`mu = s_parallel / s`:
+
+```
+pi = mu * s                (signed, cucount convention)
+rp = s * sqrt(1 - mu^2)    (>= 0, s_perp)
+```
+
+Bins are half-open rectangles in `(rp, pi)`; `pi` edges may be negative
+(cucount keeps the sign), which is what allows `pi`-even/odd decompositions.
+The traversal window is the smallest enclosing disc,
+`r_max = hypot(rp_max, pi_max)` and `r_min = hypot(rp_min, pi_min)`.  pyfcfc
+folds to `|pi|` (`pi` is computed squared), so pyfcfc comparisons use
+non-negative `pi` edges and sum the two sign bins in jzradius (§3.2).
+`rp = 0` (`mu = +/-1`) is a regular bin edge, not a singularity.
+
 **Line of sight.**  Mirror cucount's `compute_pair_mu` / `LOS_TYPE`:
 `'z'` (and `'x'`, `'y'`), `'midpoint'`, `'firstpoint'`, `'endpoint'`.  The first
 three are *global* axes (planar/box coordinates); the last three are *local*
@@ -86,7 +131,10 @@ the line of sight along z, `pyfcfc.sky` is survey-like (no wrap, local
 midpoint LOS).  Neither has an anisotropic-box oracle, so cucount covers
 `boxsize=(Lx, Ly, Lz)`.
 
-**Multipole orders.**  Non-negative integers, strictly increasing, `l <= 8`
+**Multipole orders.**  `pole` is defined for the `s` axis.  Combining `pole`
+with `theta` or `(rp, pi)` binning is out of scope initially (pyfcfc cannot
+check it; cucount can, so it is a natural follow-up).  Non-negative integers,
+strictly increasing, `l <= 8`
 (cucount's `MAX_POLE`; the recurrence is cheap, so 16 is possible, but matching
 cucount avoids a silent capability difference).  Output is s-major:
 `slot = b * n_ells + ill`, reshaped to `(n_bins, n_ells)`.
@@ -111,13 +159,21 @@ numeric oracle for **both hard and soft** multipoles:
 * `count2_soft_vjp` (or `jax.grad` through `cucount.jax.count2_soft`) for the
   adjoint, compared as a scaled L-infinity difference and a correlation, the
   way the isotropic adjoint was validated;
-* all LOS values, since cucount keeps `mu` signed and exposes the same
-  `los` vocabulary.
+* `BinAttrs(theta=edges)` and `BinAttrs(rp=(edges, los), pi=(edges, los))`
+  for the hard angular and Cartesian-projection kernels, all LOS values, since
+  cucount keeps `mu` signed and exposes the same `los` vocabulary.
 
-Acceptance: hard counts exact (the isotropic cases were bit-identical);
-soft Gaussian counts `~1e-13` relative with matching defaults (mu grid 40
-cells, `sigma_mu = 0.5 dmu`, cutoff `1e-13`); gradients agreeing to the same
-scale as the isotropic adjoint (`3e-13` scaled L-inf, correlation `1.0000`).
+**cucount soft is s(+pole) only.**  `cucount.soft` rejects `theta`, `rp` and
+`pi` explicitly ("softens the 's' axis and, optionally, a 'pole' axis"), so
+there is **no cucount numeric oracle for soft theta / soft rp / soft pi**.
+Those soft paths are checked against brute force, against pyfcfc's softmax
+kernel where it applies (§3.2), and against finite-difference gradients.
+
+Acceptance: hard counts exact (the isotropic cases were bit-identical) for
+multipoles, theta and `(rp, pi)`; soft Gaussian multipole counts `~1e-13`
+relative with matching defaults (mu grid 40 cells, `sigma_mu = 0.5 dmu`,
+cutoff `1e-13`); gradients agreeing to the same scale as the isotropic adjoint
+(`3e-13` scaled L-inf, correlation `1.0000`).
 
 ### 3.2 pyfcfc (independent)
 
@@ -148,6 +204,20 @@ than a shared bug.  What it can and cannot validate must be stated up front:
 * Odd moments cannot be checked with either pyfcfc module (folding loses
   the sign); cucount covers odd `ell` and `firstpoint`/`endpoint`/
   `x`/`y` LOS.
+* **Hard `(s_perp, pi)`** (`bin=2`, `sedges` + `pedges`): supported by both
+  modules — `boxes` for periodic cubic + z LOS, `sky` for non-periodic +
+  midpoint LOS.  FCFC computes `pi` squared, so it reports `|pi|`; compare
+  with non-negative jzradius `pi` edges and add the two sign bins.  This is
+  the independent oracle for the Cartesian-projection kernel (both axes).
+* **No angular binning.**  FCFC 2pt has only `iso`, `(s, mu)` and
+  `(s_perp, pi)`; there is no `theta` axis.  Angular correlation counts are
+  checked against cucount's angular mesh and the brute-force oracle only.
+* **Soft `s_perp` / soft `pi`.**  `soft_hist=True` softens the `s` (or
+  `s_perp`) axis, `soft_pi=True` softens `pi`, and both can be combined.
+  That is the softmax kernel, i.e. jzradius `mode="softmax"`, and gives an
+  independent oracle for soft `(s_perp, pi)`; the quadrature-Gaussian mode
+  has no cucount counterpart (cucount soft is s(+pole) only) and is checked
+  against brute force.
 * **Pair ordering.**  pyfcfc reports auto pairs twice (ordered), the same
   convention as cucount, so its counts are compared directly with jzradius's
   autocorrelation counts (which are doubled in `jzradius.types`, or doubled
@@ -179,42 +249,66 @@ than a shared bug.  What it can and cannot validate must be stated up front:
   oracle runs are single-threaded or matched-thread and flagged as such in
   the artifact.
 
-Deliverable: `scripts/compare_multipoles_oracles.py` (or a `--oracles` path
-inside the existing benchmark) that runs a case through jzradius, cucount and
-pyfcfc and emits the three maxima, so every implementation step is checked
-against both before it is benchmarked.
+Deliverable: `scripts/compare_anisotropic_oracles.py` (or an `--oracles`
+path inside the existing benchmark) that runs a case through jzradius,
+cucount and pyfcfc — skipping the oracle that does not serve a given binning —
+and emits the maxima, so every implementation step is checked against every
+applicable oracle before it is benchmarked.
 
 ## 4. Public API
 
 Python (both histogram entry points and `reference_histogram`):
 
 ```python
+# multipoles (s axis)
 radius_softmax_histogram(
     pos, bin_edges=edges, boxsize=L, r_max=edges[-1],
     mode="gaussian", soft_alpha=0.5,
-    ells=(0, 2, 4), los="z",          # new
+    ells=(0, 2, 4), los="midpoint",
+)
+
+# angular correlation: positions are unit vectors
+radius_softmax_histogram(
+    pos_unit, bin_edges=theta_edges, binning="theta",
+    mode="hard",
+)
+
+# Cartesian projections: two binning axes
+radius_softmax_histogram(
+    pos, bin_edges=rp_edges, bin_edges2=pi_edges, binning="rp_pi",
+    los="midpoint", boxsize=None, periodic=False,
+    mode="gaussian", soft_alpha=0.5,     # soft on the first axis
 )
 ```
 
-* `ells=None` keeps today's `(n_bins,)` return; `ells=(0,)` may return
-  `(n_bins, 1)` or be squeezed to `(n_bins,)` — decide once and document
-  (recommendation: squeeze a single ell, because `l=0` must remain a
-  drop-in).
-* `los` defaults to `'z'`; validated against the five names above.
-* `RadiusHistogramConfig` gains `ells`, `los`, `periodic`, and `boxsize`
-  becomes scalar-or-3-vector; `_resolve_centers_and_rmax` validates
-  `r_max < min(L)/2` only when periodic.  Non-periodic calls may omit
-  `boxsize` (or pass `None`).
-* FFI: the edges buffer is reused; add one `int32[n_ells]` array argument for
-  the ells, plus scalar attrs `n_ells`, `ell_max`, `los`.  No float buffer for
-  mu: hard mode evaluates `P_l(mu_pair)` directly; soft mode derives the mu
-  grid from scalars (`nmu`, `mu_c0`, `dmu`, `mu_sigma`) like cucount.
+* `binning` selects the axis family: `"s"` (default), `"theta"`, `"rp_pi"`.
+  `bin_edges` is the first (or only) axis; `bin_edges2` is required for
+  `"rp_pi"` and rejected otherwise.  `theta` and `rp_pi` take no `r_max`
+  (derived from the edges) and `theta` takes no `boxsize`.
+* Returns `(n_bins,)` for `"s"`/`"theta"` and `(n_bins, n_bins2)` for
+  `"rp_pi"` (FFI flat, s-major: `slot = i1 * n_bins2 + i2`).  Multipoles
+  append the ell axis: `(n_bins, n_ells)`.
+* `ells=None` keeps today's shape; a single `ell` is squeezed for backward
+  compatibility (`l=0` must remain a drop-in).
+* `los` defaults to `'z'` for `"s"`/`"rp_pi"`, validated against the five
+  names above; it is meaningless for `"theta"` and rejected there.
+* `RadiusHistogramConfig` gains `binning`, `ells`, `los`, `periodic`,
+  `soft_axis`; `boxsize` becomes scalar-or-3-vector and optional when
+  non-periodic; `r_max` validation depends on the axis family (see §5.8).
+* FFI: add scalar attrs `axis` (enum), `n_bins2`, `n_ells`, `ell_max`,
+  `los`, `periodic`, `soft_axis_2`, and one `int32[n_ells]` array for the
+  ells.  `boxsize` becomes three doubles.  `bin_edges2` reuses the same
+  edges-buffer convention as `bin_edges`.  Hard mode evaluates `P_l(mu)` and
+  the second coordinate directly; soft mode derives the mu grid from scalars
+  like cucount.
 * `jzradius.types`: accept `BinAttrs(s=edges, pole=(ells, los))` and return
-  `Count2Poles([Count2Pole(..., ell=l), ...])`, with the same `norm` and
-  `attrs['wsum']`; autocorrelation counts stay doubled per ell (cucount's
-  convention), cross counts unchanged.  `MeshAttrs` accepts a 3-vector
-  `boxsize` and `periodic=False` (sky/survey catalogues).  Non-isotropic
-  `mu`/`theta`/`k` binning stays out of scope.
+  `Count2Poles`; accept `BinAttrs(theta=edges)` and
+  `BinAttrs(rp=(edges, los), pi=(edges, los))` and return `Count2` with
+  coords `('theta',)` / `('rp', 'pi')` and the matching edge arrays, same
+  `norm` and `attrs['wsum']`.  Autocorrelation counts stay doubled
+  (cucount's convention), cross counts unchanged.  `MeshAttrs` accepts a
+  3-vector `boxsize`, `periodic=False`, and an angular mesh (unit vectors).
+  `mu` as a *binning* axis, `k`, selections, spin and jackknife stay out.
 
 ## 5. Kernel design
 
@@ -284,7 +378,73 @@ them once more and unit-test against finite differences rather than copying
 blindly.  Note `D` is per pair and does not depend on the s bin except through
 `W_b(s)`.
 
-### 5.4 Soft forward
+### 5.4 Two-axis binning and theta
+
+Generalise the bin index to `(i1, i2)` (i2 == 0 for one-axis requests):
+
+```
+value1, value2 = pair_coords(d, xq, xs, r, axis, los)   # s/rp and pi; or theta
+i1 = bin_index(value1, edges1); i2 = bin_index(value2, edges2)
+slot = i1 * n_bins2 + i2
+```
+
+`pair_coords` is the single place that knows the axis family; the existing
+hard-bin lookup, the soft window walk and the backward pair statistics all
+consume `(i1, i2)` instead of one index.  For `"s"` the second value is unused
+and `n_bins2 == 1`, so the layout and the code path are those of today.
+
+**theta.**  Positions are unit vectors; `cos_theta = clamp(x_q . x_s)` and the
+bin lookup can compare `cos_theta` directly with `cos(edges)` (monotone
+decreasing) to avoid an `acos` per pair; the value is only materialised for
+the adjoint.  The traversal window is the chord interval
+`[2 sin(tmin/2), 2 sin(tmax/2)]`, computed on the host from the theta edges and
+fed through the existing `r_max` machinery; the tree, pruning and plane walk
+are unchanged.  `theta` uses no `mu`, no `boxsize`, no periodic image, and no
+`pole`.
+
+**rp/pi.**  `mu` comes from `pair_geometry` exactly as for multipoles
+(`pi = mu*s`, `rp = s*sqrt(1-mu^2)`), so the LOS table and its imaged frame
+carry over.  The traversal window is `r in [hypot(rp_min, pi_min),
+hypot(rp_max, pi_max)]`; the upper value is the `r_max`.  `pi` keeps its sign.
+
+### 5.5 Adjoint for theta and (rp, pi)
+
+**theta.**  With `c = x_q . x_s`, `theta = acos(c)` and cotangent `g_theta`
+(per radian internally; multiply by `pi/180` for per-degree cotangents),
+
+```
+dL/dx_q = -g_theta * (x_s - c*x_q) / sqrt(1 - c^2)
+dL/dx_s = -g_theta * (x_q - c*x_s) / sqrt(1 - c^2)
+```
+
+These are the full unconstrained 3-D gradients of `acos(x_q.x_s)`; the radial
+parts are annihilated when the inputs stay on the unit sphere, and users
+optimising an unconstrained parameterisation get the correct chain rule for
+free.  `theta -> 0` or `pi` makes the denominator vanish; clamp `|c| <= 1 -
+eps`, and note that such pairs are also at the edge of the traversal window.
+No LOS or `mu` term enters.
+
+**rp/pi.**  Express the bin cotangents first as `(dL/ds, dL/dmu)`:
+
+```
+dL/ds  = g_rp * (rp/s) + g_pi * mu
+dL/dmu = -g_rp * (s*mu/rp) + g_pi * s
+```
+
+then use the existing `dL/ds` (radial) and `dL/dmu` (LOS) position updates of
+§5.3.  The `1/rp` term is singular at `rp = 0` (`mu = +/-1`); either use the
+direct vector form there,
+`dL/dx_s = g_rp * perp_hat + g_pi * lhat` (`perp_hat = (d - pi*lhat)/rp`),
+or guard the `mu = +/-1` bin.  For local LOS (`midpoint`/`firstpoint`/
+`endpoint`) the `lhat` depends on the positions, so the `dL/dmu` route through
+§5.3's table is the one that stays correct; for a global axis the direct form
+is exact.  Finite differences per LOS/binning pin this down.
+
+Placeholders are deliberate: these formulas are short but easy to get a sign
+wrong, so the implementation must be driven by the FD tests, not by copying
+this text.
+
+### 5.6 Soft forward
 
 Fused, like cucount's `soft_add_pole`:
 
@@ -298,11 +458,25 @@ The s window normalisation (`pair_norm`) is ell-independent and computed once;
 for `mode="softmax"` it is the same per-pair sum the isotropic softmax path
 already uses.  Atomics are `taps_s * n_ells`; the mu profile is evaluated once
 per pair.
+
+**Soft theta / soft rp-pi.**  The same machinery applies to a non-`s` axis:
+replace the 1-D s window by the window(s) of the binned coordinate(s).  For
+`(rp, pi)` the window is separable, and either axis or both can be soft
+(`soft_axis` selects; `mode="gaussian"` uses the width-scaled Gaussian per
+axis, `mode="softmax"` renormalises each pair's joint window, matching
+pyfcfc's `soft_hist` + `soft_pi`, which multiplies two per-axis softmax
+kernels).  Cost is `taps1 * taps2 * n_ells` atomics, so the default window
+sizes matter: cap the taps and fall back to hard binning on an axis explicitly
+rather than silently truncating.  For `theta`, the kernel is the same Gaussian
+in degrees (`sigma = soft_alpha * dtheta`), truncated to the theta range, with
+the chord window for traversal.  There is no cucount oracle for any of these
+(cucount soft is s(+pole) only): validate against brute force (and pyfcfc for
+the softmax `(rp, pi)` case).
 `M[0] == 1` means the monopole slot is numerically today's soft count (up to
 round-off in the renormalisation — assert `<= 1e-14` in tests, or special-case
 `ill==0` to write the plain `scale * W_s` if bit-identity is required).
 
-### 5.5 Soft backward
+### 5.7 Soft backward
 
 Given the `(n_bins, n_ells)` cotangent `g`:
 
@@ -315,15 +489,17 @@ Given the `(n_bins, n_ells)` cotangent `g`:
 The weight cotangents (`dL/dw_i`, `dL/dw_j`) stay `pair_scale * w_other *
 sum_{b,ill} g*W*M`.
 
-### 5.6 Shared memory / atomics
+### 5.8 Shared memory / atomics
 
-The block histogram becomes `n_bins * n_ells` doubles.  For the benchmark
-grids (149 x 3) that is 3.6 KB, fine; validate the existing shared-memory
+The block histogram becomes `n_bins1 * n_bins2 * n_ells` doubles.  For the
+benchmark grids (149 x 3) that is 3.6 KB; a 40x40 `(rp, pi)` grid is 12.8 KB
+and a 100x100 grid is 80 KB, so the shared path must fall back to global
+atomics above the device budget.  Validate the existing shared-memory
 budget check (`shared_leaf` + histogram) and fall back to the global path if
 `n_bins * n_ells` exceeds it.  Keep the per-thread staging and the single
 flush.  For `n_ells == 1` the layout is identical to today.
 
-### 5.7 Edge cases
+### 5.9 Edge cases
 
 * `s = 0` (self pairs are excluded, but near-duplicates can round to 0):
   define `mu = 0`, matching cucount's guard; document it.
@@ -342,14 +518,28 @@ flush.  For `n_ells == 1` the layout is identical to today.
 * Non-periodic catalogues: no wrap means no `r_max < L/2` restriction, and
   the traversal's box pass must be disabled (it currently assumes a periodic
   box for the plane bounds).
-* No gradient support through `ells`/`los` (integers/strings, static).
+* No gradient support through `ells`/`los`/`binning` (static).
+* `theta` precondition: positions must be unit vectors.  Validate
+  `|x| ~= 1` within tolerance and raise otherwise (a 1e3 Mpc Cartesian
+  catalogue passed by mistake silently produces nonsense angles).
+* `theta` near 0: use `cos(theta)` for the bin lookup and clamp the adjoint
+  denominator; `theta` bins below ~1e-7 rad are not resolvable in float32.
+* `pi` sign: cucount keeps it signed, pyfcfc reports `|pi|`.  Do not silently
+  fold; make the comparison script sum the two jzradius sign bins.
+* `rp = 0` (`mu = +/-1`) in the adjoint and in `rp` soft windows.
+* 2-D soft cost: `taps1 * taps2` can explode for wide kernels; enforce a
+  documented cap and require the user to hard-bin one axis beyond it.
 
 ## 6. Reference, traversal and tests
 
-* `jzradius/reference.py`: brute-force `O(N^2)` oracle gains `ells`, `los`;
-  reuse `periodic_delta`, compute mu in NumPy, return `(n_bins, n_ells)`.
-  This is the primary CPU check.
-* `jzradius/traversal.py` host mirror: same, for the eager CPU path.
+* `jzradius/reference.py`: brute-force `O(N^2)` oracle gains `ells`, `los`,
+  `binning`, and a second edges array; reuse `periodic_delta`, compute `mu`,
+  `theta`, `rp`, `pi` in NumPy, and return `(n_bins,)`, `(n_bins1, n_bins2)`
+  or `(n_bins, n_ells)` with the same squeeze rules as the kernel.  This is
+  the primary CPU check, and for theta/soft-projection the only numeric oracle
+  besides cucount (hard).
+* `jzradius/traversal.py` host mirror: same, for the eager CPU path
+  (`theta` uses chord distances for the pair search, then bins the angle).
 * `jzradius/types.py`: pole support as in §4; the self-pair term in cucount's
   zero mask is `(2l+1)P_l(0)` — jzradius excludes diagonals, so no correction
   is needed, but verify against cucount on a grid including `s = 0` so the
@@ -372,14 +562,28 @@ flush.  For `n_ells == 1` the layout is identical to today.
     (per-axis minimum image), and non-periodic/sky against `pyfcfc.sky`
     (no wrap, local midpoint LOS); the cubic periodic path must stay
     bit-identical to today;
-  - input validation (`ells` order/range, unknown `los`), float32 vs float64.
+  - `theta`: hard counts vs cucount's angular mesh and the NumPy oracle on
+    unit-sphere catalogues (uniform and clustered), log/linear degree bins,
+    weights; gradient vs finite differences including pairs near `theta=0`
+    and `theta=pi`; a non-unit-vector catalogue must raise;
+  - `(rp, pi)`: hard counts vs cucount (signed `pi`, cubic and anisotropic
+    boxes, every LOS) and vs `pyfcfc.boxes`/`pyfcfc.sky` (periodic z / sky
+    midpoint, `|pi|` folded and sign bins summed); gradient vs finite
+    differences for every LOS, including `rp=0` and `mu=+/-1`; soft `rp` and
+    soft `pi` (one axis and both) vs the NumPy oracle, and vs pyfcfc's
+    `soft_hist`/`soft_pi` softmax kernel where the axes match;
+  - input validation (`ells` order/range, unknown `los`, unknown `binning`,
+    `bin_edges2` with `"s"`, non-unit vectors for `"theta"`), float32 vs
+    float64.
 * Full GPU suite plus the existing isotropic tests must stay green.
 
 ## 7. Performance plan
 
 Cost model: `n_ells` multiplies atomics and the s-window walk in soft mode,
 adds one `O(n_ells)` Legendre evaluation per pair in hard mode (negligible),
-and triples the shared histogram for `(0,2,4)`.
+and triples the shared histogram for `(0,2,4)`.  A second hard axis adds one
+bin lookup and one store per pair (theta adds a `cos`; rp/pi add a `sqrt`);
+soft on two axes multiplies the tap counts, which is the dangerous case.
 
 Targets on the L40S, N=7.2M catalogue, relative to the current numbers
 (hard log 0.461 s, soft log 2.625 s, adjoint 5.327 s):
@@ -387,13 +591,19 @@ Targets on the L40S, N=7.2M catalogue, relative to the current numbers
 * hard `(0,2)` and `(0,2,4)`: <= 2x the monopole hard time;
 * soft `(0,2,4)`: <= 3.5x the monopole soft time (cucount's own ratio is the
   yardstick);
-* adjoint: <= one extra forward, as now.
+* adjoint: <= one extra forward, as now;
+* `theta` hard: within 1.2x of the isotropic hard time (same pair set, one
+  `cos`/`acos` per pair);
+* `(rp, pi)` hard: <= 2x isotropic hard on the same `N` (two bin lookups,
+  extra geometry);
+* soft `(rp, pi)`: report the measured `taps1*taps2` multiplier rather than a
+  target; document the cost and the tap cap in the benchmark table.
 
-Benchmarks: add `--ells` (and keep `--mode`) to
+Benchmarks: add `--ells`, `--binning {s,theta,rp_pi}` (and keep `--mode`) to
 `scripts/bench_real_catalog_2pcf.py`, compare against cucount hard and soft
-multipoles, and pyfcfc where it computes multipoles; publish the table in
-`docs/benchmarks.md`.  A dedicated `scripts/bench_multipoles.py` is only worth
-it if the case sweep grows.
+multipoles, cucount hard theta/rp-pi, and pyfcfc for `(s, mu)`/`(s_perp, pi)`;
+publish the table in `docs/benchmarks.md`.  A dedicated
+`scripts/bench_anisotropic.py` is only worth it if the case sweep grows.
 
 ## 8. Milestones
 
@@ -402,10 +612,14 @@ it if the case sweep grows.
 | M1 | API, config, FFI attrs, ells buffer, output shapes, `ell=0` fast path, NumPy oracle, validation, geometry (`boxsize` 3-vector + `periodic` flag) | `histogram.py`, `ffi.py`, `config.py`, `reference.py`, `traversal.py`, `cpu_path.py`, `src/*` | 3-4 d |
 | M2 | hard forward + backward (geometry, Legendre, dmu), CPU parity vs oracle and cucount | `jzradius_kernels.cuh`, `jzradius_cuda.cu`, `jzradius_cpu.cpp` | 2-3 d |
 | M3 | soft forward + backward (mu grid/profile, renormalisation, dM/dmu), adjoint tests | same | 3-4 d |
-| M4 | `jzradius.types` poles, the cucount/pyfcfc oracle comparison script, docs, benchmark table, D-note for any deliberate differences | `types.py`, `scripts/compare_multipoles_oracles.py`, `docs/*`, `benchmarks/*` | 2-3 d |
+| M4 | `jzradius.types` poles, the cucount/pyfcfc oracle comparison script, docs, benchmark table, D-note for any deliberate differences | `types.py`, `scripts/compare_anisotropic_oracles.py`, `docs/*`, `benchmarks/*` | 3 d |
+| M5 | two-axis binning machinery (`binning`, second edges buffer, output shapes), `theta` hard forward + backward, angular traversal/chord window, oracle + FD tests | `histogram.py`, `ffi.py`, `config.py`, `reference.py`, `traversal.py`, `src/*`, `types.py` | 3-4 d |
+| M6 | `(rp, pi)` hard forward + backward, signed `pi`, LOS/jacobian, cucount + pyfcfc tests | same | 3 d |
+| M7 | soft `theta` and soft `rp`/`pi` (width-scaled Gaussian and softmax), tap caps, brute-force and pyfcfc-softmax tests, benchmarks | same | 4 d |
 
-Total ~2 weeks of focused work; M1+M2 already give usable hard multipoles,
-which is what most clustering analyses need.
+Total ~3.5 weeks of focused work; M1+M2 give usable hard multipoles and
+M5+M6 the hard `theta`/`(s_perp, pi)` counts, which cover the standard
+clustering analyses before any soft extension.
 
 ## 9. Risks / open questions
 
@@ -418,12 +632,12 @@ which is what most clustering analyses need.
   is bit-identical.  RA/Dec/redshift conversion itself stays out of
   jzradius: take Cartesian positions (pyfcfc.sky or astropy does the
   conversion).
-* **Oracle coverage is asymmetric.**  cucount covers signed mu, every LOS and
-  both soft normalisations; pyfcfc covers even multipoles at `los='z'` and
-  the softmax kernel with hard mu bins.  Do not treat a pyfcfc match as
-  evidence for odd multipoles, non-z LOS, the Gaussian quadrature soft
-  estimator or the soft-mu profile, and do not treat a cucount match as
-  independent confirmation of the tree selection.
+* **Oracle coverage is asymmetric.**  cucount covers signed mu, every LOS,
+  hard theta and hard rp/pi; pyfcfc covers even multipoles (`boxes` z-LOS,
+  `sky` midpoint), hard `(s_perp, pi)` (with `|pi|`) and the softmax kernel.
+  Neither covers soft theta, soft `(rp, pi)` in the Gaussian quadrature, or
+  odd moments with pyfcfc.  Keep an explicit oracle matrix in the comparison
+  script so a missing oracle is visible, not silently skipped.
 * **Soft mu-grid parity.**  Matching cucount's defaults (40 cells, `dmu =
   0.05`, `sigma_mu = 0.025`) is required for `1e-13` counts; any deviation
   becomes a visible systematic in the quadrupole.
@@ -431,8 +645,19 @@ which is what most clustering analyses need.
   default pads.  The isotropic comparison was still `~1e-13`, but the
   quadrupole is more sensitive to the outer bins — measure before claiming
   parity, and if it matters implement padding for both.
-* **Atomics and shared memory.**  `n_bins * n_ells` may push the fast path over
-  the shared budget on wide linear grids; keep a global fallback.
+* **Atomics and shared memory.**  `n_bins1 * n_bins2 * n_ells` may push the
+  fast path over the shared budget on wide grids (a 100x100 rp/pi grid is
+  80 KB); keep a global fallback.
+* **theta is a different metric.**  Unit-vector precondition, `acos`
+  conditioning near 0/pi, and a traversal window that must be derived from the
+  theta edges (chord conversion) rather than from `r_max` directly.  A wrong
+  conversion drops pairs silently, so test it against the exact pair set.
+* **`(rp, pi)` sign and jacobian.**  pyfcfc folds `pi`, cucount does not;
+  and the `dL/dmu` route through `rp` has a `1/rp` singularity at `mu=+/-1`.
+  Both are easy to mask in aggregate statistics and need targeted tests.
+* **Two-dimensional soft cost.**  `taps1 * taps2` per pair can be orders of
+  magnitude above the isotropic soft kernel; set a hard cap and fail loudly
+  rather than truncating a kernel silently.
 * **float32 gradients.**  `dmu` involves `1/s` and `1/|v|`; test the float32
   path separately (jzradius does not force x64).
 * **`mu` near 0 for tiny s.**  Excluded pairs are the diagonal only; pairs
@@ -445,9 +670,11 @@ which is what most clustering analyses need.
 ## 10. Explicitly out of scope
 
 * RA/Dec/redshift → Cartesian conversion (feed Cartesian positions; use
-  `pyfcfc.sky` or astropy);
-* non-Cartesian metrics (angular correlation `theta`, `s_perp`/`pi` binning);
-* `mu`/`theta`/`k` as *binning* axes (only the `pole` projection is served);
-* `Count2Jackknife` multipoles, selections, spin/bitwise weights, `count3`;
+  `pyfcfc.sky` or astropy); for `theta` feed unit vectors;
+* `mu` and `k` as *binning* axes (the `pole` projection and `rp`/`pi` cover
+  the anisotropy; `mu` binning would be an easy follow-up on the same
+  two-axis machinery);
+* `pole` combined with `theta` or `(rp, pi)`; angular triplets (`count3`);
+* selections, jackknife, spin/bitwise weights in any anisotropic binning;
 * FMM/multipole expansions (still excluded by `PLAN.md`);
 * per-pair adaptive mu (the mu grid is static, as in cucount).
