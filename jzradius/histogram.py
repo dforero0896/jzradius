@@ -228,9 +228,9 @@ def _resolve_centers_and_rmax_traced(centers, r_max, mode, dtype):
     # (e.g. 0.05 -> 0.0500000007), otherwise a valid request aborts.
     eps = np.finfo(np.float32).eps if dtype == jnp.float32 else 1e-12
     tol = 8.0 * float(eps) * max(1.0, abs(r_max))
-    if mode == "hard":
+    if mode in ("hard", "gaussian"):
         if centers is None:
-            raise RadiusConfigError("hard mode requires bin_edges")
+            raise RadiusConfigError(f"{mode} mode requires bin_edges")
         edges = jnp.asarray(centers, dtype=dtype)
         if edges.ndim != 1 or edges.shape[0] < 2:
             raise RadiusConfigError(
@@ -333,7 +333,8 @@ def _traverse_plane_eager(run, work_cap: int, frontier_cap: int,
 
 
 def _sharded_hist_core(
-    q, s, wq, ws, centers, *, self_query, pair_convention, temperature, boxsize,
+    q, s, wq, ws, centers, *, self_query, pair_convention, temperature,
+    soft_alpha, boxsize,
     r_max, leaf_size, mode, max_work_items, has_wq, has_ws, mesh, exchange,
 ):
     """Two-point counts over a device mesh (plan Phases 1-2).
@@ -436,8 +437,8 @@ def _sharded_hist_core(
             # The traversal is a cross walk in both cases: for a sharded self
             # correlation the source is a different tree over the same
             # catalogue, and the unordered rule is applied per particle below.
-            False, pair_convention, temperature, boxsize, r_max, leaf_size,
-            mode, max_work_items,
+            False, pair_convention, temperature, soft_alpha, boxsize, r_max,
+            leaf_size, mode, max_work_items,
             # the padded weights are explicit now, so the "absent weight"
             # folding must stay off: its zeros are what makes padding harmless
             True, True, False, False,
@@ -461,6 +462,7 @@ def _radius_softmax_histogram_impl(
     *,
     bin_edges=None,
     temperature: float = 0.05,
+    soft_alpha: float = 0.5,
     boxsize: float,
     r_max: Optional[float] = None,
     weights_query=None,
@@ -557,10 +559,21 @@ def _radius_softmax_histogram_impl(
                 "pass bin_edges for mode='hard', not bin_centers"
             )
         centers = jnp.asarray(bin_edges, dtype=q.dtype)
+    elif mode == "gaussian":
+        # Gaussian mode is width-scaled (pyfcfc/cucount semantics): it needs the
+        # edges, because sigma_b = soft_alpha * (e_{b+1} - e_b) is derived from
+        # them.  `bin_centers` would lose the widths, so it is refused.
+        if bin_edges is None:
+            raise RadiusConfigError("mode='gaussian' requires bin_edges")
+        if bin_centers is not None:
+            raise RadiusConfigError(
+                "pass bin_edges for mode='gaussian', not bin_centers"
+            )
+        centers = jnp.asarray(bin_edges, dtype=q.dtype)
     else:
         if bin_edges is not None:
             raise RadiusConfigError(
-                "bin_edges is only valid with mode='hard'"
+                "bin_edges is only valid with mode='hard' or mode='gaussian'"
             )
         centers = (
             None
@@ -571,7 +584,8 @@ def _radius_softmax_histogram_impl(
         return _sharded_hist_core(
             q, s, wq, ws, centers,
             self_query=self_query, pair_convention=pair_convention,
-            temperature=float(temperature), boxsize=float(boxsize),
+            temperature=float(temperature), soft_alpha=float(soft_alpha),
+            boxsize=float(boxsize),
             r_max=None if r_max is None else float(r_max),
             leaf_size=int(leaf_size), mode=mode,
             max_work_items=int(max_work_items), has_wq=has_wq, has_ws=has_ws,
@@ -586,6 +600,7 @@ def _radius_softmax_histogram_impl(
         self_query,
         pair_convention,
         float(temperature),
+        float(soft_alpha),
         float(boxsize),
         None if r_max is None else float(r_max),
         int(leaf_size),
@@ -605,6 +620,7 @@ def radius_softmax_histogram(
     *,
     bin_edges=None,
     temperature: float = 0.05,
+    soft_alpha: float = 0.5,
     boxsize: float,
     r_max: Optional[float] = None,
     weights_query=None,
@@ -625,9 +641,21 @@ def radius_softmax_histogram(
     each accepted pair in the half-open bin ``[edge_k, edge_{k+1})``: its
     coordinate derivative is zero (the bin assignment is piecewise constant in
     ``r``) while the weight derivative is the exact count derivative
-    ``dL/dwq_i = pair_scale * sum_j w_s_j g_[k(r_ij)]``.  ``self_query``
-    defaults to ``pos_source is None``; with ``self_query=True`` and
-    ``pair_convention="unique"`` each unordered pair is counted once
+    ``dL/dwq_i = pair_scale * sum_j w_s_j g_[k(r_ij)]``.
+
+    ``mode="gaussian"`` also requires ``bin_edges`` and implements the
+    width-scaled quadrature Gaussian shared with pyfcfc/cucount:
+    ``sigma_b = soft_alpha * (edge_{b+1} - edge_b)`` (default
+    ``soft_alpha=0.5``, half a bin), centres at the bin midpoints and
+    ``W_b = A_b exp(-(r-c_b)^2/(2 sigma_b^2))`` with
+    ``A_b = ds_b/(sqrt(2 pi) sigma_b)``.  It is truncated to
+    ``[edge_0, edge_{-1})``, so pairs below the first edge contribute nothing.
+    ``temperature`` is unused in this mode.  ``mode="softmax"`` keeps the
+    categorical softmax over ``bin_centers`` with kernel width
+    ``temperature``.
+
+    ``self_query`` defaults to ``pos_source is None``; with ``self_query=True``
+    and ``pair_convention="unique"`` each unordered pair is counted once
     (orientation fixed in input-index space, PLAN.md D006/D010).
 
     Positions, weights and bin centres may be float32 or float64, all in the
@@ -661,6 +689,7 @@ def radius_softmax_histogram(
         bin_centers,
         bin_edges=bin_edges,
         temperature=temperature,
+        soft_alpha=soft_alpha,
         boxsize=boxsize,
         r_max=r_max,
         weights_query=weights_query,
@@ -678,7 +707,7 @@ def radius_softmax_histogram(
 
 @partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(5, 19)),
+    nondiff_argnums=tuple(range(5, 20)),
 )
 def _hist_core(
     pos_q,
@@ -689,6 +718,7 @@ def _hist_core(
     self_query,
     pair_convention,
     temperature,
+    soft_alpha,
     boxsize,
     r_max,
     leaf_size,
@@ -703,8 +733,9 @@ def _hist_core(
 ):
     return _hist_core_fwd(
         pos_q, pos_s, wq, ws, centers, self_query, pair_convention, temperature,
-        boxsize, r_max, leaf_size, mode, max_work_items, has_wq, has_ws,
-        fold_ws_into_wq, fold_wq_into_ws, plane_num_totals, unique_cross,
+        soft_alpha, boxsize, r_max, leaf_size, mode, max_work_items, has_wq,
+        has_ws, fold_ws_into_wq, fold_wq_into_ws, plane_num_totals,
+        unique_cross,
     )[0]
 
 
@@ -717,6 +748,7 @@ def _hist_core_fwd(
     self_query,
     pair_convention,
     temperature,
+    soft_alpha,
     boxsize,
     r_max,
     leaf_size,
@@ -749,6 +781,7 @@ def _hist_core_fwd(
         boxsize=float(boxsize),
         r_max=float(r_max),
         temperature=float(temperature),
+        soft_alpha=float(soft_alpha),
         mode=mode,
         self_query=bool(self_query),
         pair_convention=pair_convention,
@@ -928,7 +961,7 @@ def _hist_core_fwd(
         s_sorted = host["s_sorted"]
         wq_sorted = host["wq_sorted"]
         ws_sorted = host["ws_sorted"]
-    n_bins = int(centers_j.shape[0]) - (1 if mode == "hard" else 0)
+    n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
     params = ffi.build_params(
         n_q=int(pos_q.shape[0]),
         n_s=int(pos_s.shape[0]),
@@ -940,6 +973,7 @@ def _hist_core_fwd(
         r_max=float(r_max),
         boxsize=float(boxsize),
         temperature=float(temperature),
+        soft_alpha=float(soft_alpha),
         eps=eps,
         r_safe=r_safe_val,
         pair_scale=pair_scale,
@@ -985,6 +1019,7 @@ def _hist_core_bwd(
     self_query,
     pair_convention,
     temperature,
+    soft_alpha,
     boxsize,
     r_max,
     leaf_size,

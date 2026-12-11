@@ -113,7 +113,7 @@ def _forward(pos, work, cap, *, centers, r_max, temperature, mode="softmax",
     params = ffi.build_params(
         n_q=n,
         n_s=n,
-        n_bins=int(centers.size),
+        n_bins=int(centers.size) - (1 if mode == "gaussian" else 0),
         n_work=cap,
         self_query=True,
         triangular=unique_pairs,
@@ -211,7 +211,7 @@ def test_traverse_gaussian_matches_reference():
     rng = np.random.default_rng(11)
     pos_np = rng.uniform(0.0, BOX, size=(n, 3))
     pos = jnp.asarray(pos_np)
-    centers = np.linspace(0.01, r_max * 0.9, 5)
+    centers = np.linspace(0.01, r_max * 0.9, 6)  # edges for width-scaled gaussian
     planes = grouped_planes(n)
     work, counts, cap = _traverse(pos, planes, r_max=r_max)
     assert int(np.asarray(counts)[1]) == 0

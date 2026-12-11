@@ -22,6 +22,7 @@ import numpy as np
 from .bounds import interval_gap_reference
 from .config import r_safe
 from .errors import RadiusConfigError
+from .math import GAUSSIAN_CUTOFF
 from .tree_adapter import RadiusTree
 
 __all__ = ["TraversalStats", "TraversalResult", "traverse_tree_pairs"]
@@ -49,10 +50,24 @@ def _logits(r: np.ndarray, centers: np.ndarray, temperature: float):
     return -(r[:, None] - centers[None, :]) ** 2 / float(temperature) ** 2
 
 
-def _weights(r: np.ndarray, centers: np.ndarray, temperature: float, mode: str):
-    q = _logits(r, centers, temperature)
+def _weights(r: np.ndarray, centers: np.ndarray, temperature: float, mode: str,
+             soft_alpha: float = 0.5):
     if mode == "gaussian":
-        return np.exp(q)
+        # Width-scaled quadrature Gaussian (pyfcfc/cucount semantics): `centers`
+        # is the edge array and sigma_b = soft_alpha * (e_{b+1} - e_b).
+        edges = np.asarray(centers, dtype=np.float64)
+        lo, hi = edges[:-1], edges[1:]
+        ds = hi - lo
+        mid = 0.5 * (lo + hi)
+        inv2sig2 = 0.5 / (soft_alpha * soft_alpha * ds * ds)
+        log_norm = -0.5 * np.log(2.0 * np.pi) - np.log(soft_alpha)
+        q = -inv2sig2[None, :] * (r[:, None] - mid[None, :]) ** 2
+        w = np.exp(log_norm + q)
+        # Same cutoff as the kernel: drop taps below GAUSSIAN_CUTOFF.
+        w = np.where(w >= GAUSSIAN_CUTOFF, w, 0.0)
+        in_range = (r >= edges[0]) & (r < edges[-1])
+        return np.where(in_range[:, None], w, 0.0)
+    q = _logits(r, centers, temperature)
     if mode == "softmax":
         q = q - q.max(axis=1, keepdims=True)
         e = np.exp(q)
@@ -90,6 +105,7 @@ def traverse_tree_pairs(
     bin_centers: Optional[np.ndarray] = None,
     temperature: float = 0.05,
     mode: str = "softmax",
+    soft_alpha: float = 0.5,
     weights_query: Optional[np.ndarray] = None,
     weights_source: Optional[np.ndarray] = None,
     self_query: bool = True,
@@ -148,7 +164,10 @@ def traverse_tree_pairs(
 
     stats = TraversalStats()
     out_i, out_j, out_r = [], [], []
-    hist = np.zeros(centers.size, dtype=np.float64) if centers is not None else None
+    hist = None
+    if centers is not None:
+        n_bins = centers.size - (1 if mode == "gaussian" else 0)
+        hist = np.zeros(n_bins, dtype=np.float64)
 
     stack = [(tree_q.root, tree_s.root)] if self_query else [(tree_q.root, tree_s.root)]
     stats.max_queue_size = 1
@@ -190,6 +209,8 @@ def traverse_tree_pairs(
                         continue
                     stats.n_accepted_pairs += 1
                     if hist is not None:
+                        if (mode == "gaussian" and r < centers[0]):
+                            continue  # outside the requested binning range
                         if pair_convention == "directed_half" and self_query:
                             scale = 0.5
                         else:
@@ -200,7 +221,7 @@ def traverse_tree_pairs(
                         if weights_source is not None:
                             a_w *= weights_source[j]
                         hist += scale * a_w * _weights(
-                            np.array([r]), centers, temperature, mode
+                            np.array([r]), centers, temperature, mode, soft_alpha
                         )[0]
                     else:
                         out_i.append(i)

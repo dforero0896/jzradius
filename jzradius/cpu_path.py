@@ -188,9 +188,9 @@ def resolve_centers_and_rmax_eager(
         if out_dtype == jnp.float32
         else 1e-12
     )
-    if mode == "hard":
+    if mode in ("hard", "gaussian"):
         if centers is None:
-            raise RadiusConfigError("hard mode requires bin_edges")
+            raise RadiusConfigError(f"{mode} mode requires bin_edges")
         edges_np = validate_bin_edges(centers)
         if r_max is None:
             r_max = float(edges_np[-1])

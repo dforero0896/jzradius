@@ -124,17 +124,39 @@ def test_periodic_pair_uses_minimum_image():
 def test_gaussian_mode_is_unnormalized():
     pos_q = jnp.array([[0.0, 0.0, 0.0]])
     pos_s = jnp.array([[2.0, 0.0, 0.0]])
-    centers = jnp.array([1.0, 2.0, 3.0])
+    edges = jnp.array([1.0, 2.0, 3.0, 4.0])
+    soft_alpha = 0.5
     hist = np.asarray(
         reference_histogram(
-            pos_q, pos_s, centers, 0.5,
+            pos_q, pos_s, edges, 0.5,
             boxsize=100.0, r_max=4.0, mode="gaussian",
+            soft_alpha=soft_alpha,
         )
     )
-    expected = np.exp(
-        -((2.0 - np.asarray(centers)) / 0.5) ** 2
+    # Width-scaled quadrature Gaussian (pyfcfc/cucount semantics).
+    lo, hi = np.asarray(edges)[:-1], np.asarray(edges)[1:]
+    ds = hi - lo
+    mid = 0.5 * (lo + hi)
+    sigma = soft_alpha * ds
+    expected = ds / (np.sqrt(2.0 * np.pi) * sigma) * np.exp(
+        -((2.0 - mid) ** 2) / (2.0 * sigma ** 2)
     )
     np.testing.assert_allclose(hist, expected, rtol=1e-14)
+
+
+def test_gaussian_is_truncated_below_the_first_edge():
+    # Width-scaled gaussian shares cucount's range: a pair below edges[0] is
+    # outside every bin and must not leak into bin 0.
+    pos_q = jnp.array([[0.0, 0.0, 0.0]])
+    pos_s = jnp.array([[0.5, 0.0, 0.0]])  # r = 0.5 < edges[0] = 1.0
+    edges = jnp.array([1.0, 2.0, 3.0, 4.0])
+    hist = np.asarray(
+        reference_histogram(
+            pos_q, pos_s, edges, 0.5,
+            boxsize=100.0, r_max=4.0, mode="gaussian", soft_alpha=0.5,
+        )
+    )
+    np.testing.assert_array_equal(hist, np.zeros(3))
 
 
 def test_gradient_matches_finite_difference():

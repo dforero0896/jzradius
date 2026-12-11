@@ -319,8 +319,33 @@ requests: 25 log bins from 0.5 to 40 Mpc/h, and the linear grid
 
 | binning | jzradius (jit) | cucount (mesh) | pyfcfc (AVX2, 32t) | fastest |
 | --- | --- | --- | --- | --- |
-| log 0.5–40 | **0.459 s** (leaf 128) | 2.492 s | 3.050 s | jzradius, 5.43x vs cucount |
-| linear 0.01–149 | **5.597 s** (leaf 256) | 25.26 s | 12.95 s | jzradius, 4.51x vs cucount |
+| log 0.5–40 | **0.461 s** (leaf 128) | 2.493 s | 3.007 s | jzradius, 5.41x vs cucount |
+| linear 0.01–149 | **5.602 s** (leaf 256) | 25.26 s | 12.16 s | jzradius, 4.51x vs cucount |
+
+The soft path is a separate comparison (a soft count is not a pair count, so
+the two are never mixed in one table). Both codes run the width-scaled
+quadrature Gaussian, `sigma_b = 0.5 ds_b`, cucount with
+`soft_norm="gaussian", soft_pad=0, soft_sigma=None`; pyfcfc implements only
+the legacy softmax normalisation, so its soft counts are timed but not
+compared. Loss for the adjoint is `sum(h^2)`; times are forward or
+forward+backward medians of 3 calls after warm-up.
+
+| soft case | jzradius fwd | cucount fwd | pyfcfc fwd | parity vs cucount | jzradius fwd+bwd | cucount fwd+bwd | grad. corr. |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| log 0.5–40, 25 bins | **2.625 s** | 4.976 s | 7.662 s | 6.5e-13 | **5.327 s** | 12.47 s | 1.0000 |
+| linear 0.01–40, 40 bins | **3.593 s** | 4.037 s | 5.768 s | 1.2e-13 | **7.254 s** | 11.03 s | 1.0000 |
+
+The soft linear grid stops at 40 Mpc/h: the pair count in a 1 Mpc/h binning
+grows as `r_max^3`, and at 149 Mpc/h one forward call costs 82 s in jzradius,
+164 s in cucount and 139 s in pyfcfc (cucount's vjp 329 s), which is not a
+useful use of a shared GPU. The 40 Mpc/h soft case is the same radial range as
+the log grid, and the linear hard table above keeps its 149 Mpc/h reach.
+
+The gaussian kernel is windowed: taps below `1e-13` (cucount's
+`soft_cutoff`) are dropped by expanding outwards from the peak bin, so a soft
+call costs a handful of exponentials per pair instead of one per bin. Before
+the window the 149-bin soft forward took 2.044 s at N=2e5; after it, 0.212 s,
+i.e. 2.2x the hard pass instead of 22x.
 
 The leaf sizes are the measured optima of the sweep below, not the old
 defaults: leaf 64 is 0.522 s on the log grid and the linear grid is 5.80 s at

@@ -35,7 +35,8 @@ struct WorkItem {
 inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
                             int32_t n_work, int32_t self_query,
                             int32_t unique_pairs, int32_t mode, double r_max,
-                            double boxsize, double temperature, double eps,
+                            double boxsize, double temperature,
+                            double soft_alpha, double eps,
                             double r_safe, double pair_scale,
                             int32_t max_leaf_size) {
   Params p;
@@ -49,6 +50,7 @@ inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
   p.r_max = r_max;
   p.boxsize = boxsize;
   p.temperature = temperature;
+  p.soft_alpha = soft_alpha;
   p.eps = eps;
   p.r_safe = r_safe;
   p.pair_scale = pair_scale;
@@ -247,6 +249,14 @@ __device__ __forceinline__ void forward_pairs(
       const double dist = sqrt(r2 + p.eps);
       if (dist < p.r_safe) continue;
 
+      // The width-scaled gaussian is truncated to the requested binning range
+      // (cucount soft_pad=0 / pyfcfc semantics): a pair below the first edge is
+      // outside every bin.
+      if (p.mode == jzradius::kModeGaussian &&
+          dist < static_cast<double>(centers[0])) {
+        continue;
+      }
+
       // Orient unordered pairs by *input* index (PLAN.md 6.5 / D010).
       double wq_sel = a_i;
       double ws_sel = use_shared ? sh.ws[t] : static_cast<double>(ws[j]);
@@ -260,11 +270,38 @@ __device__ __forceinline__ void forward_pairs(
         if (b >= 0) atomicAdd(&sh_hist[b], a * p.pair_scale);
         continue;
       }
-      const jzradius::PairNorm norm =
-          jzradius::pair_norm(dist, centers, p.n_bins, p.temperature, p.mode);
+      const jzradius::PairNorm norm = jzradius::pair_norm(
+          dist, centers, p.n_bins, p.temperature, p.soft_alpha, p.mode);
+      if (p.mode == jzradius::kModeGaussian) {
+        // Expand from the peak and drop taps below kGaussianCutoff.
+        const int k = jzradius::hard_bin(dist, centers, p.n_bins);
+        if (k < 0) continue;
+        for (int b = k; b >= 0; --b) {
+          double center, inv2sig2, log_norm;
+          jzradius::bin_geometry(p.mode, centers, b, p.temperature,
+                                 p.soft_alpha, &center, &inv2sig2, &log_norm);
+          const double w = jzradius::bin_weight(dist, center, inv2sig2,
+                                                log_norm, norm);
+          if (w < jzradius::kGaussianCutoff) break;
+          atomicAdd(&sh_hist[b], a * w * p.pair_scale);
+        }
+        for (int b = k + 1; b < p.n_bins; ++b) {
+          double center, inv2sig2, log_norm;
+          jzradius::bin_geometry(p.mode, centers, b, p.temperature,
+                                 p.soft_alpha, &center, &inv2sig2, &log_norm);
+          const double w = jzradius::bin_weight(dist, center, inv2sig2,
+                                                log_norm, norm);
+          if (w < jzradius::kGaussianCutoff) break;
+          atomicAdd(&sh_hist[b], a * w * p.pair_scale);
+        }
+        continue;
+      }
       for (int b = 0; b < p.n_bins; ++b) {
-        const double w = jzradius::bin_weight(dist, centers[b], p.temperature,
-                                               norm) *
+        double center, inv2sig2, log_norm;
+        jzradius::bin_geometry(p.mode, centers, b, p.temperature,
+                               p.soft_alpha, &center, &inv2sig2, &log_norm);
+        const double w = jzradius::bin_weight(dist, center, inv2sig2,
+                                              log_norm, norm) *
                          p.pair_scale;
         atomicAdd(&sh_hist[b], a * w);
       }
@@ -440,8 +477,8 @@ __device__ __forceinline__ void backward_pairs(
 
       double A = 0.0, B = 0.0, C = 0.0;
       jzradius::pair_statistics<double>(dist, centers, p.n_bins, p.temperature,
-                                        p.mode, sh.g, &A, &B, &C, nullptr,
-                                        nullptr);
+                                        p.soft_alpha, p.mode, sh.g, &A, &B, &C,
+                                        nullptr, nullptr);
       double wq_sel = wq_i;
       double ws_sel = use_shared ? sh.ws[t] : static_cast<double>(ws[j]);
       int64_t wi = i, wj = j;
@@ -602,8 +639,12 @@ inline bool check_common(const ffi::AnyBuffer& qpos, const ffi::AnyBuffer& spos,
   if (qpos.element_count() != 3 * p.n_q || spos.element_count() != 3 * p.n_s) {
     return false;
   }
+  // Hard and width-scaled gaussian both carry n_bins + 1 edges; only softmax
+  // carries one centre per bin.
   const int64_t n_center_values =
-      (p.mode == jzradius::kModeHard) ? p.n_bins + 1 : p.n_bins;
+      (p.mode == jzradius::kModeHard || p.mode == jzradius::kModeGaussian)
+          ? p.n_bins + 1
+          : p.n_bins;
   if (centers.element_count() != n_center_values) return false;
   if (work.element_count() != 4 * static_cast<int64_t>(p.n_work)) return false;
   if (wq.element_count() != p.n_q || ws.element_count() != p.n_s) return false;
@@ -640,18 +681,19 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                               ffi::AnyBuffer orig_s,
                               int32_t self_query,
                               int32_t unique_pairs, int32_t mode, double r_max,
-                              double boxsize, double temperature, double eps,
+                              double boxsize, double temperature,
+                              double soft_alpha, double eps,
                               double r_safe, double pair_scale,
                               int32_t max_leaf_size,
                               ffi::Result<ffi::AnyBuffer> hist) {
   const int32_t n_bins =
-      (mode == jzradius::kModeHard)
+      (mode == jzradius::kModeHard || mode == jzradius::kModeGaussian)
           ? static_cast<int32_t>(centers.element_count() - 1)
           : static_cast<int32_t>(centers.element_count());
   const Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, eps, r_safe, pair_scale,
+      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
       max_leaf_size);
   if (max_leaf_size <= 0 ||
       !check_common(qpos, spos, centers, work, wq, ws, p) ||
@@ -719,6 +761,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("r_max")
         .Attr<double>("boxsize")
         .Attr<double>("temperature")
+        .Attr<double>("soft_alpha")
         .Attr<double>("eps")
         .Attr<double>("r_safe")
         .Attr<double>("pair_scale")
@@ -735,8 +778,9 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                                ffi::AnyBuffer g,
                                int32_t self_query, int32_t unique_pairs,
                                int32_t mode, double r_max, double boxsize,
-                               double temperature, double eps, double r_safe,
-                               double pair_scale, int32_t max_leaf_size,
+                               double temperature, double soft_alpha,
+                               double eps, double r_safe, double pair_scale,
+                               int32_t max_leaf_size,
                                ffi::Result<ffi::AnyBuffer> gpos_q,
                                ffi::Result<ffi::AnyBuffer> gpos_s,
                                ffi::Result<ffi::AnyBuffer> gwq,
@@ -745,13 +789,13 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
   // it the same way.  Deriving n_bins from the raw length made every hard-mode
   // backward call fail `check_common` (D017).
   const int32_t n_bins =
-      (mode == jzradius::kModeHard)
+      (mode == jzradius::kModeHard || mode == jzradius::kModeGaussian)
           ? static_cast<int32_t>(centers.element_count() - 1)
           : static_cast<int32_t>(centers.element_count());
   const Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, eps, r_safe, pair_scale,
+      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
       max_leaf_size);
   if (max_leaf_size <= 0 ||
       !check_common(qpos, spos, centers, work, wq, ws, p) ||
@@ -832,6 +876,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("r_max")
         .Attr<double>("boxsize")
         .Attr<double>("temperature")
+        .Attr<double>("soft_alpha")
         .Attr<double>("eps")
         .Attr<double>("r_safe")
         .Attr<double>("pair_scale")

@@ -19,6 +19,7 @@ from .config import (
     validate_bin_centers,
     validate_config,
     validate_r_max,
+    validate_soft_alpha,
     validate_temperature,
 )
 from .histogram import radius_softmax_histogram
@@ -33,6 +34,8 @@ from .errors import (
 )
 from .math import (
     dW_dr,
+    gaussian_geometry,
+    gaussian_logits,
     gaussian_weights,
     histogram_vjp_r,
     logits,
@@ -76,6 +79,8 @@ __all__ = [
     "create_sharding_mesh",
     "dW_dr",
     "default_r_max",
+    "gaussian_geometry",
+    "gaussian_logits",
     "gaussian_weights",
     "histogram_vjp_r",
     "logits",
@@ -97,5 +102,6 @@ __all__ = [
     "validate_bin_centers",
     "validate_config",
     "validate_r_max",
+    "validate_soft_alpha",
     "validate_temperature",
 ]

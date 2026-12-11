@@ -25,7 +25,8 @@ struct WorkItem {
 inline jzradius::Params decode_params(
     int64_t n_q, int64_t n_s, int32_t n_bins, int32_t n_work, int32_t self_query,
     int32_t unique_pairs, int32_t mode, double r_max, double boxsize,
-    double temperature, double eps, double r_safe, double pair_scale) {
+    double temperature, double soft_alpha, double eps, double r_safe,
+    double pair_scale) {
   jzradius::Params p;
   p.n_q = n_q;
   p.n_s = n_s;
@@ -37,6 +38,7 @@ inline jzradius::Params decode_params(
   p.r_max = r_max;
   p.boxsize = boxsize;
   p.temperature = temperature;
+  p.soft_alpha = soft_alpha;
   p.eps = eps;
   p.r_safe = r_safe;
   p.pair_scale = pair_scale;
@@ -176,7 +178,8 @@ void forward_cpu(const T* qpos, const T* spos, const C* centers,
           continue;
         }
         jzradius::accumulate_pair_forward(r, centers, p.n_bins, p.temperature,
-                                          p.mode, a, p.pair_scale, hist);
+                                          p.soft_alpha, p.mode, a,
+                                          p.pair_scale, hist);
       }
     }
   }
@@ -221,9 +224,9 @@ void backward_cpu(const T* qpos, const T* spos, const C* centers,
           for (int k = 0; k < 3; ++k) d[k] = -d[k];
         }
         jzradius::accumulate_pair_backward(
-            r, d, centers, p.n_bins, p.temperature, p.mode, wq_sel, ws_sel,
-            p.pair_scale, g, gpos_q + 3 * wi, gpos_s + 3 * wj, gwq + wi,
-            gws + wj);
+            r, d, centers, p.n_bins, p.temperature, p.soft_alpha, p.mode,
+            wq_sel, ws_sel, p.pair_scale, g, gpos_q + 3 * wi,
+            gpos_s + 3 * wj, gwq + wi, gws + wj);
       }
     }
   }
@@ -237,8 +240,12 @@ inline bool check_common(const ffi::AnyBuffer& qpos, const ffi::AnyBuffer& spos,
   if (qpos.element_count() != 3 * p.n_q || spos.element_count() != 3 * p.n_s) {
     return false;
   }
+  // Hard and width-scaled gaussian both carry n_bins + 1 edges; only softmax
+  // carries one centre per bin.
   const int64_t n_center_values =
-      (p.mode == jzradius::kModeHard) ? p.n_bins + 1 : p.n_bins;
+      (p.mode == jzradius::kModeHard || p.mode == jzradius::kModeGaussian)
+          ? p.n_bins + 1
+          : p.n_bins;
   if (centers.element_count() != n_center_values) return false;
   if (work.element_count() != 4 * static_cast<int64_t>(p.n_work)) return false;
   if (wq.element_count() != p.n_q || ws.element_count() != p.n_s) return false;
@@ -258,18 +265,19 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
                              ffi::AnyBuffer orig, ffi::AnyBuffer orig_s,
                              int32_t self_query, int32_t unique_pairs,
                              int32_t mode, double r_max, double boxsize,
-                             double temperature, double eps, double r_safe,
-                             double pair_scale, int32_t max_leaf_size,
+                             double temperature, double soft_alpha, double eps,
+                             double r_safe, double pair_scale,
+                             int32_t max_leaf_size,
                              ffi::Result<ffi::AnyBuffer> hist) {
   (void)max_leaf_size;  // the CPU mirror uses global memory only
   const int32_t n_bins =
-      (mode == jzradius::kModeHard)
+      (mode == jzradius::kModeHard || mode == jzradius::kModeGaussian)
           ? static_cast<int32_t>(centers.element_count() - 1)
           : static_cast<int32_t>(centers.element_count());
   const jzradius::Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, eps, r_safe, pair_scale);
+      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale);
   if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
@@ -325,6 +333,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("r_max")
         .Attr<double>("boxsize")
         .Attr<double>("temperature")
+        .Attr<double>("soft_alpha")
         .Attr<double>("eps")
         .Attr<double>("r_safe")
         .Attr<double>("pair_scale")
@@ -337,8 +346,9 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
                               ffi::AnyBuffer orig, ffi::AnyBuffer orig_s,
                               ffi::AnyBuffer g, int32_t self_query,
                               int32_t unique_pairs, int32_t mode, double r_max,
-                              double boxsize, double temperature, double eps,
-                              double r_safe, double pair_scale,
+                              double boxsize, double temperature,
+                              double soft_alpha, double eps, double r_safe,
+                              double pair_scale,
                               int32_t max_leaf_size,
                               ffi::Result<ffi::AnyBuffer> gpos_q,
                               ffi::Result<ffi::AnyBuffer> gpos_s,
@@ -349,13 +359,13 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
   // holds n_bins + 1 edges.  (Using the raw length here made every hard-mode
   // backward call fail `check_common`, see D017.)
   const int32_t n_bins =
-      (mode == jzradius::kModeHard)
+      (mode == jzradius::kModeHard || mode == jzradius::kModeGaussian)
           ? static_cast<int32_t>(centers.element_count() - 1)
           : static_cast<int32_t>(centers.element_count());
   const jzradius::Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, eps, r_safe, pair_scale);
+      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale);
   if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
@@ -422,6 +432,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("r_max")
         .Attr<double>("boxsize")
         .Attr<double>("temperature")
+        .Attr<double>("soft_alpha")
         .Attr<double>("eps")
         .Attr<double>("r_safe")
         .Attr<double>("pair_scale")

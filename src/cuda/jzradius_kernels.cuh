@@ -50,6 +50,7 @@ struct Params {
   double r_max;
   double boxsize;        // 0 disables the wrap
   double temperature;
+  double soft_alpha;     // gaussian: sigma_b = soft_alpha * (edges[b+1]-edges[b])
   double eps;
   double r_safe;
   double pair_scale;     // 1.0 or 0.5
@@ -103,9 +104,69 @@ JZ_HD inline int hard_bin(double r, const TC* edges, int n_bins) {
   return lo;
 }
 
+// --- Gaussian (quadrature) binning -----------------------------------------
+// Taps whose weight is below this absolute cutoff are dropped, matching
+// cucount's `soft_cutoff=1e-13` and pyfcfc.  The kernel expands outwards from
+// the peak bin and stops at the first tap below the cutoff, so it evaluates a
+// handful of exps per pair instead of one per bin.
+constexpr double kGaussianCutoff = 1e-13;
+
+// mode == kModeGaussian is the width-scaled Gaussian estimator of
+// pyfcfc/cucount, not a scalar-temperature kernel.  Per bin b:
+//
+//   c_b = (e_b + e_{b+1}) / 2,   sigma_b = soft_alpha * (e_{b+1} - e_b),
+//   W_b = A_b exp(-(r - c_b)^2 / (2 sigma_b^2)),
+//   A_b = (e_{b+1} - e_b) / (sqrt(2 pi) sigma_b) = 1 / (sqrt(2 pi) soft_alpha).
+//
+// The prefactor is *constant* because sigma scales with the bin width; that is
+// what makes the estimator mass-conserving (each pair deposits ~1 total weight)
+// and scale invariant across a non-uniform grid.  The kernel derives both
+// per-bin quantities from the edges, which is why in this mode the `centers`
+// buffer holds the n_bins + 1 edges (hard mode's buffer) rather than centres.
+JZ_HD inline double gaussian_inv2sig2(double lo, double hi, double soft_alpha) {
+  const double ds = hi - lo;
+  return 0.5 / (soft_alpha * soft_alpha * ds * ds);
+}
+
+JZ_HD inline double gaussian_log_norm(double soft_alpha) {
+  const double two_pi = 6.283185307179586476925286766559;
+  return -0.5 * log(two_pi) - log(soft_alpha);
+}
+
+JZ_HD inline double gaussian_logit(double r, double center, double inv2sig2,
+                                   double log_norm) {
+  const double diff = r - center;
+  return log_norm - inv2sig2 * diff * diff;
+}
+
+JZ_HD inline double gaussian_logit_deriv(double r, double center,
+                                         double inv2sig2) {
+  return -2.0 * inv2sig2 * (r - center);
+}
+
+// Resolve bin b's centre, inverse variance and additive normalisation from the
+// grid buffer, which holds centres (softmax) or edges (gaussian/hard).
+template <typename TC>
+JZ_HD inline void bin_geometry(int32_t mode, const TC* centers, int b,
+                               double temperature, double soft_alpha,
+                               double* center, double* inv2sig2,
+                               double* log_norm) {
+  if (mode == kModeGaussian) {
+    const double lo = static_cast<double>(centers[b]);
+    const double hi = static_cast<double>(centers[b + 1]);
+    *center = 0.5 * (lo + hi);
+    *inv2sig2 = gaussian_inv2sig2(lo, hi, soft_alpha);
+    *log_norm = gaussian_log_norm(soft_alpha);
+  } else {
+    *center = static_cast<double>(centers[b]);
+    *inv2sig2 = 1.0 / (temperature * temperature);
+    *log_norm = 0.0;
+  }
+}
+
 // Normalization state for one pair: max logit and softmax denominator.
-// Gaussian mode is *not* normalized (PLAN.md 6.2); since q_b <= 0 its weights
-// are plain exp(q_b), which cannot overflow.
+// Gaussian mode is *not* normalized (PLAN.md 6.2): its weights already carry
+// the quadrature prefactor and cannot overflow (q_b <= 0, A_b = O(1)).
 struct PairNorm {
   double m;
   double denom;
@@ -114,7 +175,8 @@ struct PairNorm {
 
 template <typename TC>
 JZ_HD inline PairNorm pair_norm(double r, const TC* centers, int n_bins,
-                                double temperature, int32_t mode) {
+                                double temperature, double soft_alpha,
+                                int32_t mode) {
   const double alpha = 1.0 / (temperature * temperature);
   PairNorm out;
   out.softmax = (mode == kModeSoftmax);
@@ -134,10 +196,9 @@ JZ_HD inline PairNorm pair_norm(double r, const TC* centers, int n_bins,
   return out;
 }
 
-JZ_HD inline double bin_weight(double r, double center, double temperature,
-                               const PairNorm& n) {
-  const double alpha = 1.0 / (temperature * temperature);
-  const double q = logit(r, center, alpha);
+JZ_HD inline double bin_weight(double r, double center, double inv2sig2,
+                               double log_norm, const PairNorm& n) {
+  const double q = gaussian_logit(r, center, inv2sig2, log_norm);
   if (!n.softmax) return exp(q);
   return exp(q - n.m) / n.denom;
 }
@@ -154,7 +215,8 @@ JZ_HD inline double bin_weight(double r, double center, double temperature,
 // backward kernel as the smooth modes.
 template <typename T, typename TC>
 JZ_HD inline void pair_statistics(double r, const TC* centers, int n_bins,
-                                  double temperature, int32_t mode,
+                                  double temperature, double soft_alpha,
+                                  int32_t mode,
                                   const T* g, double* A, double* B,
                                   double* C, double* weight_sum,
                                   double* max_logit) {
@@ -167,12 +229,71 @@ JZ_HD inline void pair_statistics(double r, const TC* centers, int n_bins,
     if (max_logit != nullptr) *max_logit = 0.0;
     return;
   }
-  const double alpha = 1.0 / (temperature * temperature);
-  const PairNorm n = pair_norm(r, centers, n_bins, temperature, mode);
+  if (mode == kModeGaussian && r < static_cast<double>(centers[0])) {
+    // The width-scaled estimator is truncated to the requested binning range,
+    // exactly like cucount `soft_pad=0` and pyfcfc: a pair below the first edge
+    // is outside every bin, so it must not leak into bin 0.
+    *A = 0.0;
+    *B = 0.0;
+    *C = 0.0;
+    if (weight_sum != nullptr) *weight_sum = 0.0;
+    if (max_logit != nullptr) *max_logit = 0.0;
+    return;
+  }
+  const PairNorm n = pair_norm(r, centers, n_bins, temperature, soft_alpha, mode);
+  if (mode == kModeGaussian) {
+    const int k = hard_bin(r, centers, n_bins);
+    if (k < 0) {
+      *A = 0.0;
+      *B = 0.0;
+      *C = 0.0;
+      if (weight_sum != nullptr) *weight_sum = 0.0;
+      if (max_logit != nullptr) *max_logit = 0.0;
+      return;
+    }
+    // Start at the peak bin and expand outwards, stopping at the first tap
+    // below the absolute cutoff.  A fixed index half-width is wrong on
+    // geometric grids: sigma_b grows with the bin, so a far wide bin can
+    // still carry weight above the cutoff several bins away.
+    double a = 0.0, bb = 0.0, c = 0.0;
+    for (int b = k; b >= 0; --b) {
+      double center, inv2sig2, log_norm;
+      bin_geometry(mode, centers, b, temperature, soft_alpha,
+                   &center, &inv2sig2, &log_norm);
+      const double w = bin_weight(r, center, inv2sig2, log_norm, n);
+      if (w < kGaussianCutoff) break;
+      const double qp = gaussian_logit_deriv(r, center, inv2sig2);
+      const double gb = static_cast<double>(g[b]);
+      a += gb * w;
+      bb += w * qp;
+      c += gb * w * qp;
+    }
+    for (int b = k + 1; b < n_bins; ++b) {
+      double center, inv2sig2, log_norm;
+      bin_geometry(mode, centers, b, temperature, soft_alpha,
+                   &center, &inv2sig2, &log_norm);
+      const double w = bin_weight(r, center, inv2sig2, log_norm, n);
+      if (w < kGaussianCutoff) break;
+      const double qp = gaussian_logit_deriv(r, center, inv2sig2);
+      const double gb = static_cast<double>(g[b]);
+      a += gb * w;
+      bb += w * qp;
+      c += gb * w * qp;
+    }
+    *A = a;
+    *B = bb;
+    *C = c;
+    if (weight_sum != nullptr) *weight_sum = n.denom;
+    if (max_logit != nullptr) *max_logit = n.m;
+    return;
+  }
   double a = 0.0, bb = 0.0, c = 0.0;
   for (int b = 0; b < n_bins; ++b) {
-    const double w = bin_weight(r, centers[b], temperature, n);
-    const double qp = logit_deriv(r, centers[b], alpha);
+    double center, inv2sig2, log_norm;
+    bin_geometry(mode, centers, b, temperature, soft_alpha,
+                 &center, &inv2sig2, &log_norm);
+    const double w = bin_weight(r, center, inv2sig2, log_norm, n);
+    const double qp = gaussian_logit_deriv(r, center, inv2sig2);
     const double gb = static_cast<double>(g[b]);
     a += gb * w;
     bb += w * qp;
@@ -189,12 +310,41 @@ JZ_HD inline void pair_statistics(double r, const TC* centers, int n_bins,
 template <typename T, typename TC>
 JZ_HD inline void accumulate_pair_forward(double r, const TC* centers,
                                           int n_bins, double temperature,
+                                          double soft_alpha,
                                           int32_t mode, double pair_weight,
                                           double pair_scale, T* hist) {
-  const PairNorm n = pair_norm(r, centers, n_bins, temperature, mode);
+  if (mode == kModeGaussian && r < static_cast<double>(centers[0])) {
+    return;  // outside the requested binning range (see pair_statistics)
+  }
+  const PairNorm n = pair_norm(r, centers, n_bins, temperature, soft_alpha, mode);
   const double scale = pair_weight * pair_scale;
+  if (mode == kModeGaussian) {
+    const int k = hard_bin(r, centers, n_bins);
+    if (k < 0) return;
+    for (int b = k; b >= 0; --b) {
+      double center, inv2sig2, log_norm;
+      bin_geometry(mode, centers, b, temperature, soft_alpha,
+                   &center, &inv2sig2, &log_norm);
+      const double w = bin_weight(r, center, inv2sig2, log_norm, n);
+      if (w < kGaussianCutoff) break;
+      hist[b] += static_cast<T>(scale * w);
+    }
+    for (int b = k + 1; b < n_bins; ++b) {
+      double center, inv2sig2, log_norm;
+      bin_geometry(mode, centers, b, temperature, soft_alpha,
+                   &center, &inv2sig2, &log_norm);
+      const double w = bin_weight(r, center, inv2sig2, log_norm, n);
+      if (w < kGaussianCutoff) break;
+      hist[b] += static_cast<T>(scale * w);
+    }
+    return;
+  }
   for (int b = 0; b < n_bins; ++b) {
-    hist[b] += static_cast<T>(scale * bin_weight(r, centers[b], temperature, n));
+    double center, inv2sig2, log_norm;
+    bin_geometry(mode, centers, b, temperature, soft_alpha,
+                 &center, &inv2sig2, &log_norm);
+    hist[b] += static_cast<T>(scale * bin_weight(r, center, inv2sig2,
+                                                 log_norm, n));
   }
 }
 
@@ -202,14 +352,15 @@ JZ_HD inline void accumulate_pair_forward(double r, const TC* centers,
 template <typename T, typename TC>
 JZ_HD inline void accumulate_pair_backward(double r, const double d[3],
                                            const TC* centers, int n_bins,
-                                           double temperature, int32_t mode,
+                                           double temperature, double soft_alpha,
+                                           int32_t mode,
                                            double wq, double ws,
                                            double pair_scale,
                                            const T* g, T* gpos_q,
                                            T* gpos_s, T* gwq, T* gws) {
   double A = 0.0, B = 0.0, C = 0.0;
-  pair_statistics(r, centers, n_bins, temperature, mode, g, &A, &B, &C,
-                  nullptr, nullptr);
+  pair_statistics(r, centers, n_bins, temperature, soft_alpha, mode, g, &A, &B,
+                  &C, nullptr, nullptr);
   const double dL_dr = (mode == kModeSoftmax) ? (C - A * B) : C;
   // The pair weight a_ij = wq * ws (times pair_scale) multiplies every
   // derivative of the pair: dL/dr_pair = a_ij * dL/dr.

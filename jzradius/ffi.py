@@ -134,6 +134,7 @@ def build_params(
     pair_scale: float,
     max_leaf_size: int = 32,
     unique_cross: bool = False,
+    soft_alpha: float = 0.5,
 ) -> Dict[str, object]:
     """Build the attribute dictionary for the typed FFI calls.
 
@@ -153,6 +154,7 @@ def build_params(
         "r_max": float(r_max),
         "boxsize": float(boxsize),
         "temperature": float(temperature),
+        "soft_alpha": float(soft_alpha),
         "eps": float(eps),
         "r_safe": float(r_safe),
         "pair_scale": float(pair_scale),
@@ -168,6 +170,7 @@ def _attrs(params: Dict[str, object]) -> Dict[str, object]:
         "r_max": np.float64(params["r_max"]),
         "boxsize": np.float64(params["boxsize"]),
         "temperature": np.float64(params["temperature"]),
+        "soft_alpha": np.float64(params["soft_alpha"]),
         "eps": np.float64(params["eps"]),
         "r_safe": np.float64(params["r_safe"]),
         "pair_scale": np.float64(params["pair_scale"]),
@@ -235,8 +238,12 @@ def forward(
     if orig_s is None:
         orig_s = orig
     _check_inputs(qpos, spos, centers, work, wq, ws, orig, orig_s)
+    # Mode 1 = gaussian and 2 = hard both carry n_bins + 1 edges; only softmax
+    # (mode 0) carries centres.
     n_bins = (
-        centers.shape[0] - 1 if params["mode"] == 2 else centers.shape[0]
+        centers.shape[0] - 1
+        if params["mode"] in (1, 2)
+        else centers.shape[0]
     )
     result = jax.ffi.ffi_call(
         _TARGETS["forward"],

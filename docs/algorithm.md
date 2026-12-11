@@ -149,9 +149,32 @@ W_b    = exp(q_b - m) / sum_c exp(q_c - m)
 q'_b   = -2 alpha (r - c_b)
 ```
 
-Gaussian mode uses **unnormalized** `W_b = exp(q_b)` (PLAN §6.4). The
-max-shift is applied only in softmax mode, where it is needed for stability;
-for Gaussian `q_b <= 0`, so `exp(q_b)` cannot overflow.
+Gaussian mode (`mode="gaussian"`, `bin_edges` required) is the width-scaled
+quadrature estimator shared with pyfcfc and cucount. With
+`ds_b = edges[b+1] - edges[b]`, `sigma_b = soft_alpha * ds_b` (default
+`soft_alpha = 0.5`), `c_b = (edges[b] + edges[b+1]) / 2` and
+`A_b = ds_b / (sqrt(2 pi) sigma_b) = 1 / (sqrt(2 pi) soft_alpha)`:
+
+```
+q_b    = -(r - c_b)^2 / (2 sigma_b^2)
+W_b    = A_b exp(q_b)                 (unnormalized)
+q'_b   = -(r - c_b) / sigma_b^2
+```
+
+Because `sigma_b` scales with the bin width, `A_b` is constant across bins and
+the weight is a proper quadrature: each pair deposits ~1 total weight up to the
+truncation error, and a log grid keeps a constant *relative* resolution. The
+estimator is truncated to the requested binning range: pairs with
+`r < edges[0]` or `r >= edges[-1]` are dropped whole, matching cucount
+`soft_pad=0` and pyfcfc. `bin_edges` carries `n_bins + 1` values -- the same
+buffer hard mode uses -- and the kernel derives centres and widths from it; only
+the scalar `soft_alpha` crosses the FFI. Taps whose weight falls below
+`1e-13` (cucount's `soft_cutoff`) are dropped: the kernel starts at the bin
+containing `r` and expands outwards until a tap falls below the cutoff. A fixed
+index half-width would be wrong on a geometric grid, where `sigma_b` grows with
+the bin and a far wide bin can still exceed the cutoff. The max-shift is applied only in
+softmax mode; in Gaussian mode the prefactor is bounded and `q_b <= 0` on the
+retained window, so `exp(q_b)` cannot overflow.
 
 Hard mode (`mode="hard"`, `bin_edges` required) replaces the smooth weights by
 the half-open bin indicator `W_b(r) = 1[edges[b] <= r < edges[b+1]]`

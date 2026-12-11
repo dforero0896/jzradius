@@ -20,6 +20,25 @@ from .errors import RadiusConfigError
 
 _MODES = ("softmax", "gaussian")
 
+#: Absolute weight below which a gaussian tap is dropped (cucount/pyfcfc).
+GAUSSIAN_CUTOFF = 1e-13
+
+
+def gaussian_window_mask(r, edges, soft_alpha=0.5):
+    """Boolean mask of the taps at or above ``GAUSSIAN_CUTOFF``.
+
+    The kernel expands outwards from the peak bin and stops at the first tap
+    below the cutoff.  On the monotone grids used in practice (uniform and
+    geometric) the surviving set is exactly ``W_b >= cutoff``, which is what
+    this mask encodes; pairs below the first edge are excluded whole.
+    """
+    edges = jnp.asarray(edges)
+    r = jnp.asarray(r)
+    w = gaussian_weights(r, edges, soft_alpha)
+    keep = w >= GAUSSIAN_CUTOFF
+    in_range = jnp.logical_and(r >= edges[0], r < edges[-1])
+    return jnp.logical_and(keep, in_range[:, None])
+
 
 def dtype_name(dtype) -> str:
     """Return ``"float32"`` / ``"float64"`` for a JAX/NumPy dtype."""
@@ -84,17 +103,63 @@ def softmax_weights(r, centers, temperature):
     return e / jnp.sum(e, axis=-1, keepdims=True)
 
 
-def gaussian_weights(r, centers, temperature):
-    """Unnormalized Gaussian bin weights (PLAN.md 6.4)."""
-    return jnp.exp(logits(r, centers, temperature))
+def gaussian_geometry(edges, soft_alpha):
+    """Per-bin centre, inverse variance and log-prefactor of Gaussian mode.
+
+    Gaussian mode is the width-scaled estimator shared with pyfcfc/cucount:
+    ``sigma_b = soft_alpha * (edges[b+1] - edges[b])``, ``c_b`` the bin midpoint
+    and the quadrature prefactor
+    ``A_b = (edges[b+1] - edges[b]) / (sqrt(2 pi) sigma_b)``.  Because sigma
+    tracks the width, ``A_b = 1 / (sqrt(2 pi) soft_alpha)`` is the same for
+    every bin, so it enters as one additive constant in log space.
+    """
+    edges = jnp.asarray(edges)
+    lo, hi = edges[:-1], edges[1:]
+    ds = hi - lo
+    centers = 0.5 * (lo + hi)
+    inv2sig2 = 0.5 / (soft_alpha * soft_alpha * ds * ds)
+    log_norm = -0.5 * jnp.log(jnp.asarray(2.0 * np.pi, dtype=edges.dtype)) - jnp.log(
+        jnp.asarray(soft_alpha, dtype=edges.dtype)
+    )
+    return centers, inv2sig2, log_norm
 
 
-def soft_weights(r, centers, temperature, mode="softmax"):
-    """Dispatch on ``mode``; validates the mode string."""
+def gaussian_logits(r, edges, soft_alpha=0.5):
+    """``q_b(r) = -(r - c_b)^2 / (2 sigma_b^2)`` with ``sigma_b = alpha ds_b``."""
+    r = jnp.asarray(r)
+    centers, inv2sig2, _ = gaussian_geometry(edges, soft_alpha)
+    diff = r[..., None] - centers
+    return -inv2sig2 * diff * diff
+
+
+def gaussian_logits_derivative(r, edges, soft_alpha=0.5):
+    """``dq_b/dr = -(r - c_b) / sigma_b^2``."""
+    r = jnp.asarray(r)
+    centers, inv2sig2, _ = gaussian_geometry(edges, soft_alpha)
+    return -2.0 * inv2sig2 * (r[..., None] - centers)
+
+
+def gaussian_weights(r, edges, soft_alpha=0.5):
+    """Quadrature Gaussian weights ``A_b exp(-(r-c_b)^2/(2 sigma_b^2))``.
+
+    Unnormalised by design: the constant prefactor is what makes each pair
+    deposit ~1 total weight, and it is the reason a non-uniform grid keeps the
+    same estimator as the rivals instead of preferring narrow bins.
+    """
+    _, _, log_norm = gaussian_geometry(edges, soft_alpha)
+    return jnp.exp(log_norm + gaussian_logits(r, edges, soft_alpha))
+
+
+def soft_weights(r, edges_or_centers, temperature, mode="softmax", soft_alpha=0.5):
+    """Dispatch on ``mode``; validates the mode string.
+
+    ``softmax`` reads centres and a scalar temperature; ``gaussian`` reads the
+    edges and the width fraction ``soft_alpha`` (``temperature`` is unused).
+    """
     if mode == "softmax":
-        return softmax_weights(r, centers, temperature)
+        return softmax_weights(r, edges_or_centers, temperature)
     if mode == "gaussian":
-        return gaussian_weights(r, centers, temperature)
+        return gaussian_weights(r, edges_or_centers, soft_alpha)
     raise RadiusConfigError(f"mode must be one of {_MODES}, got {mode!r}")
 
 
@@ -118,21 +183,22 @@ def softmax_vjp_r(r, centers, temperature, cotangent):
     return c - a * b
 
 
-def gaussian_vjp_r(r, centers, temperature, cotangent):
+def gaussian_vjp_r(r, edges, cotangent, soft_alpha=0.5):
     """``dL/dr`` per pair for Gaussian mode (PLAN.md 6.6): ``sum g W q'``."""
-    w = gaussian_weights(r, centers, temperature)
-    qp = logits_derivative(r, centers, temperature)
+    w = gaussian_weights(r, edges, soft_alpha)
+    qp = gaussian_logits_derivative(r, edges, soft_alpha)
     return jnp.sum(jnp.asarray(cotangent) * w * qp, axis=-1)
 
 
 def histogram_vjp_r(
-    r, centers, temperature, cotangent, pair_weight=1.0, mode="softmax"
+    r, centers, temperature, cotangent, pair_weight=1.0, mode="softmax",
+    soft_alpha=0.5,
 ):
     """Full ``dH/dr`` for one pair, including ``a_ij`` (PLAN.md 6.6)."""
     if mode == "softmax":
         base = softmax_vjp_r(r, centers, temperature, cotangent)
     elif mode == "gaussian":
-        base = gaussian_vjp_r(r, centers, temperature, cotangent)
+        base = gaussian_vjp_r(r, centers, cotangent, soft_alpha)
     else:
         raise RadiusConfigError(f"mode must be one of {_MODES}, got {mode!r}")
     return pair_weight * base

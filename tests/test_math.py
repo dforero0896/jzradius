@@ -73,28 +73,60 @@ def test_histogram_vjp_scales_linearly_with_pair_weight():
 
 
 def test_gaussian_vjp_matches_autodiff():
-    centers = jnp.array([0.0, 2.0])
-    r0, temperature = 2.5, 0.5
+    edges = jnp.array([0.0, 1.0, 3.0])
+    r0, soft_alpha = 2.5, 0.4
     g = jnp.array([0.4, -1.3])
 
     def f(r):
-        return jnp.sum(g * gaussian_weights(r, centers, temperature))
+        return jnp.sum(g * gaussian_weights(r, edges, soft_alpha))
 
     expected = jax.grad(f)(r0)
-    got = histogram_vjp_r(r0, centers, temperature, g, mode="gaussian")
+    got = histogram_vjp_r(
+        r0, edges, 0.5, g, mode="gaussian", soft_alpha=soft_alpha
+    )
     np.testing.assert_allclose(float(expected), float(got), rtol=1e-12, atol=1e-12)
+
+
+def test_gaussian_weights_are_quadrature_normalised():
+    # The whole point of the width-scaled estimator: each pair deposits ~1
+    # total weight when the grid resolves the kernel (uniform, alpha=0.5).
+    # Truncation at +-2 sigma makes this a ~1% statement, not an identity.
+    edges = jnp.linspace(0.0, 0.2, 41)
+    r = jnp.array([0.055, 0.1, 0.135])
+    w = np.asarray(gaussian_weights(r, edges, 0.5))
+    np.testing.assert_allclose(w.sum(axis=-1), 1.0, rtol=2e-2)
+
+
+def test_gaussian_window_keeps_every_tap_above_the_cutoff():
+    from jzradius.math import (
+        GAUSSIAN_CUTOFF, gaussian_window_mask,
+    )
+
+    edges = jnp.geomspace(1e-3, 0.2, 33)
+    r = jnp.array([0.0021, 0.01, 0.07, 0.19])
+    full = gaussian_weights(r, edges, 0.5)
+    keep = gaussian_window_mask(r, edges, 0.5)
+    dropped = np.asarray(jnp.where(keep, 0.0, full)).sum(axis=-1)
+    # Every discarded tap is below the absolute cutoff, so the total dropped
+    # weight is at most n_bins * cutoff (and in practice far smaller).
+    assert np.all(dropped <= edges.size * GAUSSIAN_CUTOFF)
+    np.testing.assert_allclose(
+        np.asarray(jnp.where(keep, full, 0.0)).sum(axis=-1),
+        np.asarray(full).sum(axis=-1), rtol=1e-10,
+    )
 
 
 def test_single_bin_softmax_has_zero_gradient_but_gaussian_does_not():
     centers = jnp.array([2.0])
     temperature = 0.5
+    edges = jnp.array([1.5, 2.5])
     g = jnp.array([1.0])
 
     def f_softmax(r):
         return jnp.sum(g * softmax_weights(r, centers, temperature))
 
     def f_gaussian(r):
-        return jnp.sum(g * gaussian_weights(r, centers, temperature))
+        return jnp.sum(g * gaussian_weights(r, edges, 0.5))
 
     assert abs(float(jax.grad(f_softmax)(2.3))) < 1e-14
     assert abs(float(jax.grad(f_gaussian)(2.3))) > 1e-3

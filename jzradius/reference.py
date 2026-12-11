@@ -9,10 +9,11 @@ from __future__ import annotations
 import jax.numpy as jnp
 import numpy as np
 
-from .config import default_r_max, validate_bin_centers
+from .config import default_r_max, validate_bin_centers, validate_bin_edges
 from .errors import RadiusConfigError
 from .math import (
     dtype_name,
+    gaussian_window_mask,
     periodic_delta,
     periodic_distance,
     soft_weights,
@@ -113,6 +114,7 @@ def reference_histogram(
     self_query=False,
     pair_convention="unique",
     mode="softmax",
+    soft_alpha=0.5,
 ):
     """Brute-force histogram ``H_b`` (PLAN.md 6.5 / 8.1).
 
@@ -120,12 +122,21 @@ def reference_histogram(
     ``pair_convention="unique"`` enumerates unordered pairs once; the
     ``"directed_half"`` variant enumerates both directions and multiplies by
     1/2 *inside* the differentiable graph (PLAN.md 6.5).
+
+    In ``mode="gaussian"`` the ``bin_centers`` argument is read as *edges*
+    (``n_bins + 1`` values), because that mode derives a per-bin width
+    ``sigma_b = soft_alpha * ds_b``, matching pyfcfc/cucount.
     """
     pos_q = _as_positions(pos_query, "pos_query")
     pos_s = _as_positions(pos_source, "pos_source")
-    centers = jnp.asarray(validate_bin_centers(bin_centers), dtype=pos_q.dtype)
-    if r_max is None:
-        r_max = default_r_max(centers, temperature)
+    if mode == "gaussian":
+        centers = jnp.asarray(validate_bin_edges(bin_centers), dtype=pos_q.dtype)
+        if r_max is None:
+            r_max = float(np.asarray(centers[-1]))
+    else:
+        centers = jnp.asarray(validate_bin_centers(bin_centers), dtype=pos_q.dtype)
+        if r_max is None:
+            r_max = default_r_max(centers, temperature)
     r_max = float(r_max)
     if not (0.0 < r_max < float(boxsize) / 2.0):
         raise RadiusConfigError(
@@ -154,7 +165,12 @@ def reference_histogram(
         self_query=self_query,
         pair_convention=pair_convention,
     )
-    w = soft_weights(r, centers, temperature, mode=mode)
+    w = soft_weights(r, centers, temperature, mode=mode, soft_alpha=soft_alpha)
+    if mode == "gaussian":
+        # Match the kernel: the quadrature estimator is truncated to
+        # [edges[0], edges[-1]] and to the taps that survive the cutoff
+        # (cucount soft_pad=0 / soft_cutoff semantics).
+        w = jnp.where(gaussian_window_mask(r, centers, soft_alpha), w, 0.0)
     a = pair_weights(weights_query, weights_source, i, j, pos_q.dtype)
     hist = jnp.sum(a[:, None] * w, axis=0)
     if self_query and pair_convention == "directed_half":

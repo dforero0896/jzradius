@@ -4,7 +4,8 @@ Runs the same AbacusSummit LRG clustering catalogue through both engines on a
 periodic 2000 Mpc/h box, for
 
 * log-spaced bins from 0.5 to 40 Mpc/h, and
-* the linear grid ``np.arange(0.01, 150, 1)``,
+* the linear grid ``np.arange(0.01, 150, 1)`` for the hard count, with the
+  soft case capped at 40 Mpc/h (cubic pair growth with r_max),
 
 times each forward pass, and plots the natural-estimator 2pcf
 ``xi = DD/RR - 1`` (analytic periodic RR) in the two requested panels.
@@ -77,48 +78,62 @@ def _sync() -> None:
     jax.block_until_ready(jnp.zeros(1, dtype=jnp.float32))
 
 
-def _median_run(fn: Callable[[], object], repeats: int) -> Dict[str, float]:
+def _median_run(fn: Callable[[], object], repeats: int):
     for _ in range(2):
         jax.block_until_ready(fn())
     _sync()
     samples: List[float] = []
+    out = None
     for _ in range(repeats):
         t0 = time.perf_counter()
         out = fn()
         jax.block_until_ready(out)
         _sync()
         samples.append(time.perf_counter() - t0)
-    return {
+    stats = {
         "median": statistics.median(samples),
         "min": min(samples),
         "max": max(samples),
     }
+    return stats, out
 
 
-def _median_cpu(fn: Callable[[], object], repeats: int) -> Dict[str, float]:
-    fn()
+def _median_cpu(fn: Callable[[], object], repeats: int):
+    out = fn()
     samples: List[float] = []
     for _ in range(repeats):
         t0 = time.perf_counter()
-        fn()
+        out = fn()
         samples.append(time.perf_counter() - t0)
-    return {
+    stats = {
         "median": statistics.median(samples),
         "min": min(samples),
         "max": max(samples),
     }
+    return stats, out
 
 
 def _pyfcfc_forward(pos: np.ndarray, edges: np.ndarray, *, soft: bool = False,
-                    sigma: float | None = None) -> np.ndarray:
+                    soft_alpha: float = 0.5) -> np.ndarray:
     from pyfcfc.boxes import py_compute_cf
 
     w = np.ones(len(pos), dtype=np.float64)
     kwargs = {}
     if soft:
-        # Same request as bench_vs_pyfcfc.py: Gaussian soft histogram with
-        # sigma = temperature / sqrt(2) and soft_pad=0 so the pair sets match.
-        kwargs = dict(soft_hist=True, soft_sigma=sigma, soft_pad=0.0)
+        # pyfcfc's soft histogram is softmax-normalised, so it is a *timing*
+        # rival only: its counts cannot match the quadrature estimator that
+        # jzradius and cucount now share.  The width rule is still matched
+        # (half a local bin): on a log grid ds_b is proportional to s, which
+        # pyfcfc expresses as its scale-free kernel sigma(s) = f * s.
+        edges = np.asarray(edges, dtype=np.float64)
+        ds = np.diff(edges)
+        if np.allclose(ds, ds[0]):
+            kwargs = dict(soft_hist=True, soft_sigma=float(soft_alpha * ds[0]),
+                          soft_pad=0.0)
+        else:
+            f = float(soft_alpha) * (edges[1] / edges[0] - 1.0)
+            kwargs = dict(soft_hist=True, soft_sigma=f, soft_sigma_log=True,
+                          soft_pad=0.0)
     res = py_compute_cf(
         [pos], [w], edges, None, 1,
         label=["A"], bin=0, pair=["AA"], box=BOX, verbose=False, **kwargs,
@@ -126,49 +141,39 @@ def _pyfcfc_forward(pos: np.ndarray, edges: np.ndarray, *, soft: bool = False,
     return np.asarray(res["pairs"]["AA"]) * np.asarray(res["normalization"]["AA"])
 
 
-def _soft_centers(edges: np.ndarray) -> np.ndarray:
-    """Bin centres as cucount derives them from the edges (arithmetic midpoints).
-
-    jzradius takes explicit centres, cucount's soft kernel derives them from the
-    bin edges; using the same convention is what makes the two count arrays
-    comparable. Geometric midpoints would be the natural choice for log bins,
-    but they would not be the same histogram.
-    """
-    edges = np.asarray(edges, dtype=np.float64)
-    return 0.5 * (edges[:-1] + edges[1:])
-
-
-def run_adjoint(pos: np.ndarray, *, edges: np.ndarray, temperature: float,
+def run_adjoint(pos: np.ndarray, *, edges: np.ndarray, soft_alpha: float,
                 repeats: int, leaf_size: int,
                 max_work_items: int) -> Dict[str, object]:
     """Forward+backward on a soft histogram: jzradius vs cucount's analytic vjp.
 
     A hard count is piecewise constant in the pair separation, so its coordinate
     gradient is identically zero -- an adjoint benchmark has to use soft weights.
-    Both codes get the same centres, sigma and loss ``sum(h^2)``; cucount counts
-    ordered pairs, so its histogram is halved before the loss to compare the same
-    quantity (and therefore the same gradient).
+    Both codes get the same width-scaled quadrature kernel
+    (``sigma_b = soft_alpha * ds_b``, ``soft_norm="gaussian"``) and loss
+    ``sum(h^2)``; cucount counts ordered pairs, so its histogram is halved
+    before the loss to compare the same quantity (and therefore the same
+    gradient).
     """
     import cucount.jax.soft as ccsoft
 
     p = jnp.asarray(pos)
     edges = np.asarray(edges, dtype=np.float64)
     r_max = float(edges[-1])
-    centers = _soft_centers(edges)
-    sigma = float(temperature) / np.sqrt(2.0)
     battrs = BinAttrs(s=edges)
     mattrs = MeshAttrs(p, p, boxsize=BOX, battrs=battrs, periodic=True)
 
     def jz_soft(q):
         return radius_softmax_histogram(
-            q, bin_centers=centers, temperature=temperature, boxsize=BOX,
-            r_max=r_max, leaf_size=leaf_size, max_work_items=max_work_items,
+            q, bin_edges=edges, mode="gaussian", soft_alpha=soft_alpha,
+            boxsize=BOX, r_max=r_max, leaf_size=leaf_size,
+            max_work_items=max_work_items,
         )
 
     def cc_soft(q):
         return ccsoft.count2_soft(
-            Particles(q), Particles(q), battrs=battrs, soft_sigma=sigma,
-            soft_norm="softmax", soft_accum="float64", mattrs=mattrs,
+            Particles(q), Particles(q), battrs=battrs, soft_sigma=None,
+            soft_norm="gaussian", soft_pad=0.0, soft_accum="float64",
+            mattrs=mattrs,
         )["weight"]
 
     def jz_loss(q):
@@ -180,16 +185,17 @@ def run_adjoint(pos: np.ndarray, *, edges: np.ndarray, temperature: float,
     jz_vg = jax.jit(jax.value_and_grad(jz_loss))
     cc_vg = jax.jit(jax.value_and_grad(cc_loss))
 
-    jz_t = _median_run(lambda: jz_vg(p), repeats)
-    cc_t = _median_run(lambda: cc_vg(p), repeats)
+    jz_t, jz_out = _median_run(lambda: jz_vg(p), repeats)
+    cc_t, cc_out = _median_run(lambda: cc_vg(p), repeats)
 
-    # Histograms come from the forward functions, not from value_and_grad: that
-    # returns the scalar loss, and comparing losses as if they were counts is a
-    # trap this script already fell into once.
+    # The timed value_and_grad output already carries the gradient; recomputing
+    # it with jax.grad would double the most expensive step of the benchmark.
+    g_jz = np.asarray(jz_out[1], dtype=np.float64)
+    g_cc = np.asarray(cc_out[1], dtype=np.float64)
+    # Histograms still need a forward call: value_and_grad returns the scalar
+    # loss only, and comparing losses as if they were counts is a known trap.
     h_jz = np.asarray(jz_soft(p), dtype=np.float64)
     h_cc = np.asarray(0.5 * cc_soft(p), dtype=np.float64)
-    g_jz = np.asarray(jax.grad(jz_loss)(p), dtype=np.float64)
-    g_cc = np.asarray(jax.grad(cc_loss)(p), dtype=np.float64)
     jax.block_until_ready((g_jz, g_cc))
     if not (np.all(np.isfinite(g_jz)) and np.all(np.isfinite(g_cc))):
         raise RuntimeError("adjoint produced non-finite gradients")
@@ -197,8 +203,7 @@ def run_adjoint(pos: np.ndarray, *, edges: np.ndarray, temperature: float,
     corr = float(np.corrcoef(g_jz.ravel(), g_cc.ravel())[0, 1])
 
     return {
-        "temperature": float(temperature),
-        "sigma": sigma,
+        "soft_alpha": float(soft_alpha),
         "jzradius_fwd_bwd_s": jz_t,
         "cucount_fwd_bwd_s": cc_t,
         "speedup_adjoint_cc_over_jz": cc_t["median"] / jz_t["median"],
@@ -222,14 +227,16 @@ def _rel(a: np.ndarray, b: np.ndarray) -> float:
 
 def run_case(pos: np.ndarray, edges: np.ndarray, *, repeats: int,
              leaf_size: int, max_work_items: int, jz_jit: bool,
-             mode: str = "hard", temperature: float | None = None,
+             mode: str = "hard", soft_alpha: float = 0.5,
              adjoint: bool = False) -> Dict[str, object]:
     """One (binning mode, bin grid) comparison.
 
     ``mode="hard"`` is the pair-count comparison of the headline table;
-    ``mode="soft"`` replaces the step kernel with jzradius's softmax over bins
-    (``temperature``) and cucount's ``count2_soft`` with the equivalent normal-
-    isation, which is the only setting in which an adjoint exists. The two modes
+    ``mode="soft"`` replaces the step kernel with the width-scaled quadrature
+    Gaussian (``sigma_b = soft_alpha * ds_b``), matching cucount's
+    ``soft_norm="gaussian"`` and pyfcfc's width rule, and is the only setting in
+    which an adjoint exists.  pyfcfc only implements the legacy softmax
+    normalisation, so its soft counts are timed but not compared.  The two modes
     are recorded as separate cases on purpose: a soft count is not a pair count,
     so the numbers must not be mixed.
     """
@@ -238,13 +245,6 @@ def run_case(pos: np.ndarray, edges: np.ndarray, *, repeats: int,
     edges = np.asarray(edges, dtype=np.float64)
     r_max = float(edges[-1])
     soft = mode == "soft"
-    centers = _soft_centers(edges) if soft else None
-    if soft and temperature is None:
-        # Scale the kernel to the grid: half the median shell width keeps the
-        # soft weights from collapsing onto one bin (nearly hard) or smearing
-        # across the whole range.
-        temperature = 0.5 * float(np.median(np.diff(edges)))
-    sigma = (float(temperature) / np.sqrt(2.0)) if soft else None
 
     battrs = BinAttrs(s=edges)
     mattrs = MeshAttrs(p, p, boxsize=BOX, battrs=battrs, periodic=True)
@@ -252,8 +252,8 @@ def run_case(pos: np.ndarray, edges: np.ndarray, *, repeats: int,
     if soft:
         def jz_forward(q):
             return radius_softmax_histogram(
-                q, bin_centers=centers, temperature=temperature, boxsize=BOX,
-                r_max=r_max, leaf_size=leaf_size,
+                q, bin_edges=edges, mode="gaussian", soft_alpha=soft_alpha,
+                boxsize=BOX, r_max=r_max, leaf_size=leaf_size,
                 max_work_items=max_work_items,
             )
 
@@ -261,8 +261,9 @@ def run_case(pos: np.ndarray, edges: np.ndarray, *, repeats: int,
             import cucount.jax.soft as ccsoft
 
             return ccsoft.count2_soft(
-                Particles(q), Particles(q), battrs=battrs, soft_sigma=sigma,
-                soft_norm="softmax", soft_accum="float64", mattrs=mattrs,
+                Particles(q), Particles(q), battrs=battrs, soft_sigma=None,
+                soft_norm="gaussian", soft_pad=0.0, soft_accum="float64",
+                mattrs=mattrs,
             )["weight"]
     else:
         def jz_forward(q):
@@ -279,17 +280,16 @@ def run_case(pos: np.ndarray, edges: np.ndarray, *, repeats: int,
     jz_fn = jax.jit(jz_forward) if jz_jit else jz_forward
     cc_jit = jax.jit(cc_forward)
 
-    jz_t = _median_run(lambda: jz_fn(p), repeats)
-    cc_t = _median_run(lambda: cc_jit(p), repeats)
-    py_t = _median_cpu(
-        lambda: _pyfcfc_forward(pos, edges, soft=soft, sigma=sigma), repeats
+    jz_t, jz_out = _median_run(lambda: jz_fn(p), repeats)
+    cc_t, cc_out = _median_run(lambda: cc_jit(p), repeats)
+    py_t, py_out = _median_cpu(
+        lambda: _pyfcfc_forward(pos, edges, soft=soft, soft_alpha=soft_alpha),
+        repeats,
     )
 
-    ours = np.asarray(jz_fn(p))
-    jax.block_until_ready(ours)
-    theirs = np.asarray(cc_jit(p))
-    jax.block_until_ready(theirs)
-    py = _pyfcfc_forward(pos, edges, soft=soft, sigma=sigma)
+    ours = np.asarray(jz_out)
+    theirs = np.asarray(cc_out)
+    py = np.asarray(py_out)
 
     if not np.all(np.isfinite(ours)):
         raise RuntimeError(
@@ -315,17 +315,20 @@ def run_case(pos: np.ndarray, edges: np.ndarray, *, repeats: int,
         "speedup_cc_over_jz": cc_t["median"] / jz_t["median"],
         "speedup_py_over_jz": py_t["median"] / jz_t["median"],
         "count_max_rel_diff": _rel(2.0 * ours, theirs),
-        "count_max_rel_diff_pyfcfc": _rel(2.0 * ours, py),
+        # pyfcfc's soft histogram is softmax-normalised, so a quadrature
+        # comparison would be meaningless; it is a timing rival only.
+        "count_max_rel_diff_pyfcfc": (
+            None if soft else _rel(2.0 * ours, py)
+        ),
         "dd_jzradius": ours.tolist(),
         "dd_cucount_unique": (0.5 * theirs).tolist(),
         "dd_pyfcfc_unique": (0.5 * py).tolist(),
     }
     if soft:
-        case["temperature"] = float(temperature)
-        case["sigma"] = sigma
+        case["soft_alpha"] = float(soft_alpha)
         if adjoint:
             case["adjoint"] = run_adjoint(
-                pos, edges=edges, temperature=float(temperature),
+                pos, edges=edges, soft_alpha=float(soft_alpha),
                 repeats=repeats, leaf_size=leaf_size,
                 max_work_items=max_work_items,
             )
@@ -432,13 +435,25 @@ def main() -> None:
                     help="hard = pair counts (no adjoint exists: the coordinate "
                          "gradient is zero), soft = differentiable weights; "
                          "each mode is stored as its own case")
-    ap.add_argument("--temperature", type=float, default=None,
-                    help="soft-mode kernel width in Mpc/h; default is half the "
-                         "median shell width of each grid")
+    ap.add_argument("--soft-alpha", type=float, default=0.5,
+                    help="soft-mode width fraction: sigma_b = alpha * ds_b "
+                         "(pyfcfc/cucount default 0.5)")
     ap.add_argument("--adjoint", action=argparse.BooleanOptionalAction,
                     default=True,
                     help="time the forward+backward pass of each soft case "
                          "(default; --no-adjoint skips it)")
+    ap.add_argument("--linear-soft-rmax", type=float, default=40.0,
+                    help="soft mode is only run to this r_max on the linear "
+                         "grid (default 40 Mpc/h): the pair count in a 1 Mpc "
+                         "binning grows as r_max^3, and beyond ~40 the soft "
+                         "forward+adjoint is dominated by the CPU rivals")
+    ap.add_argument("--grid", choices=("both", "log", "linear"),
+                    default="both",
+                    help="run one grid only (useful to split the expensive "
+                         "linear soft+adjoint case into its own job)")
+    ap.add_argument("--append", action="store_true",
+                    help="merge the cases of this run into an existing --out "
+                         "artifact instead of replacing it")
     ap.add_argument("--out", default="benchmarks/real_catalog_2pcf.json")
     ap.add_argument("--fig", default="figures/real_catalog_2pcf")
     ap.add_argument("--plot-only", action="store_true",
@@ -481,27 +496,26 @@ def main() -> None:
 
     cases: List[Dict[str, object]] = []
     modes = ["hard", "soft"] if args.mode == "both" else [args.mode]
-    if "soft" in modes:
-        print(
-            "soft cases run on the uniform (linear) grid only: with unequal bin "
-            "widths cucount/pyfcfc weight each bin by its width (quadrature), "
-            "while jzradius applies a categorical softmax; the two are different "
-            "estimators, so a parity or gradient comparison would be meaningless",
-            flush=True,
-        )
-    for kind, edges, leaf, cap, jz_jit in (
+    grids = (
         ("log", log_edges, args.leaf_size, args.max_work_items, True),
         ("linear", lin_edges, args.linear_leaf_size,
          args.linear_max_work_items, True),
-    ):
+    )
+    if args.grid != "both":
+        grids = tuple(g for g in grids if g[0] == args.grid)
+    for kind, edges, leaf, cap, jz_jit in grids:
         for mode in modes:
-            if mode == "soft" and not np.allclose(np.diff(edges), np.diff(edges)[0]):
-                continue
             ts = time.time()
+            # 1 Mpc/h bins to 149 Mpc/h are fine for a hard count but make the
+            # soft forward+adjoint ~10x more expensive per call (cubic pair
+            # growth), so the soft linear case stops at 40 Mpc/h.
+            case_edges = edges
+            if kind == "linear" and mode == "soft":
+                case_edges = np.arange(0.01, args.linear_soft_rmax + 1.0, 1.0)
             case = run_case(
-                pos, edges, repeats=args.repeats, leaf_size=leaf,
+                pos, case_edges, repeats=args.repeats, leaf_size=leaf,
                 max_work_items=cap, jz_jit=jz_jit, mode=mode,
-                temperature=args.temperature,
+                soft_alpha=args.soft_alpha,
                 adjoint=args.adjoint and mode == "soft",
             )
             case["kind"] = kind
@@ -516,8 +530,9 @@ def main() -> None:
                 f"cc={case['cucount_forward_s']['median']:.3f}s  "
                 f"py={case['pyfcfc_forward_s']['median']:.3f}s  "
                 f"cc/jz={case['speedup_cc_over_jz']:.2f}x  "
-                f"parity={case['count_max_rel_diff']:.1e}/"
-                f"{case['count_max_rel_diff_pyfcfc']:.1e}  "
+                f"parity_cc={case['count_max_rel_diff']:.1e}  "
+                f"parity_py="
+                f"{(case['count_max_rel_diff_pyfcfc'] or float('nan')):.1e}  "
                 f"mesh={case['meshsize']}"
             )
             if "adjoint" in case:
@@ -531,6 +546,20 @@ def main() -> None:
                     f"corr={adj['grad_correlation']:.4f}"
                 )
             print(line + f"  ({time.time()-ts:.1f}s)", flush=True)
+
+    if args.append and os.path.exists(args.out):
+        with open(args.out) as fh:
+            old = json.load(fh)
+        new_keys = {(c["kind"], c["kind_mode"]) for c in cases}
+        kept = [c for c in old.get("cases", [])
+                if (c["kind"], c.get("kind_mode", "hard")) not in new_keys]
+        order = {"log": 0, "linear": 1}
+        mode_order = {"hard": 0, "soft": 1}
+        cases = sorted(
+            kept + cases,
+            key=lambda c: (order.get(c["kind"], 9),
+                           mode_order.get(c.get("kind_mode", "hard"), 9)),
+        )
 
     payload = {
         "catalog": args.catalog,
@@ -546,10 +575,14 @@ def main() -> None:
         "convention": (
             "hard and soft cases are separate. hard: pair counts, cucount two "
             "copies (ordered) vs jzradius unique, xi = DD/RR - 1 with analytic "
-            "periodic RR, unit weights. soft: same centres and sigma for both "
-            "codes, loss sum(h^2); the adjoint block records forward+backward "
+            "periodic RR, unit weights. soft: width-scaled quadrature Gaussian "
+            "(sigma_b = soft_alpha * ds_b, soft_norm='gaussian', no padding) in "
+            "both codes, loss sum(h^2); the adjoint block records forward+backward "
             "for jzradius and cucount's analytic vjp, and a gradient "
-            "rel-difference. pyfcfc has no adjoint in this script."
+            "rel-difference. Soft linear edges stop at 40 Mpc/h (the hard linear "
+            "grid keeps 149) because the soft cost grows cubically with r_max. "
+            "pyfcfc's soft histogram is softmax-normalised, so it is timed but "
+            "excluded from soft parity, and it has no adjoint in this script."
         ),
         "cases": cases,
     }

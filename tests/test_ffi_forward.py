@@ -43,14 +43,19 @@ def _ref_hist(pos, centers, *, boxsize, r_max, temperature, self_query, wq, ws, 
 def test_public_forward_matches_reference(ffi_cpu, distribution, boxsize, mode, dtype):
     n, leaf, seed = 64, 8, 7
     pos = distribution(n, boxsize, seed, dtype=dtype)
-    centers = np.linspace(0.05 * boxsize, 0.3 * boxsize, 6)
+    if mode == "gaussian":
+        bins = np.linspace(0.05 * boxsize, 0.3 * boxsize, 7)  # edges
+        bin_kwargs = {"bin_edges": bins}
+    else:
+        bins = np.linspace(0.05 * boxsize, 0.3 * boxsize, 6)  # centres
+        bin_kwargs = {"bin_centers": bins}
     r_max, temperature = 0.3 * boxsize, 0.05 * boxsize
     wq = jnp.asarray(np.random.default_rng(3).uniform(0.5, 1.5, n), dtype=dtype)
     from jzradius.histogram import radius_softmax_histogram
 
     got = radius_softmax_histogram(
         pos,
-        bin_centers=centers,
+        **bin_kwargs,
         boxsize=boxsize,
         r_max=r_max,
         temperature=temperature,
@@ -61,7 +66,7 @@ def test_public_forward_matches_reference(ffi_cpu, distribution, boxsize, mode, 
         mode=mode,
     )
     ref = _ref_hist(
-        pos, centers, boxsize=boxsize, r_max=r_max, temperature=temperature,
+        pos, bins, boxsize=boxsize, r_max=r_max, temperature=temperature,
         self_query=True, wq=wq, ws=wq, mode=mode,
     )
     tol = 1e-5 if dtype == jnp.float32 else 1e-9

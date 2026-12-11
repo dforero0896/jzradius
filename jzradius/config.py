@@ -26,6 +26,7 @@ class RadiusHistogramConfig:
     boxsize: float
     r_max: float | None = None
     temperature: float = 0.05
+    soft_alpha: float = 0.5
     mode: str = "softmax"
     self_query: bool = False
     pair_convention: str = "unique"
@@ -61,8 +62,14 @@ def validate_config(cfg: RadiusHistogramConfig) -> None:
     if cfg.max_queue_growth_factor < 1:
         raise RadiusConfigError("max_queue_growth_factor must be >= 1")
     validate_temperature(cfg.temperature)
+    validate_soft_alpha(cfg.soft_alpha)
     if cfg.r_max is not None:
         validate_r_max(cfg.r_max, cfg.boxsize)
+
+
+def validate_soft_alpha(soft_alpha: float) -> None:
+    """Gaussian mode's width fraction ``sigma_b / ds_b`` (pyfcfc default 0.5)."""
+    _require_positive_finite("soft_alpha", soft_alpha)
 
 
 def validate_temperature(temperature: float) -> None:
