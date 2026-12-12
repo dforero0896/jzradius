@@ -47,7 +47,12 @@ from .math import (
     softmax_vjp_r,
     softmax_weights,
 )
-from .reference import reference_histogram, reference_pair_set, reference_pairs
+from .reference import (
+    reference_histogram,
+    reference_multipoles,
+    reference_pair_set,
+    reference_pairs,
+)
 from . import types
 from .traversal import TraversalResult, TraversalStats, traverse_tree_pairs
 from .tree_adapter import (
@@ -94,6 +99,7 @@ __all__ = [
     "r_safe",
     "reference",
     "reference_histogram",
+    "reference_multipoles",
     "reference_pair_set",
     "reference_pairs",
     "soft_weights",

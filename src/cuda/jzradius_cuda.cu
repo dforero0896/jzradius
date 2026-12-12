@@ -38,7 +38,8 @@ inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
                             double boxsize, double temperature,
                             double soft_alpha, double eps,
                             double r_safe, double pair_scale,
-                            int32_t max_leaf_size) {
+                            int32_t max_leaf_size, int32_t n_ells,
+                            int32_t ell_max, int32_t los) {
   Params p;
   p.n_q = n_q;
   p.n_s = n_s;
@@ -55,6 +56,9 @@ inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
   p.r_safe = r_safe;
   p.pair_scale = pair_scale;
   p.max_leaf_size = max_leaf_size;
+  p.n_ells = n_ells;
+  p.ell_max = ell_max;
+  p.los = los;
   return p;
 }
 
@@ -200,8 +204,9 @@ __device__ __forceinline__ void forward_pairs(
     const T* __restrict__ spos, const C* __restrict__ centers,
     const T* __restrict__ wq, const T* __restrict__ ws,
     const int32_t* __restrict__ orig, const int32_t* __restrict__ orig_s,
-    const SharedLeaf& sh, double* sh_hist, int s_count, bool use_shared,
-    const Params& p, double inv_box, double r_max2) {
+    const int32_t* __restrict__ ells, const SharedLeaf& sh, double* sh_hist,
+    int s_count, bool use_shared, const Params& p, double inv_box,
+    double r_max2) {
   for (int64_t i = item.q0 + threadIdx.x; i < item.q1; i += blockDim.x) {
     const T* qi = qpos + 3 * i;
     const double a_i = static_cast<double>(wq[i]);
@@ -257,17 +262,25 @@ __device__ __forceinline__ void forward_pairs(
         continue;
       }
 
-      // Orient unordered pairs by *input* index (PLAN.md 6.5 / D010).
-      double wq_sel = a_i;
-      double ws_sel = use_shared ? sh.ws[t] : static_cast<double>(ws[j]);
-      if (p.self_query && p.unique_pairs && orig_i > orig_j) {
-        wq_sel = use_shared ? sh.wq[t] : static_cast<double>(wq[j]);
-        ws_sel = static_cast<double>(ws[i]);
-      }
+      // Weight orientation is irrelevant here: both weights multiply the pair
+      // factor, and the multipole contribution is symmetrised below.
+      const double wq_sel = a_i;
+      const double ws_sel = use_shared ? sh.ws[t] : static_cast<double>(ws[j]);
       const double a = wq_sel * ws_sel;
       if (p.mode == jzradius::kModeHard) {
-        const int b = jzradius::hard_bin(dist, centers, p.n_bins);
-        if (b >= 0) atomicAdd(&sh_hist[b], a * p.pair_scale);
+        if (p.ell_max == 0 && p.n_ells <= 1) {
+          const int b = jzradius::hard_bin(dist, centers, p.n_bins);
+          if (b >= 0) atomicAdd(&sh_hist[b], a * p.pair_scale);
+        } else {
+          double qv[3] = {static_cast<double>(qi[0]),
+                          static_cast<double>(qi[1]),
+                          static_cast<double>(qi[2])};
+          double sv[3] = {sx, sy, sz};
+          jzradius::accumulate_pair_forward_multi<T>(
+              dist, d, qv, sv, centers, p.n_bins, p.los, ells, p.n_ells,
+              p.ell_max, a, p.pair_scale, sh_hist,
+              p.self_query && p.unique_pairs);
+        }
         continue;
       }
       const jzradius::PairNorm norm = jzradius::pair_norm(
@@ -317,7 +330,8 @@ __global__ void forward_kernel_bins(const T* __restrict__ qpos,
                                     const T* __restrict__ wq,
                                     const T* __restrict__ ws,
                                     const int32_t* __restrict__ orig,
-                                    const int32_t* __restrict__ orig_s, Params p,
+                                    const int32_t* __restrict__ orig_s,
+                                    const int32_t* __restrict__ ells, Params p,
                                     T* __restrict__ hist) {
   const WorkItem item = work[blockIdx.x];
   // Sentinel rows pad the interaction list to the static capacity; the
@@ -400,7 +414,18 @@ __global__ void forward_kernel_bins(const T* __restrict__ qpos,
       sh.spos[3 * t + 2] += shift[2];
     }
   }
-  for (int b = threadIdx.x; b < p.n_bins; b += blockDim.x) {
+  // A local line of sight (firstpoint/endpoint/midpoint) is measured from the
+  // *stored* positions, so the folded leaf above cannot be used: the image
+  // shift would rotate the source away from cucount's convention.
+  if (p.n_ells > 1 || p.ell_max > 0) {
+    if (p.los == jzradius::kLosFirstPoint ||
+        p.los == jzradius::kLosEndpoint ||
+        p.los == jzradius::kLosMidpoint) {
+      uniform = false;
+    }
+  }
+  const int n_cells = p.n_bins * p.n_ells;
+  for (int b = threadIdx.x; b < n_cells; b += blockDim.x) {
     sh_hist[b] = 0.0;
   }
   __syncthreads();
@@ -409,15 +434,15 @@ __global__ void forward_kernel_bins(const T* __restrict__ qpos,
   const double r_max2 = p.r_max * p.r_max;
   if (uniform) {
     forward_pairs<T, C, true>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                              sh, sh_hist, s_count, use_shared, p, inv_box,
-                              r_max2);
+                              ells, sh, sh_hist, s_count, use_shared, p,
+                              inv_box, r_max2);
   } else {
     forward_pairs<T, C, false>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                               sh, sh_hist, s_count, use_shared, p, inv_box,
-                               r_max2);
+                               ells, sh, sh_hist, s_count, use_shared, p,
+                               inv_box, r_max2);
   }
   __syncthreads();
-  for (int b = threadIdx.x; b < p.n_bins; b += blockDim.x) {
+  for (int b = threadIdx.x; b < n_cells; b += blockDim.x) {
     if (sh_hist[b] != 0.0) atomicAdd(&hist[b], static_cast<T>(sh_hist[b]));
   }
 }
@@ -433,8 +458,9 @@ __device__ __forceinline__ void backward_pairs(
     const T* __restrict__ spos, const C* __restrict__ centers,
     const T* __restrict__ wq, const T* __restrict__ ws,
     const int32_t* __restrict__ orig, const int32_t* __restrict__ orig_s,
-    const SharedLeaf& sh, int s_count, bool use_shared, const Params& p,
-    double inv_box, double r_max2, T* __restrict__ gpos_q,
+    const int32_t* __restrict__ ells, const SharedLeaf& sh, int s_count,
+    bool use_shared, const Params& p, double inv_box,
+    double r_max2, T* __restrict__ gpos_q,
     T* __restrict__ gpos_s, T* __restrict__ gwq, T* __restrict__ gws) {
   for (int64_t i = item.q0 + threadIdx.x; i < item.q1; i += blockDim.x) {
     const T* qi = qpos + 3 * i;
@@ -476,9 +502,6 @@ __device__ __forceinline__ void backward_pairs(
       if (dist < p.r_safe) continue;
 
       double A = 0.0, B = 0.0, C = 0.0;
-      jzradius::pair_statistics<double>(dist, centers, p.n_bins, p.temperature,
-                                        p.soft_alpha, p.mode, sh.g, &A, &B, &C,
-                                        nullptr, nullptr);
       double wq_sel = wq_i;
       double ws_sel = use_shared ? sh.ws[t] : static_cast<double>(ws[j]);
       int64_t wi = i, wj = j;
@@ -491,6 +514,23 @@ __device__ __forceinline__ void backward_pairs(
         // Roles are now (query = j, source = i); flip d to stay q_wi - s_wj.
         for (int k = 0; k < 3; ++k) d[k] = -d[k];
       }
+      if (p.mode == jzradius::kModeHard &&
+          (p.ell_max > 0 || p.n_ells > 1)) {
+        double qv[3], sv[3];
+        for (int k = 0; k < 3; ++k) {
+          qv[k] = static_cast<double>(qpos[3 * wi + k]);
+          sv[k] = static_cast<double>(spos[3 * wj + k]);
+        }
+        jzradius::accumulate_pair_backward_multi<T>(
+            dist, d, qv, sv, centers, p.n_bins, p.los,
+            ells, p.n_ells, p.ell_max, wq_sel, ws_sel, p.pair_scale, sh.g,
+            gpos_q + 3 * wi, gpos_s + 3 * wj, gwq + wi, gws + wj,
+            p.self_query && p.unique_pairs);
+        continue;
+      }
+      jzradius::pair_statistics<double>(dist, centers, p.n_bins, p.temperature,
+                                        p.soft_alpha, p.mode, sh.g, &A, &B, &C,
+                                        nullptr, nullptr);
       const double dL_dr =
           (p.mode == jzradius::kModeSoftmax) ? (C - A * B) : C;
       const double s = p.pair_scale * wq_sel * ws_sel * dL_dr / dist;
@@ -514,6 +554,7 @@ __global__ void backward_kernel(const T* __restrict__ qpos,
                                 const T* __restrict__ ws,
                                 const int32_t* __restrict__ orig,
                                 const int32_t* __restrict__ orig_s,
+                                const int32_t* __restrict__ ells,
                                 const T* __restrict__ g, Params p,
                                 T* __restrict__ gpos_q,
                                 T* __restrict__ gpos_s,
@@ -586,7 +627,15 @@ __global__ void backward_kernel(const T* __restrict__ qpos,
       sh.spos[3 * t + 2] += shift[2];
     }
   }
-  for (int b = threadIdx.x; b < p.n_bins; b += blockDim.x) {
+  if (p.n_ells > 1 || p.ell_max > 0) {
+    if (p.los == jzradius::kLosFirstPoint ||
+        p.los == jzradius::kLosEndpoint ||
+        p.los == jzradius::kLosMidpoint) {
+      uniform = false;
+    }
+  }
+  const int n_cells = p.n_bins * p.n_ells;
+  for (int b = threadIdx.x; b < n_cells; b += blockDim.x) {
     sh.g[b] = static_cast<double>(g[b]);
   }
   __syncthreads();
@@ -595,12 +644,12 @@ __global__ void backward_kernel(const T* __restrict__ qpos,
   const double r_max2 = p.r_max * p.r_max;
   if (uniform) {
     backward_pairs<T, C, true>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                              sh, s_count, use_shared, p, inv_box, r_max2,
-                              gpos_q, gpos_s, gwq, gws);
+                              ells, sh, s_count, use_shared, p, inv_box,
+                              r_max2, gpos_q, gpos_s, gwq, gws);
   } else {
     backward_pairs<T, C, false>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                               sh, s_count, use_shared, p, inv_box, r_max2,
-                               gpos_q, gpos_s, gwq, gws);
+                               ells, sh, s_count, use_shared, p, inv_box,
+                               r_max2, gpos_q, gpos_s, gwq, gws);
   }
 }
 
@@ -678,13 +727,14 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                               ffi::AnyBuffer spos, ffi::AnyBuffer centers,
                               ffi::AnyBuffer work, ffi::AnyBuffer wq,
                               ffi::AnyBuffer ws, ffi::AnyBuffer orig,
-                              ffi::AnyBuffer orig_s,
+                              ffi::AnyBuffer orig_s, ffi::AnyBuffer ells,
                               int32_t self_query,
                               int32_t unique_pairs, int32_t mode, double r_max,
                               double boxsize, double temperature,
                               double soft_alpha, double eps,
                               double r_safe, double pair_scale,
-                              int32_t max_leaf_size,
+                              int32_t max_leaf_size, int32_t n_ells,
+                              int32_t ell_max, int32_t los,
                               ffi::Result<ffi::AnyBuffer> hist) {
   const int32_t n_bins =
       (mode == jzradius::kModeHard || mode == jzradius::kModeGaussian)
@@ -694,25 +744,28 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
       mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
-      max_leaf_size);
+      max_leaf_size, n_ells, ell_max, los);
   if (max_leaf_size <= 0 ||
       !check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
       orig_s.element_count() != p.n_s ||
       orig_s.element_type() != ffi::DataType::S32 ||
-      hist->element_count() != p.n_bins) {
+      ells.element_count() != p.n_ells ||
+      ells.element_type() != ffi::DataType::S32 ||
+      hist->element_count() != static_cast<int64_t>(p.n_bins) * p.n_ells) {
     return ffi::Error::InvalidArgument("jzradius: forward buffer mismatch");
   }
   const size_t scalar = (qpos.element_type() == ffi::DataType::F64)
                             ? sizeof(double)
                             : sizeof(float);
-  cudaMemsetAsync(hist->untyped_data(), 0, p.n_bins * scalar, stream);
+  const int32_t n_cells = p.n_bins * p.n_ells;
+  cudaMemsetAsync(hist->untyped_data(), 0, n_cells * scalar, stream);
   if (p.n_work == 0) return ffi::Error::Success();
   const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
   const int threads = 128;
   const dim3 grid(p.n_work);
-  const size_t smem = shared_bytes(p.max_leaf_size, p.n_bins);
+  const size_t smem = shared_bytes(p.max_leaf_size, n_cells);
   if (qpos.element_type() == ffi::DataType::F64) {
     if (!configure_shared_memory(forward_kernel_bins<double, double>, smem)) {
       return ffi::Error::Internal("jzradius: forward shared-memory limit");
@@ -725,7 +778,8 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
         static_cast<const double*>(wq.untyped_data()),
         static_cast<const double*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
-        static_cast<const int32_t*>(orig_s.untyped_data()), p, h);
+        static_cast<const int32_t*>(orig_s.untyped_data()),
+        static_cast<const int32_t*>(ells.untyped_data()), p, h);
   } else {
     if (!configure_shared_memory(forward_kernel_bins<float, float>, smem)) {
       return ffi::Error::Internal("jzradius: forward shared-memory limit");
@@ -738,7 +792,8 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
         static_cast<const float*>(wq.untyped_data()),
         static_cast<const float*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
-        static_cast<const int32_t*>(orig_s.untyped_data()), p, h);
+        static_cast<const int32_t*>(orig_s.untyped_data()),
+        static_cast<const int32_t*>(ells.untyped_data()), p, h);
   }
   return ffi::Error::Success();
 }
@@ -755,6 +810,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // ws
         .Arg<ffi::AnyBuffer>()  // orig (query sorted -> original index)
         .Arg<ffi::AnyBuffer>()  // orig_s (source sorted -> original index)
+        .Arg<ffi::AnyBuffer>()  // ells (int32[n_ells])
         .Attr<int32_t>("self_query")
         .Attr<int32_t>("unique_pairs")
         .Attr<int32_t>("mode")
@@ -766,6 +822,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("r_safe")
         .Attr<double>("pair_scale")
         .Attr<int32_t>("max_leaf_size")
+        .Attr<int32_t>("n_ells")
+        .Attr<int32_t>("ell_max")
+        .Attr<int32_t>("los")
         .Ret<ffi::AnyBuffer>(),
     {xla::ffi::Traits::kCmdBufferCompatible});
 
@@ -774,13 +833,14 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                                ffi::AnyBuffer spos, ffi::AnyBuffer centers,
                                ffi::AnyBuffer work, ffi::AnyBuffer wq,
                                ffi::AnyBuffer ws, ffi::AnyBuffer orig,
-                               ffi::AnyBuffer orig_s,
+                               ffi::AnyBuffer orig_s, ffi::AnyBuffer ells,
                                ffi::AnyBuffer g,
                                int32_t self_query, int32_t unique_pairs,
                                int32_t mode, double r_max, double boxsize,
                                double temperature, double soft_alpha,
                                double eps, double r_safe, double pair_scale,
-                               int32_t max_leaf_size,
+                               int32_t max_leaf_size, int32_t n_ells,
+                               int32_t ell_max, int32_t los,
                                ffi::Result<ffi::AnyBuffer> gpos_q,
                                ffi::Result<ffi::AnyBuffer> gpos_s,
                                ffi::Result<ffi::AnyBuffer> gwq,
@@ -796,17 +856,18 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
       mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
-      max_leaf_size);
+      max_leaf_size, n_ells, ell_max, los);
   if (max_leaf_size <= 0 ||
       !check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
       orig_s.element_count() != p.n_s ||
       orig_s.element_type() != ffi::DataType::S32 ||
-      g.element_count() != p.n_bins) {
+      ells.element_count() != p.n_ells ||
+      ells.element_type() != ffi::DataType::S32 ||
+      g.element_count() != static_cast<int64_t>(p.n_bins) * p.n_ells) {
     return ffi::Error::InvalidArgument("jzradius: backward buffer mismatch");
   }
-  if (p.n_work == 0) return ffi::Error::Success();
   const size_t scalar = (qpos.element_type() == ffi::DataType::F64)
                             ? sizeof(double)
                             : sizeof(float);
@@ -818,7 +879,8 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
   const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
   const int threads = 128;
   const dim3 grid(p.n_work);
-  const size_t smem = shared_bytes(p.max_leaf_size, p.n_bins);
+  const int32_t n_cells = p.n_bins * p.n_ells;
+  const size_t smem = shared_bytes(p.max_leaf_size, n_cells);
   if (qpos.element_type() == ffi::DataType::F64) {
     if (!configure_shared_memory(backward_kernel<double, double>, smem)) {
       return ffi::Error::Internal("jzradius: backward shared-memory limit");
@@ -831,6 +893,7 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
         static_cast<const double*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
         static_cast<const int32_t*>(orig_s.untyped_data()),
+        static_cast<const int32_t*>(ells.untyped_data()),
         static_cast<const double*>(g.untyped_data()), p,
         static_cast<double*>(gpos_q->untyped_data()),
         static_cast<double*>(gpos_s->untyped_data()),
@@ -848,6 +911,7 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
         static_cast<const float*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
         static_cast<const int32_t*>(orig_s.untyped_data()),
+        static_cast<const int32_t*>(ells.untyped_data()),
         static_cast<const float*>(g.untyped_data()), p,
         static_cast<float*>(gpos_q->untyped_data()),
         static_cast<float*>(gpos_s->untyped_data()),
@@ -869,6 +933,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // ws
         .Arg<ffi::AnyBuffer>()  // orig (query sorted -> original index)
         .Arg<ffi::AnyBuffer>()  // orig_s (source sorted -> original index)
+        .Arg<ffi::AnyBuffer>()  // ells (int32[n_ells])
         .Arg<ffi::AnyBuffer>()  // g
         .Attr<int32_t>("self_query")
         .Attr<int32_t>("unique_pairs")
@@ -881,6 +946,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("r_safe")
         .Attr<double>("pair_scale")
         .Attr<int32_t>("max_leaf_size")
+        .Attr<int32_t>("n_ells")
+        .Attr<int32_t>("ell_max")
+        .Attr<int32_t>("los")
         .Ret<ffi::AnyBuffer>()  // gpos_q
         .Ret<ffi::AnyBuffer>()  // gpos_s
         .Ret<ffi::AnyBuffer>()  // gwq

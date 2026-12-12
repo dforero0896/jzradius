@@ -66,6 +66,26 @@ cucount's `soft_norm='softmax'`, and the mu profile is renormalised in both
 soft modes.  Do not drop it: it is the only soft estimator pyfcfc can oracle
 (§3.2).
 
+**Self-correlation convention (orientations).**  jzradius counts each
+unordered self-pair once, while cucount's autocorrelation sums both ordered
+orientations.  For `l > 0` a single orientation is *not* enough to double into
+the oracle when the LOS depends on the endpoints: `P_l(mu_ij)` and
+`P_l(mu_ji)` differ for `firstpoint`/`endpoint` (and odd `l` cancels for the
+global axes/midpoint).  The kernel therefore stores the **symmetrised** pair
+contribution
+
+```
+H[b, l] = sum_{i<j} a_ij * (2l+1) * 0.5 * [P_l(mu_ij) + P_l(mu_ji)]
+```
+
+so that `2 * H` equals cucount's ordered sum for every LOS, including odd
+`l`.  For `l = 0` the two orientations both give 1, so the stored value is
+exactly the unique-pair count and remains bit-identical to today's counts.
+Cross-correlations (`self_query=False`) enumerate every `(query, source)`
+ordered pair in both packages and are not symmetrised.  The backward pass
+averages the two orientation gradients with the same `0.5`, routing each
+particle's cotangent to the role it plays in that orientation.
+
 **Angular binning (theta).**  Positions are **unit vectors** (directions on the
 sky); no box and no periodic image.  cucount's convention:
 
@@ -145,6 +165,16 @@ Two independent implementations anchor the work; neither is optional, and a
 disagreement between them is itself a finding to resolve before touching the
 kernel.
 
+**Brute force is never an oracle.**  No `O(N^2)` NumPy reference (including
+`jzradius/reference.py`) is accepted as validation for any anisotropic or
+multipole path: it is too slow to run on the catalogues that matter and it
+shares this package's own reading of the conventions, so it cannot catch a
+shared misconception.  Every acceptance number below comes from cucount,
+pyfcfc, or both.  Where neither implementation serves a binning/estimator
+combination, the path is explicitly left *unoracled* and labelled as such
+rather than "checked against brute force"; finite-difference gradients check
+the adjoint of the code that is there, not the forward definition.
+
 ### 3.1 cucount (primary)
 
 `cucount` is the specification this feature is matching, so it is the primary
@@ -166,8 +196,9 @@ numeric oracle for **both hard and soft** multipoles:
 **cucount soft is s(+pole) only.**  `cucount.soft` rejects `theta`, `rp` and
 `pi` explicitly ("softens the 's' axis and, optionally, a 'pole' axis"), so
 there is **no cucount numeric oracle for soft theta / soft rp / soft pi**.
-Those soft paths are checked against brute force, against pyfcfc's softmax
-kernel where it applies (§3.2), and against finite-difference gradients.
+Those soft paths are therefore *unoracled* in the acceptance sense; only the
+pyfcfc softmax kernel where it applies (§3.2) and finite-difference gradients
+are available.  They must not be reported as "validated against brute force".
 
 Acceptance: hard counts exact (the isotropic cases were bit-identical) for
 multipoles, theta and `(rp, pi)`; soft Gaussian multipole counts `~1e-13`
@@ -223,14 +254,14 @@ than a shared bug.  What it can and cannot validate must be stated up front:
   counts unchanged.
   This is a *hard-count* oracle only: `soft_hist=True` smooths the **chord**
   axis, not the angle, so it is not the same estimator as jzradius's soft
-  theta (width-scaled in `dtheta`).  Soft theta is checked against brute force
-  and finite differences.
+  theta (width-scaled in `dtheta`).  Soft theta has no oracle and is left
+  unoracled (only finite-difference gradients).
 * **Soft `s_perp` / soft `pi`.**  `soft_hist=True` softens the `s` (or
   `s_perp`) axis, `soft_pi=True` softens `pi`, and both can be combined.
   That is the softmax kernel, i.e. jzradius `mode="softmax"`, and gives an
   independent oracle for soft `(s_perp, pi)`; the quadrature-Gaussian mode
-  has no cucount counterpart (cucount soft is s(+pole) only) and is checked
-  against brute force.
+  has no cucount counterpart (cucount soft is s(+pole) only) and is left
+  unoracled.
 * **Pair ordering.**  pyfcfc reports auto pairs twice (ordered), the same
   convention as cucount, so its counts are compared directly with jzradius's
   autocorrelation counts (which are doubled in `jzradius.types`, or doubled
@@ -485,8 +516,8 @@ sizes matter: cap the taps and fall back to hard binning on an axis explicitly
 rather than silently truncating.  For `theta`, the kernel is the same Gaussian
 in degrees (`sigma = soft_alpha * dtheta`), truncated to the theta range, with
 the chord window for traversal.  There is no cucount oracle for any of these
-(cucount soft is s(+pole) only): validate against brute force (and pyfcfc for
-the softmax `(rp, pi)` case).
+(cucount soft is s(+pole) only): these paths are unoracled, with only pyfcfc's
+softmax `(rp, pi)` kernel where its estimator matches.
 `M[0] == 1` means the monopole slot is numerically today's soft count (up to
 round-off in the renormalisation — assert `<= 1e-14` in tests, or special-case
 `ill==0` to write the plain `scale * W_s` if bit-identity is required).
@@ -547,27 +578,22 @@ flush.  For `n_ells == 1` the layout is identical to today.
 
 ## 6. Reference, traversal and tests
 
-* `jzradius/reference.py`: brute-force `O(N^2)` oracle gains `ells`, `los`,
-  `binning`, and a second edges array; reuse `periodic_delta`, compute `mu`,
-  `theta`, `rp`, `pi` in NumPy, and return `(n_bins,)`, `(n_bins1, n_bins2)`
-  or `(n_bins, n_ells)` with the same squeeze rules as the kernel.  This is
-  the primary CPU check, and for theta/soft-projection the only numeric oracle
-  besides cucount (hard).
+* `jzradius/reference.py`: the `O(N^2)` implementation is kept only as a
+  development aid for shapes/conventions; it is **not** a validation oracle
+  (§3).  It is not run in the test suite and no acceptance claim rests on it.
 * `jzradius/traversal.py` host mirror: same, for the eager CPU path
   (`theta` uses chord distances for the pair search, then bins the angle).
 * `jzradius/types.py`: pole support as in §4; the self-pair term in cucount's
   zero mask is `(2l+1)P_l(0)` — jzradius excludes diagonals, so no correction
   is needed, but verify against cucount on a grid including `s = 0` so the
   difference is explicit.
-* Tests:
+* Tests (all numeric comparisons against cucount and/or pyfcfc only):
   - `ells=(0,)` hard and soft equal today's output (tight, ideally bitwise);
-  - hard/soft `(n_bins, n_ells)` vs the NumPy oracle, several LOS, log and
-    linear grids, weights;
-  - gradient `jax.grad` vs central finite differences for every LOS, ells
-    `(0,2)`, `(0,2,4)`; include a pair near `mu=±1`;
   - cucount parity: hard exact, soft `~1e-13`, on random catalogues and the
     LRG catalogue; both auto and cross; `jzradius.types` `Count2Poles` values,
-    norms and attrs;
+    norms and attrs; every LOS; log and linear grids; weights;
+  - gradient `jax.grad` vs central finite differences for every LOS, ells
+    `(0,2)`, `(0,2,4)`; include a pair near `mu=±1`;
   - pyfcfc parity: hard even multipoles via its `(ns, nmu)` pair counts and
     the `fac * P_ell` projection — `pyfcfc.boxes` for periodic cubic with
     `los='z'`, `pyfcfc.sky` for `periodic=False` with `los='midpoint'`;
@@ -577,17 +603,16 @@ flush.  For `n_ells == 1` the layout is identical to today.
     (per-axis minimum image), and non-periodic/sky against `pyfcfc.sky`
     (no wrap, local midpoint LOS); the cubic periodic path must stay
     bit-identical to today;
-  - `theta`: hard counts vs cucount's angular mesh, vs
-    `pyfcfc.compute_wtheta` (chord reduction, `pair=['DD']`), and vs the NumPy
-    oracle on unit-sphere catalogues (uniform and clustered), log/linear
+  - `theta`: hard counts vs cucount's angular mesh and vs
+    `pyfcfc.compute_wtheta` (chord reduction, `pair=['DD']`), log/linear
     degree bins, weights; gradient vs finite differences including pairs near
     `theta=0` and `theta=pi`; a non-unit-vector catalogue must raise;
   - `(rp, pi)`: hard counts vs cucount (signed `pi`, cubic and anisotropic
     boxes, every LOS) and vs `pyfcfc.boxes`/`pyfcfc.sky` (periodic z / sky
     midpoint, `|pi|` folded and sign bins summed); gradient vs finite
-    differences for every LOS, including `rp=0` and `mu=+/-1`; soft `rp` and
-    soft `pi` (one axis and both) vs the NumPy oracle, and vs pyfcfc's
-    `soft_hist`/`soft_pi` softmax kernel where the axes match;
+    differences for every LOS, including `rp=0` and `mu=+/-1`; soft `rp`/`pi`
+    vs pyfcfc's `soft_hist`/`soft_pi` softmax kernel where the axes match,
+    otherwise unoracled;
   - input validation (`ells` order/range, unknown `los`, unknown `binning`,
     `bin_edges2` with `"s"`, non-unit vectors for `"theta"`), float32 vs
     float64.
@@ -625,13 +650,13 @@ and theta (via `compute_wtheta`); publish the table in `docs/benchmarks.md`.  A 
 
 | # | deliverable | files | estimate |
 |---|---|---|---|
-| M1 | API, config, FFI attrs, ells buffer, output shapes, `ell=0` fast path, NumPy oracle, validation, geometry (`boxsize` 3-vector + `periodic` flag) | `histogram.py`, `ffi.py`, `config.py`, `reference.py`, `traversal.py`, `cpu_path.py`, `src/*` | 3-4 d |
+| M1 | API, config, FFI attrs, ells buffer, output shapes, `ell=0` fast path, cucount/pyfcfc oracle harness, validation, geometry (`boxsize` 3-vector + `periodic` flag) | `histogram.py`, `ffi.py`, `config.py`, `traversal.py`, `cpu_path.py`, `src/*` | 3-4 d |
 | M2 | hard forward + backward (geometry, Legendre, dmu), CPU parity vs oracle and cucount | `jzradius_kernels.cuh`, `jzradius_cuda.cu`, `jzradius_cpu.cpp` | 2-3 d |
 | M3 | soft forward + backward (mu grid/profile, renormalisation, dM/dmu), adjoint tests | same | 3-4 d |
 | M4 | `jzradius.types` poles, the cucount/pyfcfc oracle comparison script, docs, benchmark table, D-note for any deliberate differences | `types.py`, `scripts/compare_anisotropic_oracles.py`, `docs/*`, `benchmarks/*` | 3 d |
 | M5 | two-axis binning machinery (`binning`, second edges buffer, output shapes), `theta` hard forward + backward, angular traversal/chord window, oracle + FD tests | `histogram.py`, `ffi.py`, `config.py`, `reference.py`, `traversal.py`, `src/*`, `types.py` | 3-4 d |
 | M6 | `(rp, pi)` hard forward + backward, signed `pi`, LOS/jacobian, cucount + pyfcfc tests | same | 3 d |
-| M7 | soft `theta` and soft `rp`/`pi` (width-scaled Gaussian and softmax), tap caps, brute-force and pyfcfc-softmax tests, benchmarks | same | 4 d |
+| M7 | soft `theta` and soft `rp`/`pi` (width-scaled Gaussian and softmax), tap caps, pyfcfc-softmax tests where applicable (otherwise unoracled), benchmarks | same | 4 d |
 
 Total ~3.5 weeks of focused work; M1+M2 give usable hard multipoles and
 M5+M6 the hard `theta`/`(s_perp, pi)` counts, which cover the standard

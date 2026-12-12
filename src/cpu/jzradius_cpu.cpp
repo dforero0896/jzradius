@@ -26,7 +26,8 @@ inline jzradius::Params decode_params(
     int64_t n_q, int64_t n_s, int32_t n_bins, int32_t n_work, int32_t self_query,
     int32_t unique_pairs, int32_t mode, double r_max, double boxsize,
     double temperature, double soft_alpha, double eps, double r_safe,
-    double pair_scale) {
+    double pair_scale, int32_t n_ells = 1, int32_t ell_max = 0,
+    int32_t los = jzradius::kLosZ) {
   jzradius::Params p;
   p.n_q = n_q;
   p.n_s = n_s;
@@ -43,6 +44,9 @@ inline jzradius::Params decode_params(
   p.r_safe = r_safe;
   p.pair_scale = pair_scale;
   p.max_leaf_size = 0;  // CPU mirror uses global memory only
+  p.n_ells = n_ells;
+  p.ell_max = ell_max;
+  p.los = los;
   return p;
 }
 
@@ -135,6 +139,7 @@ template <typename T, typename C>
 void forward_cpu(const T* qpos, const T* spos, const C* centers,
                  const WorkItem* work, const T* wq, const T* ws,
                  const int32_t* orig, const int32_t* orig_s,
+                 const int32_t* ells,
                  const jzradius::Params& p, T* hist,
                  int64_t n_pairs_expected) {
   (void)n_pairs_expected;
@@ -166,15 +171,40 @@ void forward_cpu(const T* qpos, const T* spos, const C* centers,
         // from the tree order.  Without this, asymmetric weights
         // (wq != ws) would depend on the tree permutation (D010).
         double wq_sel = wq_i, ws_sel = static_cast<double>(ws[j]);
+        bool swap = false;
         if (p.self_query && p.unique_pairs && orig != nullptr &&
             orig[i] > orig[j]) {
           wq_sel = static_cast<double>(wq[j]);
           ws_sel = static_cast<double>(ws[i]);
+          swap = true;
         }
         const double a = wq_sel * ws_sel;
         if (p.mode == jzradius::kModeHard) {
-          const int b = jzradius::hard_bin(r, centers, p.n_bins);
-          if (b >= 0) hist[b] += static_cast<T>(a * p.pair_scale);
+          if (p.ell_max == 0 && p.n_ells <= 1) {
+            const int b = jzradius::hard_bin(r, centers, p.n_bins);
+            if (b >= 0) hist[b] += static_cast<T>(a * p.pair_scale);
+          } else {
+            // Orient the pair like the reference: query = smaller input index.
+            double dd[3] = {d[0], d[1], d[2]};
+            double qv[3] = {static_cast<double>(qi[0]),
+                            static_cast<double>(qi[1]),
+                            static_cast<double>(qi[2])};
+            double sv[3] = {static_cast<double>(spos[3 * j + 0]),
+                            static_cast<double>(spos[3 * j + 1]),
+                            static_cast<double>(spos[3 * j + 2])};
+            if (swap) {
+              for (int c = 0; c < 3; ++c) {
+                dd[c] = -dd[c];
+                const double tmp = qv[c];
+                qv[c] = sv[c];
+                sv[c] = tmp;
+              }
+            }
+            jzradius::accumulate_pair_forward_multi<T>(
+                r, dd, qv, sv, centers, p.n_bins, p.los, ells, p.n_ells,
+                p.ell_max, a, p.pair_scale, hist,
+                p.self_query && p.unique_pairs);
+          }
           continue;
         }
         jzradius::accumulate_pair_forward(r, centers, p.n_bins, p.temperature,
@@ -188,7 +218,8 @@ void forward_cpu(const T* qpos, const T* spos, const C* centers,
 template <typename T, typename C>
 void backward_cpu(const T* qpos, const T* spos, const C* centers,
                   const WorkItem* work, const T* wq, const T* ws,
-                  const int32_t* orig, const int32_t* orig_s, const T* g,
+                  const int32_t* orig, const int32_t* orig_s,
+                  const int32_t* ells, const T* g,
                   const jzradius::Params& p,
                   T* gpos_q, T* gpos_s, T* gwq, T* gws) {
   for (int32_t w = 0; w < p.n_work; ++w) {
@@ -223,10 +254,24 @@ void backward_cpu(const T* qpos, const T* spos, const C* centers,
           // d = q_i - s_j must be flipped to stay q_wi - s_wj.
           for (int k = 0; k < 3; ++k) d[k] = -d[k];
         }
-        jzradius::accumulate_pair_backward(
-            r, d, centers, p.n_bins, p.temperature, p.soft_alpha, p.mode,
-            wq_sel, ws_sel, p.pair_scale, g, gpos_q + 3 * wi,
-            gpos_s + 3 * wj, gwq + wi, gws + wj);
+        if (p.mode == jzradius::kModeHard &&
+            (p.ell_max > 0 || p.n_ells > 1)) {
+          double qv[3], sv[3];
+          for (int c = 0; c < 3; ++c) {
+            qv[c] = static_cast<double>(qpos[3 * wi + c]);
+            sv[c] = static_cast<double>(spos[3 * wj + c]);
+          }
+          jzradius::accumulate_pair_backward_multi<T>(
+              r, d, qv, sv, centers, p.n_bins, p.los,
+              ells, p.n_ells, p.ell_max, wq_sel, ws_sel, p.pair_scale, g,
+              gpos_q + 3 * wi, gpos_s + 3 * wj, gwq + wi, gws + wj,
+              p.self_query && p.unique_pairs);
+        } else {
+          jzradius::accumulate_pair_backward(
+              r, d, centers, p.n_bins, p.temperature, p.soft_alpha, p.mode,
+              wq_sel, ws_sel, p.pair_scale, g, gpos_q + 3 * wi,
+              gpos_s + 3 * wj, gwq + wi, gws + wj);
+        }
       }
     }
   }
@@ -263,11 +308,13 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
                              ffi::AnyBuffer centers, ffi::AnyBuffer work,
                              ffi::AnyBuffer wq, ffi::AnyBuffer ws,
                              ffi::AnyBuffer orig, ffi::AnyBuffer orig_s,
-                             int32_t self_query, int32_t unique_pairs,
+                             ffi::AnyBuffer ells, int32_t self_query,
+                             int32_t unique_pairs,
                              int32_t mode, double r_max, double boxsize,
                              double temperature, double soft_alpha, double eps,
                              double r_safe, double pair_scale,
-                             int32_t max_leaf_size,
+                             int32_t max_leaf_size, int32_t n_ells,
+                             int32_t ell_max, int32_t los,
                              ffi::Result<ffi::AnyBuffer> hist) {
   (void)max_leaf_size;  // the CPU mirror uses global memory only
   const int32_t n_bins =
@@ -277,21 +324,26 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
   const jzradius::Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale);
+      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
+      n_ells, ell_max, los);
   if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
       orig_s.element_count() != p.n_s ||
       orig_s.element_type() != ffi::DataType::S32 ||
-      hist->element_count() != p.n_bins) {
+      ells.element_count() != p.n_ells ||
+      ells.element_type() != ffi::DataType::S32 ||
+      hist->element_count() !=
+          static_cast<int64_t>(p.n_bins) * p.n_ells) {
     return ffi::Error::InvalidArgument("jzradius: forward buffer mismatch");
   }
   const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
   // Output buffers are not guaranteed to be zero-initialised by XLA.
   std::memset(hist->untyped_data(), 0,
-              p.n_bins * (qpos.element_type() == ffi::DataType::F64
-                              ? sizeof(double)
-                              : sizeof(float)));
+              static_cast<size_t>(p.n_bins) * p.n_ells *
+                  (qpos.element_type() == ffi::DataType::F64
+                       ? sizeof(double)
+                       : sizeof(float)));
   if (qpos.element_type() == ffi::DataType::F64) {
     forward_cpu<double, double>(
         static_cast<const double*>(qpos.untyped_data()),
@@ -300,7 +352,8 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
         static_cast<const double*>(wq.untyped_data()),
         static_cast<const double*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
-        static_cast<const int32_t*>(orig_s.untyped_data()), p,
+        static_cast<const int32_t*>(orig_s.untyped_data()),
+        static_cast<const int32_t*>(ells.untyped_data()), p,
         static_cast<double*>(hist->untyped_data()), 0);
   } else {
     forward_cpu<float, float>(
@@ -310,7 +363,8 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
         static_cast<const float*>(wq.untyped_data()),
         static_cast<const float*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
-        static_cast<const int32_t*>(orig_s.untyped_data()), p,
+        static_cast<const int32_t*>(orig_s.untyped_data()),
+        static_cast<const int32_t*>(ells.untyped_data()), p,
         static_cast<float*>(hist->untyped_data()), 0);
   }
   return ffi::Error::Success();
@@ -327,6 +381,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // ws
         .Arg<ffi::AnyBuffer>()  // orig (query sorted -> original index)
         .Arg<ffi::AnyBuffer>()  // orig_s (source sorted -> original index)
+        .Arg<ffi::AnyBuffer>()  // ells (int32[n_ells])
         .Attr<int32_t>("self_query")
         .Attr<int32_t>("unique_pairs")
         .Attr<int32_t>("mode")
@@ -338,18 +393,23 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("r_safe")
         .Attr<double>("pair_scale")
         .Attr<int32_t>("max_leaf_size")
+        .Attr<int32_t>("n_ells")
+        .Attr<int32_t>("ell_max")
+        .Attr<int32_t>("los")
         .Ret<ffi::AnyBuffer>());
 
 static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
                               ffi::AnyBuffer centers, ffi::AnyBuffer work,
                               ffi::AnyBuffer wq, ffi::AnyBuffer ws,
                               ffi::AnyBuffer orig, ffi::AnyBuffer orig_s,
-                              ffi::AnyBuffer g, int32_t self_query,
+                              ffi::AnyBuffer ells, ffi::AnyBuffer g,
+                              int32_t self_query,
                               int32_t unique_pairs, int32_t mode, double r_max,
                               double boxsize, double temperature,
                               double soft_alpha, double eps, double r_safe,
                               double pair_scale,
-                              int32_t max_leaf_size,
+                              int32_t max_leaf_size, int32_t n_ells,
+                              int32_t ell_max, int32_t los,
                               ffi::Result<ffi::AnyBuffer> gpos_q,
                               ffi::Result<ffi::AnyBuffer> gpos_s,
                               ffi::Result<ffi::AnyBuffer> gwq,
@@ -365,13 +425,16 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
   const jzradius::Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale);
+      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
+      n_ells, ell_max, los);
   if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
       orig_s.element_count() != p.n_s ||
       orig_s.element_type() != ffi::DataType::S32 ||
-      g.element_count() != p.n_bins) {
+      ells.element_count() != p.n_ells ||
+      ells.element_type() != ffi::DataType::S32 ||
+      g.element_count() != static_cast<int64_t>(p.n_bins) * p.n_ells) {
     return ffi::Error::InvalidArgument("jzradius: backward buffer mismatch");
   }
   const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
@@ -391,6 +454,7 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
         static_cast<const double*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
         static_cast<const int32_t*>(orig_s.untyped_data()),
+        static_cast<const int32_t*>(ells.untyped_data()),
         static_cast<const double*>(g.untyped_data()), p,
         static_cast<double*>(gpos_q->untyped_data()),
         static_cast<double*>(gpos_s->untyped_data()),
@@ -405,6 +469,7 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
         static_cast<const float*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
         static_cast<const int32_t*>(orig_s.untyped_data()),
+        static_cast<const int32_t*>(ells.untyped_data()),
         static_cast<const float*>(g.untyped_data()), p,
         static_cast<float*>(gpos_q->untyped_data()),
         static_cast<float*>(gpos_s->untyped_data()),
@@ -425,6 +490,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // ws
         .Arg<ffi::AnyBuffer>()  // orig (query sorted -> original index)
         .Arg<ffi::AnyBuffer>()  // orig_s (source sorted -> original index)
+        .Arg<ffi::AnyBuffer>()  // ells (int32[n_ells])
         .Arg<ffi::AnyBuffer>()  // g
         .Attr<int32_t>("self_query")
         .Attr<int32_t>("unique_pairs")
@@ -437,6 +503,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("r_safe")
         .Attr<double>("pair_scale")
         .Attr<int32_t>("max_leaf_size")
+        .Attr<int32_t>("n_ells")
+        .Attr<int32_t>("ell_max")
+        .Attr<int32_t>("los")
         .Ret<ffi::AnyBuffer>()  // gpos_q
         .Ret<ffi::AnyBuffer>()  // gpos_s
         .Ret<ffi::AnyBuffer>()  // gwq

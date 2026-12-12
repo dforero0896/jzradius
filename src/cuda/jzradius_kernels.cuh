@@ -39,6 +39,21 @@ enum : int32_t {
   kModeHard = 2,
 };
 
+// Line-of-sight convention, identical to cucount's LOS_TYPE so both can be
+// compared pair by pair.  ``kLosNone`` is never a valid request.
+enum : int32_t {
+  kLosNone = 0,
+  kLosFirstPoint = 1,
+  kLosEndpoint = 2,
+  kLosMidpoint = 3,
+  kLosX = 4,
+  kLosY = 5,
+  kLosZ = 6,
+};
+
+//: Highest multipole order the kernel evaluates (cucount's ELLMAX).
+constexpr int kMaxEll = 8;
+
 struct Params {
   int64_t n_q;
   int64_t n_s;
@@ -55,7 +70,137 @@ struct Params {
   double r_safe;
   double pair_scale;     // 1.0 or 0.5
   int32_t max_leaf_size; // shared-memory leaf capacity for the CUDA kernels
+  int32_t n_ells;        // number of requested multipole orders (>= 1)
+  int32_t ell_max;       // largest ell in `ells`, for the Legendre recurrence
+  int32_t los;           // kLos* above; only read when ell_max > 0
 };
+
+JZ_HD inline double clamp_unit(double x) {
+  return x > 1.0 ? 1.0 : (x < -1.0 ? -1.0 : x);
+}
+
+// Legendre polynomials P_0..P_lmax at ``mu`` (three-term recurrence).
+template <int N>
+JZ_HD inline void legendre_all(double mu, int lmax, double* P) {
+  if (N > 0) P[0] = 1.0;
+  if (lmax >= 1 && N > 1) P[1] = mu;
+  for (int l = 2; l <= lmax && l < N; ++l) {
+    P[l] = ((2.0 * l - 1.0) * mu * P[l - 1] - (l - 1.0) * P[l - 2]) /
+           static_cast<double>(l);
+  }
+}
+
+// Derivatives P_0'..P_lmax' by differentiating the same recurrence.  This
+// avoids the 1/(1 - mu^2) form, which is singular at the poles where real
+// pairs do land.
+template <int N>
+JZ_HD inline void legendre_deriv_all(double mu, int lmax, const double* P,
+                                     double* dP) {
+  if (N > 0) dP[0] = 0.0;
+  if (lmax >= 1 && N > 1) dP[1] = 1.0;
+  for (int l = 2; l <= lmax && l < N; ++l) {
+    dP[l] = ((2.0 * l - 1.0) * (P[l - 1] + mu * dP[l - 1]) -
+             (l - 1.0) * dP[l - 2]) /
+            static_cast<double>(l);
+  }
+}
+
+// Gradients of the parallel separation s_parallel = d . u with respect to the
+// two particle positions (d = q - s).  ``mu`` is obtained by dividing by r.
+struct LosGrad {
+  double gq[3];
+  double gs[3];
+};
+
+JZ_HD inline void normalize3(const double v[3], double* out, double* norm) {
+  const double n2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+  const double n = sqrt(n2);
+  if (n > 0.0) {
+    out[0] = v[0] / n;
+    out[1] = v[1] / n;
+    out[2] = v[2] / n;
+  } else {
+    out[0] = out[1] = out[2] = 0.0;
+  }
+  *norm = n;
+}
+
+// Pair ``mu`` under cucount's LOS conventions.
+//
+// ``d`` is the (minimum-image) separation q - s, while ``q`` and ``s`` are the
+// *stored* positions.  cucount normalises the stored positions to unit
+// vectors before projecting, even in a periodic Cartesian box; the periodic
+// wrap is applied to the separation only.  Mirroring that exactly is what
+// makes the multipoles comparable.
+//
+// When ``grad`` is non-null it receives d(s_parallel)/dx_q and
+// d(s_parallel)/dx_s, so the caller forms
+//     dmu/dx_q = gq / r - mu * d / r^2,
+//     dmu/dx_s = gs / r + mu * d / r^2.
+JZ_HD inline double pair_mu(const double d[3], const double q[3],
+                            const double s[3], int32_t los, double r,
+                            LosGrad* grad) {
+  double u[3];
+  double gq[3] = {0.0, 0.0, 0.0};
+  double gs[3] = {0.0, 0.0, 0.0};
+
+  if (los == kLosX || los == kLosY || los == kLosZ) {
+    const int axis = (los == kLosX) ? 0 : (los == kLosY ? 1 : 2);
+    u[0] = u[1] = u[2] = 0.0;
+    u[axis] = 1.0;
+    gq[axis] = 1.0;
+    gs[axis] = -1.0;
+  } else {
+    double uq[3], us[3];
+    double qn, sn;
+    normalize3(q, uq, &qn);
+    normalize3(s, us, &sn);
+    double v[3];
+    if (los == kLosFirstPoint) {
+      u[0] = uq[0];
+      u[1] = uq[1];
+      u[2] = uq[2];
+      const double du = d[0] * uq[0] + d[1] * uq[1] + d[2] * uq[2];
+      // gq = u + P_q d / |q|;  gs = -u.
+      for (int c = 0; c < 3; ++c) {
+        gq[c] = u[c] + (qn > 0.0 ? (d[c] - du * uq[c]) / qn : 0.0);
+        gs[c] = -u[c];
+      }
+    } else if (los == kLosEndpoint) {
+      u[0] = us[0];
+      u[1] = us[1];
+      u[2] = us[2];
+      const double du = d[0] * us[0] + d[1] * us[1] + d[2] * us[2];
+      for (int c = 0; c < 3; ++c) {
+        gq[c] = u[c];
+        gs[c] = -u[c] + (sn > 0.0 ? (d[c] - du * us[c]) / sn : 0.0);
+      }
+    } else {  // midpoint: lhat = unit(q + s), cucount's convention
+      v[0] = q[0] + s[0];
+      v[1] = q[1] + s[1];
+      v[2] = q[2] + s[2];
+      double vn;
+      normalize3(v, u, &vn);
+      const double du = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+      // d u / d q = d u / d s = (I - u u^T) / |q + s|.
+      const double c = vn > 0.0 ? 1.0 / vn : 0.0;
+      for (int c3 = 0; c3 < 3; ++c3) {
+        const double w = c * (d[c3] - du * u[c3]);
+        gq[c3] = u[c3] + w;
+        gs[c3] = -u[c3] + w;
+      }
+    }
+  }
+
+  const double sp = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+  if (grad != nullptr) {
+    for (int c = 0; c < 3; ++c) {
+      grad->gq[c] = gq[c];
+      grad->gs[c] = gs[c];
+    }
+  }
+  return r > 0.0 ? sp / r : 0.0;
+}
 
 JZ_HD inline double mic_component(double d, double boxsize) {
   if (boxsize <= 0.0) return d;
@@ -345,6 +490,124 @@ JZ_HD inline void accumulate_pair_forward(double r, const TC* centers,
                  &center, &inv2sig2, &log_norm);
     hist[b] += static_cast<T>(scale * bin_weight(r, center, inv2sig2,
                                                  log_norm, n));
+  }
+}
+
+// Device/host atomic accumulation.  The CPU mirror is serial, and the header is
+// also compiled by nvcc's host pass, where ``atomicAdd`` is not available.
+template <typename T>
+JZ_HD inline void atomic_add(T* dst, T value) {
+#if defined(__CUDA_ARCH__)
+  atomicAdd(dst, value);
+#else
+  *dst += value;
+#endif
+}
+
+// Forward contribution of one accepted pair to the *hard* multipoles.
+//
+// H[b, l] = a_ij * (2l+1) P_l(mu) 1[edges[b] <= r < edges[b+1]]
+//
+// ``q`` and ``s`` must already be oriented like ``d`` (q - s).  With
+// ``symmetrise`` the pair contributes the average of both orientations,
+// 0.5 * [P_l(mu(q,s)) + P_l(mu(s,q))]; that is the quantity whose ordered
+// double equals cucount's autocorrelation for *every* line of sight (for the
+// global axes and midpoint it reduces to the single orientation).  With
+// ``n_ells == 1 && ell_max == 0`` this is the isotropic count and the code
+// path is exactly the old one.
+template <typename T, typename TG, typename TC>
+JZ_HD inline void accumulate_pair_forward_multi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* centers, int n_bins, int32_t los, const int32_t* ells,
+    int n_ells, int ell_max, double pair_weight, double pair_scale, TG* hist,
+    bool symmetrise = false) {
+  const int k = hard_bin(r, centers, n_bins);
+  if (k < 0) return;
+  const double scale = pair_weight * pair_scale;
+  if (n_ells <= 1 && ell_max == 0) {
+    atomic_add<TG>(hist + k, static_cast<TG>(scale));
+    return;
+  }
+  const int n_dir = symmetrise ? 2 : 1;
+  const double avg = symmetrise ? 0.5 : 1.0;
+  const int base = k * n_ells;
+  for (int dir = 0; dir < n_dir; ++dir) {
+    const double dd[3] = {dir ? -d[0] : d[0], dir ? -d[1] : d[1],
+                          dir ? -d[2] : d[2]};
+    const double mu = clamp_unit(
+        pair_mu(dd, dir ? s : q, dir ? q : s, los, r, nullptr));
+    double P[kMaxEll + 1];
+    legendre_all<kMaxEll + 1>(mu, ell_max, P);
+    for (int ill = 0; ill < n_ells; ++ill) {
+      const int l = ells[ill];
+      atomic_add<TG>(hist + base + ill,
+                     static_cast<TG>(avg * scale * (2.0 * l + 1.0) * P[l]));
+    }
+  }
+}
+
+// Backward contribution of one accepted hard-multipole pair.  The histogram is
+// linear in mu and the hard bin assignment is piecewise constant in r, so
+//
+//   A = sum_l g[k,l] (2l+1) P_l(mu),   D = sum_l g[k,l] (2l+1) P_l'(mu)
+//
+// give the weight cotangents (A) and the position cotangents (D dmu/dx).
+// ``symmetrise`` mirrors the forward convention: each pair contributes
+// 0.5 * [f(q, s) + f(s, q)], with the cotangents routed to the particle that
+// plays each role.
+template <typename T, typename TG, typename TC>
+JZ_HD inline void accumulate_pair_backward_multi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* centers, int n_bins, int32_t los, const int32_t* ells,
+    int n_ells, int ell_max, double wq, double ws, double pair_scale,
+    const TG* g, T* gpos_q, T* gpos_s, T* gwq, T* gws,
+    bool symmetrise = false) {
+  const int k = hard_bin(r, centers, n_bins);
+  if (k < 0) return;
+  if (n_ells <= 1 && ell_max == 0) {
+    const double gk = static_cast<double>(g[k]);
+    atomic_add<T>(gwq, static_cast<T>(pair_scale * ws * gk));
+    atomic_add<T>(gws, static_cast<T>(pair_scale * wq * gk));
+    return;
+  }
+  const int n_dir = symmetrise ? 2 : 1;
+  const double ps = symmetrise ? 0.5 * pair_scale : pair_scale;
+  for (int dir = 0; dir < n_dir; ++dir) {
+    const double dd[3] = {dir ? -d[0] : d[0], dir ? -d[1] : d[1],
+                          dir ? -d[2] : d[2]};
+    const double* qq = dir ? s : q;
+    const double* ss = dir ? q : s;
+    const double wq_c = dir ? ws : wq;
+    const double ws_c = dir ? wq : ws;
+    const double mu = clamp_unit(pair_mu(dd, qq, ss, los, r, nullptr));
+    double P[kMaxEll + 1], dP[kMaxEll + 1];
+    legendre_all<kMaxEll + 1>(mu, ell_max, P);
+    legendre_deriv_all<kMaxEll + 1>(mu, ell_max, P, dP);
+    double A = 0.0, D = 0.0;
+    for (int ill = 0; ill < n_ells; ++ill) {
+      const int l = ells[ill];
+      const double gl = static_cast<double>(g[k * n_ells + ill]);
+      const double w = 2.0 * l + 1.0;
+      A += w * gl * P[l];
+      D += w * gl * dP[l];
+    }
+    if (D != 0.0) {
+      LosGrad grad;
+      pair_mu(dd, qq, ss, los, r, &grad);
+      const double a = ps * wq_c * ws_c * D;
+      const double inv_r = 1.0 / r;
+      const double inv_r2 = inv_r * inv_r;
+      T* gq_c = dir ? gpos_s : gpos_q;
+      T* gs_c = dir ? gpos_q : gpos_s;
+      for (int c = 0; c < 3; ++c) {
+        const double dmq = grad.gq[c] * inv_r - mu * dd[c] * inv_r2;
+        const double dms = grad.gs[c] * inv_r + mu * dd[c] * inv_r2;
+        atomic_add<T>(gq_c + c, static_cast<T>(a * dmq));
+        atomic_add<T>(gs_c + c, static_cast<T>(a * dms));
+      }
+    }
+    atomic_add<T>(dir ? gws : gwq, static_cast<T>(ps * ws_c * A));
+    atomic_add<T>(dir ? gwq : gws, static_cast<T>(ps * wq_c * A));
   }
 }
 

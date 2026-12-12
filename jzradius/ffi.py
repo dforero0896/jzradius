@@ -135,6 +135,9 @@ def build_params(
     max_leaf_size: int = 32,
     unique_cross: bool = False,
     soft_alpha: float = 0.5,
+    n_ells: int = 1,
+    ell_max: int = 0,
+    los: int = 6,
 ) -> Dict[str, object]:
     """Build the attribute dictionary for the typed FFI calls.
 
@@ -159,6 +162,9 @@ def build_params(
         "r_safe": float(r_safe),
         "pair_scale": float(pair_scale),
         "max_leaf_size": int(max_leaf_size),
+        "n_ells": int(n_ells),
+        "ell_max": int(ell_max),
+        "los": int(los),
     }
 
 
@@ -175,6 +181,9 @@ def _attrs(params: Dict[str, object]) -> Dict[str, object]:
         "r_safe": np.float64(params["r_safe"]),
         "pair_scale": np.float64(params["pair_scale"]),
         "max_leaf_size": np.int32(params["max_leaf_size"]),
+        "n_ells": np.int32(params.get("n_ells", 1)),
+        "ell_max": np.int32(params.get("ell_max", 0)),
+        "los": np.int32(params.get("los", 6)),
     }
 
 
@@ -223,6 +232,7 @@ def forward(
     params: Dict[str, object],
     *,
     orig_s=None,
+    ells=None,
     platform: str | None = None,
 ):
     """Histogram of accepted pairs via the typed FFI forward kernel.
@@ -245,11 +255,20 @@ def forward(
         if params["mode"] in (1, 2)
         else centers.shape[0]
     )
+    n_ells = int(params.get("n_ells", 1))
+    if ells is None:
+        ells = jnp.zeros((n_ells,), dtype=jnp.int32)
+    else:
+        ells = jnp.asarray(ells, dtype=jnp.int32)
+    if ells.shape != (n_ells,):
+        raise JzRadiusError(
+            f"ells must have shape ({n_ells},) to match params, got {ells.shape}"
+        )
     result = jax.ffi.ffi_call(
         _TARGETS["forward"],
-        jax.ShapeDtypeStruct((n_bins,), qpos.dtype),
+        jax.ShapeDtypeStruct((n_bins * n_ells,), qpos.dtype),
         vmap_method="sequential",
-    )(qpos, spos, centers, work, wq, ws, orig, orig_s, **_attrs(params))
+    )(qpos, spos, centers, work, wq, ws, orig, orig_s, ells, **_attrs(params))
     return result
 
 
@@ -265,6 +284,7 @@ def backward(
     params: Dict[str, object],
     *,
     orig_s=None,
+    ells=None,
     platform: str | None = None,
 ) -> Tuple[object, object, object, object]:
     """VJP wrt positions and pair weights (device-side analytic backward)."""
@@ -274,6 +294,15 @@ def backward(
         orig_s = orig
     _check_inputs(qpos, spos, centers, work, wq, ws, orig, orig_s)
     n_q, n_s = qpos.shape[0], spos.shape[0]
+    n_ells = int(params.get("n_ells", 1))
+    if ells is None:
+        ells = jnp.zeros((n_ells,), dtype=jnp.int32)
+    else:
+        ells = jnp.asarray(ells, dtype=jnp.int32)
+    if ells.shape != (n_ells,):
+        raise JzRadiusError(
+            f"ells must have shape ({n_ells},) to match params, got {ells.shape}"
+        )
     result = jax.ffi.ffi_call(
         _TARGETS["backward"],
         (
@@ -283,7 +312,8 @@ def backward(
             jax.ShapeDtypeStruct((n_s,), qpos.dtype),
         ),
         vmap_method="sequential",
-    )(qpos, spos, centers, work, wq, ws, orig, orig_s, cotangent, **_attrs(params))
+    )(qpos, spos, centers, work, wq, ws, orig, orig_s, ells, cotangent,
+      **_attrs(params))
     return tuple(result)
 
 

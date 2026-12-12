@@ -61,7 +61,9 @@ def periodic_delta(delta, boxsize):
     """
     delta = jnp.asarray(delta)
     boxsize = jnp.asarray(boxsize, dtype=delta.dtype)
-    return delta - boxsize * jnp.round(delta / boxsize)
+    wrapped = delta - boxsize * jnp.round(delta / boxsize)
+    # boxsize <= 0 means "no periodic wrap" (the kernels use the same rule).
+    return jnp.where(boxsize > 0.0, wrapped, delta)
 
 
 def periodic_distance(delta, boxsize):
@@ -216,6 +218,53 @@ def dW_dr(r, centers, temperature):
     w = softmax_weights(r, centers, temperature)
     qp = logits_derivative(r, centers, temperature)
     return w * (qp - jnp.sum(w * qp, axis=-1, keepdims=True))
+
+
+#: cucount LOS codes (kept in sync with ``config.LOS_CODES``).
+_LOS_CODES = {"x": 4, "y": 5, "z": 6, "midpoint": 3, "firstpoint": 1, "endpoint": 2}
+
+
+def _unit_vectors(pos):
+    norm = jnp.sqrt(jnp.sum(pos * pos, axis=-1, keepdims=True))
+    return pos / jnp.where(norm > 0.0, norm, 1.0)
+
+
+def pair_mu(delta, pos_query, pos_source, los="z"):
+    """Pair ``mu = s_parallel / r`` with cucount's line-of-sight conventions.
+
+    ``delta`` is the (minimum-image) separation ``q - s``; ``pos_query`` and
+    ``pos_source`` are the *stored*, unwrapped positions, because cucount
+    normalises the stored coordinates to unit vectors even in a periodic box.
+    """
+    r = jnp.sqrt(jnp.maximum(jnp.sum(delta * delta, axis=-1), 0.0))
+    if los in ("x", "y", "z"):
+        axis = {"x": 0, "y": 1, "z": 2}[los]
+        sp = delta[..., axis]
+    else:
+        if los == "firstpoint":
+            u = _unit_vectors(pos_query)
+        elif los == "endpoint":
+            u = _unit_vectors(pos_source)
+        elif los == "midpoint":
+            # cucount: lhat = unit(p1 + p2) on the stored positions, not the
+            # sum of unit vectors.
+            v = pos_query + pos_source
+            vnorm = jnp.sqrt(jnp.sum(v * v, axis=-1, keepdims=True))
+            u = v / jnp.where(vnorm > 0.0, vnorm, 1.0)
+        else:
+            raise RadiusConfigError(f"unknown los {los!r}")
+        sp = jnp.sum(delta * u, axis=-1)
+    return sp / jnp.where(r > 0.0, r, 1.0)
+
+
+def legendre_all(mu, ell_max):
+    """Legendre polynomials ``P_0 .. P_ell_max`` at ``mu`` (recurrence)."""
+    P = [jnp.ones_like(mu)]
+    if ell_max >= 1:
+        P.append(mu)
+    for l in range(2, ell_max + 1):
+        P.append(((2.0 * l - 1.0) * mu * P[l - 1] - (l - 1.0) * P[l - 2]) / l)
+    return P
 
 
 def pair_r_safe(boxsize, dtype) -> float:

@@ -12,6 +12,12 @@ from .errors import RadiusConfigError
 _MODES = ("softmax", "gaussian", "hard")
 _PAIR_CONVENTIONS = ("unique", "directed_half")
 _DTYPES = ("float32", "float64")
+LOS_NAMES = ("x", "y", "z", "midpoint", "firstpoint", "endpoint")
+#: cucount's LOS_TYPE values, so kernel and oracle speak the same code.
+LOS_CODES = {"x": 4, "y": 5, "z": 6, "midpoint": 3, "firstpoint": 1, "endpoint": 2}
+LOS_BY_CODE = {v: k for k, v in LOS_CODES.items()}
+#: Highest multipole order supported by the Legendre kernel (cucount's ELLMAX).
+MAX_ELL = 8
 
 
 @dataclass(frozen=True)
@@ -23,7 +29,7 @@ class RadiusHistogramConfig:
     accepts them as dynamic arguments.
     """
 
-    boxsize: float
+    boxsize: float | tuple[float, float, float] | None
     r_max: float | None = None
     temperature: float = 0.05
     soft_alpha: float = 0.5
@@ -36,14 +42,74 @@ class RadiusHistogramConfig:
     block_size: int = 256
     max_work_items: int = 1 << 22
     max_queue_growth_factor: int = 4
+    periodic: bool = True
+    ells: tuple[int, ...] = ()
+    los: str = "z"
 
     def __post_init__(self) -> None:
         validate_config(self)
 
 
+def normalize_boxsize(
+    boxsize: float | tuple[float, float, float] | None, periodic: bool = True
+) -> float:
+    """Return the scalar box side used by the kernels.
+
+    The v1 kernels assume a cubic box, so a 3-vector is accepted only when all
+    three sides are equal.  ``periodic=False`` disables the wrap and yields
+    ``0.0``, which the kernels already read as "no minimum image".
+    """
+    if boxsize is None:
+        if periodic:
+            raise RadiusConfigError("boxsize is required when periodic=True")
+        return 0.0
+    arr = np.asarray(boxsize, dtype=np.float64)
+    if arr.ndim == 0:
+        side = float(arr)
+    elif arr.shape == (3,):
+        if not (arr[0] == arr[1] == arr[2]):
+            raise RadiusConfigError(
+                "anisotropic boxsize is not supported yet; the kernels assume "
+                f"a cubic box, got {tuple(arr.tolist())}"
+            )
+        side = float(arr[0])
+    else:
+        raise RadiusConfigError(
+            f"boxsize must be a scalar or a length-3 sequence, got shape {arr.shape}"
+        )
+    if not periodic:
+        return 0.0
+    _require_positive_finite("boxsize", side)
+    return side
+
+
+def validate_ells(ells) -> tuple[int, ...]:
+    """Validate and return strictly increasing multipole orders ``0 <= l <= 8``."""
+    if ells is None:
+        return ()
+    try:
+        values = tuple(int(l) for l in np.atleast_1d(ells))
+    except (TypeError, ValueError) as exc:
+        raise RadiusConfigError(f"ells must be a sequence of integers, got {ells!r}") from exc
+    if not values:
+        raise RadiusConfigError("ells must contain at least one multipole order")
+    for l in values:
+        if l < 0 or l > MAX_ELL:
+            raise RadiusConfigError(f"ells entries must be in [0, {MAX_ELL}], got {l}")
+    if any(b <= a for a, b in zip(values, values[1:])):
+        raise RadiusConfigError(f"ells must be strictly increasing, got {values}")
+    return values
+
+
+def validate_los(los: str) -> str:
+    if los not in LOS_CODES:
+        raise RadiusConfigError(f"los must be one of {LOS_NAMES}, got {los!r}")
+    return los
+
+
 def validate_config(cfg: RadiusHistogramConfig) -> None:
     """Raise :class:`RadiusConfigError` on an invalid configuration."""
-    _require_positive_finite("boxsize", cfg.boxsize)
+    side = normalize_boxsize(cfg.boxsize, cfg.periodic)
     if cfg.mode not in _MODES:
         raise RadiusConfigError(f"mode must be one of {_MODES}, got {cfg.mode!r}")
     if cfg.pair_convention not in _PAIR_CONVENTIONS:
@@ -63,8 +129,10 @@ def validate_config(cfg: RadiusHistogramConfig) -> None:
         raise RadiusConfigError("max_queue_growth_factor must be >= 1")
     validate_temperature(cfg.temperature)
     validate_soft_alpha(cfg.soft_alpha)
+    validate_ells(cfg.ells)
+    validate_los(cfg.los)
     if cfg.r_max is not None:
-        validate_r_max(cfg.r_max, cfg.boxsize)
+        validate_r_max(cfg.r_max, side, cfg.periodic)
 
 
 def validate_soft_alpha(soft_alpha: float) -> None:
@@ -81,9 +149,9 @@ def validate_temperature(temperature: float) -> None:
         )
 
 
-def validate_r_max(r_max: float, boxsize: float) -> None:
+def validate_r_max(r_max: float, boxsize: float, periodic: bool = True) -> None:
     _require_positive_finite("r_max", r_max)
-    if r_max >= boxsize / 2:
+    if periodic and boxsize > 0.0 and r_max >= boxsize / 2:
         raise RadiusConfigError(
             f"r_max={r_max} must be < boxsize/2={boxsize / 2}; "
             "v1 assumes the single-image regime"

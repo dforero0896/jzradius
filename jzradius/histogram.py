@@ -37,9 +37,14 @@ import numpy as np
 
 from . import cpu_path, ffi
 from .config import (
+    LOS_BY_CODE,
+    LOS_CODES,
     RadiusHistogramConfig,
+    normalize_boxsize,
     r_safe as _r_safe,
     validate_config,
+    validate_ells,
+    validate_los,
 )
 from .cpu_path import build_radius_trees  # re-export: legacy tests/scripts
 from .cpu_path import _TREE_FALLBACKS  # re-export: scratch/plane_validate.py
@@ -463,7 +468,7 @@ def _radius_softmax_histogram_impl(
     bin_edges=None,
     temperature: float = 0.05,
     soft_alpha: float = 0.5,
-    boxsize: float,
+    boxsize: float | tuple[float, float, float] | None = None,
     r_max: Optional[float] = None,
     weights_query=None,
     weights_source=None,
@@ -475,12 +480,23 @@ def _radius_softmax_histogram_impl(
     max_work_items: int = 1 << 22,
     sharding_mesh=None,
     exchange: bool = False,
+    periodic: bool = True,
+    ells=None,
+    los: str = "z",
 ):
     """Internal implementation; use :func:`radius_softmax_histogram`."""
     if mode not in _MODES:
         raise RadiusConfigError(f"mode must be one of {_MODES}, got {mode!r}")
     if pair_convention not in ("unique", "directed_half"):
         raise RadiusConfigError(f"unknown pair_convention {pair_convention!r}")
+    side = normalize_boxsize(boxsize, periodic)
+    ells_t = validate_ells(ells)
+    los = validate_los(los)
+    if ells_t and mode != "hard":
+        raise NotImplementedError(
+            "anisotropic multipoles are implemented for mode='hard' only "
+            "(the soft mu weights land in milestone M3)"
+        )
 
     q = jnp.asarray(pos_query)
     if q.ndim != 2 or q.shape[1] != 3:
@@ -581,11 +597,15 @@ def _radius_softmax_histogram_impl(
             else jnp.asarray(bin_centers, dtype=q.dtype)
         )
     if sharding_mesh is not None and sharding_mesh.axis_names:
+        if ells_t:
+            raise NotImplementedError(
+                "multipoles with sharding_mesh are not implemented yet"
+            )
         return _sharded_hist_core(
             q, s, wq, ws, centers,
             self_query=self_query, pair_convention=pair_convention,
             temperature=float(temperature), soft_alpha=float(soft_alpha),
-            boxsize=float(boxsize),
+            boxsize=side,
             r_max=None if r_max is None else float(r_max),
             leaf_size=int(leaf_size), mode=mode,
             max_work_items=int(max_work_items), has_wq=has_wq, has_ws=has_ws,
@@ -601,7 +621,7 @@ def _radius_softmax_histogram_impl(
         pair_convention,
         float(temperature),
         float(soft_alpha),
-        float(boxsize),
+        side,
         None if r_max is None else float(r_max),
         int(leaf_size),
         mode,
@@ -610,6 +630,10 @@ def _radius_softmax_histogram_impl(
         has_ws,
         fold_ws_into_wq,
         fold_wq_into_ws,
+        (None, None),
+        False,
+        ells_t or (0,),
+        LOS_CODES[los],
     )
 
 
@@ -621,7 +645,7 @@ def radius_softmax_histogram(
     bin_edges=None,
     temperature: float = 0.05,
     soft_alpha: float = 0.5,
-    boxsize: float,
+    boxsize: float | tuple[float, float, float] | None = None,
     r_max: Optional[float] = None,
     weights_query=None,
     weights_source=None,
@@ -633,6 +657,9 @@ def radius_softmax_histogram(
     max_work_items: int = 1 << 22,
     sharding_mesh=None,
     exchange: bool = False,
+    periodic: bool = True,
+    ells=None,
+    los: str = "z",
 ):
     """Differentiable soft histogram of periodic two-point distances.
 
@@ -653,6 +680,18 @@ def radius_softmax_histogram(
     ``temperature`` is unused in this mode.  ``mode="softmax"`` keeps the
     categorical softmax over ``bin_centers`` with kernel width
     ``temperature``.
+
+    ``ells`` requests anisotropic multipoles in ``mode="hard"``:
+    ``H[b, l] = sum a_ij (2l+1) P_l(mu)`` over the pairs in bin ``b``.  Orders
+    must be strictly increasing and at most 8; ``mu`` is defined by ``los``,
+    one of ``"x"``, ``"y"``, ``"z"`` (global axes), ``"midpoint"``,
+    ``"firstpoint"`` or ``"endpoint"`` (local, following cucount: the stored
+    positions are normalised to unit vectors even in a periodic box, while the
+    wrap applies to the separation).  The result has shape
+    ``(n_bins, len(ells))``, squeezed to ``(n_bins,)`` for a single order.  The
+    default ``ells=None`` is exactly the isotropic count.  Soft multipoles
+    (``softmax``/``gaussian``) are not implemented yet.  ``periodic=False``
+    disables the minimum-image wrap; ``boxsize`` may then be omitted.
 
     ``self_query`` defaults to ``pos_source is None``; with ``self_query=True``
     and ``pair_convention="unique"`` each unordered pair is counted once
@@ -702,12 +741,15 @@ def radius_softmax_histogram(
         max_work_items=max_work_items,
         sharding_mesh=sharding_mesh,
         exchange=exchange,
+        periodic=periodic,
+        ells=ells,
+        los=los,
     )
 
 
 @partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(5, 20)),
+    nondiff_argnums=tuple(range(5, 22)),
 )
 def _hist_core(
     pos_q,
@@ -730,12 +772,14 @@ def _hist_core(
     fold_wq_into_ws,
     plane_num_totals=(None, None),
     unique_cross=False,
+    ells=(0,),
+    los=6,
 ):
     return _hist_core_fwd(
         pos_q, pos_s, wq, ws, centers, self_query, pair_convention, temperature,
         soft_alpha, boxsize, r_max, leaf_size, mode, max_work_items, has_wq,
         has_ws, fold_ws_into_wq, fold_wq_into_ws, plane_num_totals,
-        unique_cross,
+        unique_cross, ells, los,
     )[0]
 
 
@@ -760,6 +804,8 @@ def _hist_core_fwd(
     fold_wq_into_ws,
     plane_num_totals=(None, None),
     unique_cross=False,
+    ells=(0,),
+    los=6,
 ):
     traced = _is_tracer(pos_q) or _is_tracer(pos_s)
     centers_j, r_max, config_ok = _resolve_centers_and_rmax(
@@ -789,6 +835,9 @@ def _hist_core_fwd(
         dtype=dtype_name,
         deterministic=False,
         max_work_items=int(max_work_items),
+        periodic=bool(boxsize > 0.0),
+        ells=tuple(ells),
+        los=LOS_BY_CODE[los],
     )
     validate_config(cfg)
 
@@ -962,6 +1011,8 @@ def _hist_core_fwd(
         wq_sorted = host["wq_sorted"]
         ws_sorted = host["ws_sorted"]
     n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
+    n_ells = len(ells)
+    ell_max = int(max(ells))
     params = ffi.build_params(
         n_q=int(pos_q.shape[0]),
         n_s=int(pos_s.shape[0]),
@@ -979,6 +1030,9 @@ def _hist_core_fwd(
         pair_scale=pair_scale,
         max_leaf_size=leaf_eff,
         unique_cross=bool(unique_cross),
+        n_ells=n_ells,
+        ell_max=ell_max,
+        los=int(los),
     )
 
     # `perm_q`/`perm_s` orient unordered pairs by *input* index: the plain
@@ -988,8 +1042,12 @@ def _hist_core_fwd(
     # cross-correlation.
     hist = ffi.forward(
         q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted, perm_q,
-        params, orig_s=perm_s,
+        params, orig_s=perm_s, ells=jnp.asarray(ells, dtype=jnp.int32),
     )
+    hist = hist.reshape(n_bins, n_ells)
+    if n_ells == 1:
+        # A single multipole keeps the pre-multipole `(n_bins,)` shape.
+        hist = hist[:, 0]
     bad = None
     if traced and status is not None:
         # A trace cannot raise: overflow would leave the interaction list
@@ -1031,6 +1089,8 @@ def _hist_core_bwd(
     fold_wq_into_ws,
     plane_num_totals,
     unique_cross,
+    ells,
+    los,
     res,
     g,
 ):
@@ -1039,12 +1099,14 @@ def _hist_core_bwd(
         wq_sorted, ws_sorted, bad,
     ) = res
     g = jnp.asarray(g, dtype=q_sorted.dtype)
+    n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
+    g = g.reshape(n_bins * len(ells))
     # Hard mode goes through the same kernel: `pair_statistics` returns
     # B = C = 0 there, so coordinate cotangents vanish while the weight
     # cotangents stay the exact derivative of a count (D017).
     gq_s, gs_s, gwq_s, gws_s = ffi.backward(
         q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted, perm_q, g,
-        params, orig_s=perm_s,
+        params, orig_s=perm_s, ells=jnp.asarray(ells, dtype=jnp.int32),
     )
     gq = jnp.zeros_like(q_sorted).at[perm_q].add(gq_s).astype(q_sorted.dtype)
     gs = jnp.zeros_like(s_sorted).at[perm_s].add(gs_s).astype(s_sorted.dtype)
