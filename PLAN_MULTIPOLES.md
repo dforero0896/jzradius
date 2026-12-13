@@ -1,6 +1,8 @@
 # Plan: anisotropic pair counts — multipoles, theta and (s_perp, pi)
 
-Status: **proposed, not started**.  Nothing in this file exists yet.
+Status: **in progress**.  M1/M2 (hard multipoles, all LOS) and M3 (soft
+multipoles, `gaussian` and `softmax`) are implemented and validated against
+cucount on the GPU; M4-M7 remain.
 
 ## 1. Where things stand
 

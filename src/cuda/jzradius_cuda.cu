@@ -283,6 +283,17 @@ __device__ __forceinline__ void forward_pairs(
         }
         continue;
       }
+      if (p.ell_max > 0 || p.n_ells > 1) {
+        double qv[3] = {static_cast<double>(qi[0]),
+                        static_cast<double>(qi[1]),
+                        static_cast<double>(qi[2])};
+        double sv[3] = {sx, sy, sz};
+        jzradius::accumulate_pair_forward_soft_multi<T>(
+            dist, d, qv, sv, centers, p.n_bins, p.temperature, p.soft_alpha,
+            p.mode, p.los, ells, p.n_ells, p.ell_max, a, p.pair_scale, sh_hist,
+            p.self_query && p.unique_pairs);
+        continue;
+      }
       const jzradius::PairNorm norm = jzradius::pair_norm(
           dist, centers, p.n_bins, p.temperature, p.soft_alpha, p.mode);
       if (p.mode == jzradius::kModeGaussian) {
@@ -526,6 +537,19 @@ __device__ __forceinline__ void backward_pairs(
             ells, p.n_ells, p.ell_max, wq_sel, ws_sel, p.pair_scale, sh.g,
             gpos_q + 3 * wi, gpos_s + 3 * wj, gwq + wi, gws + wj,
             p.self_query && p.unique_pairs);
+        continue;
+      }
+      if (p.ell_max > 0 || p.n_ells > 1) {
+        double qv[3], sv[3];
+        for (int k = 0; k < 3; ++k) {
+          qv[k] = static_cast<double>(qpos[3 * wi + k]);
+          sv[k] = static_cast<double>(spos[3 * wj + k]);
+        }
+        jzradius::accumulate_pair_backward_soft_multi<T>(
+            dist, d, qv, sv, centers, p.n_bins, p.temperature, p.soft_alpha,
+            p.mode, p.los, ells, p.n_ells, p.ell_max, wq_sel, ws_sel,
+            p.pair_scale, sh.g, gpos_q + 3 * wi, gpos_s + 3 * wj, gwq + wi,
+            gws + wj, p.self_query && p.unique_pairs);
         continue;
       }
       jzradius::pair_statistics<double>(dist, centers, p.n_bins, p.temperature,

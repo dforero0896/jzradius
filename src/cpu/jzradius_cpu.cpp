@@ -207,6 +207,19 @@ void forward_cpu(const T* qpos, const T* spos, const C* centers,
           }
           continue;
         }
+        if (p.ell_max > 0 || p.n_ells > 1) {
+          double qv[3] = {static_cast<double>(qi[0]),
+                          static_cast<double>(qi[1]),
+                          static_cast<double>(qi[2])};
+          double sv[3] = {static_cast<double>(spos[3 * j + 0]),
+                          static_cast<double>(spos[3 * j + 1]),
+                          static_cast<double>(spos[3 * j + 2])};
+          jzradius::accumulate_pair_forward_soft_multi<T>(
+              r, d, qv, sv, centers, p.n_bins, p.temperature, p.soft_alpha,
+              p.mode, p.los, ells, p.n_ells, p.ell_max, a, p.pair_scale, hist,
+              p.self_query && p.unique_pairs);
+          continue;
+        }
         jzradius::accumulate_pair_forward(r, centers, p.n_bins, p.temperature,
                                           p.soft_alpha, p.mode, a,
                                           p.pair_scale, hist);
@@ -266,6 +279,17 @@ void backward_cpu(const T* qpos, const T* spos, const C* centers,
               ells, p.n_ells, p.ell_max, wq_sel, ws_sel, p.pair_scale, g,
               gpos_q + 3 * wi, gpos_s + 3 * wj, gwq + wi, gws + wj,
               p.self_query && p.unique_pairs);
+        } else if (p.ell_max > 0 || p.n_ells > 1) {
+          double qv[3], sv[3];
+          for (int c = 0; c < 3; ++c) {
+            qv[c] = static_cast<double>(qpos[3 * wi + c]);
+            sv[c] = static_cast<double>(spos[3 * wj + c]);
+          }
+          jzradius::accumulate_pair_backward_soft_multi<T>(
+              r, d, qv, sv, centers, p.n_bins, p.temperature, p.soft_alpha,
+              p.mode, p.los, ells, p.n_ells, p.ell_max, wq_sel, ws_sel,
+              p.pair_scale, g, gpos_q + 3 * wi, gpos_s + 3 * wj, gwq + wi,
+              gws + wj, p.self_query && p.unique_pairs);
         } else {
           jzradius::accumulate_pair_backward(
               r, d, centers, p.n_bins, p.temperature, p.soft_alpha, p.mode,

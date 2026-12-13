@@ -638,6 +638,273 @@ JZ_HD inline void accumulate_pair_backward(double r, const double d[3],
   *gws += static_cast<T>(pair_scale * wq * A);
 }
 
+// --- Soft multipoles (cucount `soft_add_pole`) ------------------------------
+//
+// The mu axis is a *bounded* domain, so its kernel is always renormalised:
+//
+//   M_l(mu) = sum_j Wmu_j(mu) (2l+1) P_l(c_j) / sum_j Wmu_j(mu),
+//
+// with a uniform 40-cell grid over [-1, 1], sigma_j = 0.5 * dmu and taps
+// dropped below 1e-13 (cucount's defaults).  Renormalisation makes M_0 == 1
+// exactly, so the monopole slot is the isotropic soft count bit for bit.
+constexpr int kSoftMuCells = 40;
+constexpr double kSoftMuCutoff = 1e-13;
+
+// Fill M[ill] (and, when ``dM`` is non-null, dM_ill/dmu) for one pair.  The
+// taps sit on the fixed grid, so P_l(c_j) does not move with mu and the
+// derivative only differentiates the Gaussian weight:
+//     dW_j/dmu = W_j (c_j - mu) / sigma^2.
+// ``ell == 0`` is written as exactly 1 with zero derivative, which keeps the
+// monopole bit-identical to the pre-multipole kernel.
+template <int N>
+JZ_HD inline void soft_mu_profile(double mu, const int32_t* ells, int n_ells,
+                                  int ell_max, double* M, double* dM) {
+  const int nmu = kSoftMuCells;
+  const double dmu = 2.0 / static_cast<double>(nmu);
+  const double c0 = -1.0 + 0.5 * dmu;
+  const double inv2sig2 = 2.0 / (dmu * dmu);
+  mu = clamp_unit(mu);
+  int m = static_cast<int>(floor((mu - c0) / dmu + 0.5));
+  if (m < 0) {
+    m = 0;
+  } else if (m >= nmu) {
+    m = nmu - 1;
+  }
+  double num[N], dnum[N];
+  for (int ill = 0; ill < n_ells && ill < N; ++ill) {
+    num[ill] = 0.0;
+    if (dM != nullptr) dnum[ill] = 0.0;
+  }
+  double sum = 0.0, dsum = 0.0;
+  for (int t = 0; t < nmu; ++t) {
+    bool any = false;
+    for (int side = 0; side < 2; ++side) {
+      if (t == 0 && side == 1) continue;
+      const int j = side ? m + t : m - t;
+      if (j < 0 || j >= nmu) continue;
+      const double c = c0 + j * dmu;
+      const double diff = mu - c;
+      const double w = exp(-diff * diff * inv2sig2);
+      if (w <= kSoftMuCutoff) continue;
+      any = true;
+      sum += w;
+      double P[N];
+      legendre_all<N>(clamp_unit(c), ell_max, P);
+      const double dw = (dM != nullptr) ? w * (c - mu) * 2.0 * inv2sig2 : 0.0;
+      for (int ill = 0; ill < n_ells && ill < N; ++ill) {
+        const int l = ells[ill];
+        const double pf = 2.0 * l + 1.0;
+        num[ill] += w * pf * P[l];
+        if (dM != nullptr) dnum[ill] += dw * pf * P[l];
+      }
+      if (dM != nullptr) dsum += dw;
+    }
+    if (!any && t > 0) break;
+  }
+  const double inv = sum > 0.0 ? 1.0 / sum : 0.0;
+  for (int ill = 0; ill < n_ells && ill < N; ++ill) {
+    const bool mono = (ells[ill] == 0);
+    M[ill] = mono ? 1.0 : (sum > 0.0 ? num[ill] * inv : 0.0);
+    if (dM != nullptr) {
+      dM[ill] = mono ? 0.0 : (sum > 0.0 ? (dnum[ill] - M[ill] * dsum) * inv : 0.0);
+    }
+  }
+}
+
+// Walk the separation window for one pair, exactly like
+// `accumulate_pair_forward` (Gaussian: expand from the peak and stop at the
+// cutoff; softmax: every bin), calling v(b, W_b, q'_b) per contributing tap.
+template <typename TC, typename V>
+JZ_HD inline void soft_window_each(double r, const TC* centers, int n_bins,
+                                   double temperature, double soft_alpha,
+                                   int32_t mode, V& v) {
+  if (mode == kModeGaussian && r < static_cast<double>(centers[0])) return;
+  const PairNorm n =
+      pair_norm(r, centers, n_bins, temperature, soft_alpha, mode);
+  if (mode == kModeGaussian) {
+    const int k = hard_bin(r, centers, n_bins);
+    if (k < 0) return;
+    for (int b = k; b >= 0; --b) {
+      double center, inv2sig2, log_norm;
+      bin_geometry(mode, centers, b, temperature, soft_alpha, &center,
+                   &inv2sig2, &log_norm);
+      const double w = bin_weight(r, center, inv2sig2, log_norm, n);
+      if (w < kGaussianCutoff) break;
+      v(b, w, gaussian_logit_deriv(r, center, inv2sig2));
+    }
+    for (int b = k + 1; b < n_bins; ++b) {
+      double center, inv2sig2, log_norm;
+      bin_geometry(mode, centers, b, temperature, soft_alpha, &center,
+                   &inv2sig2, &log_norm);
+      const double w = bin_weight(r, center, inv2sig2, log_norm, n);
+      if (w < kGaussianCutoff) break;
+      v(b, w, gaussian_logit_deriv(r, center, inv2sig2));
+    }
+    return;
+  }
+  for (int b = 0; b < n_bins; ++b) {
+    double center, inv2sig2, log_norm;
+    bin_geometry(mode, centers, b, temperature, soft_alpha, &center,
+                 &inv2sig2, &log_norm);
+    v(b, bin_weight(r, center, inv2sig2, log_norm, n),
+      gaussian_logit_deriv(r, center, inv2sig2));
+  }
+}
+
+template <typename TG>
+struct SoftForwardMulti {
+  const int32_t* ells;
+  int n_ells;
+  const double* M;
+  double scale;
+  TG* hist;
+  JZ_HD void operator()(int b, double w, double) const {
+    const int base = b * n_ells;
+    for (int ill = 0; ill < n_ells; ++ill) {
+      atomic_add<TG>(hist + base + ill, static_cast<TG>(scale * M[ill] * w));
+    }
+  }
+};
+
+// Forward soft multipoles: deposit scale * M_l(mu) * W_b(s) for each ell.
+// ``symmetrise`` averages the two orientations of the pair, mirroring the hard
+// multipole convention so that doubling a self-correlation equals cucount's
+// ordered sum for every LOS.
+template <typename T, typename TG, typename TC>
+JZ_HD inline void accumulate_pair_forward_soft_multi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* centers, int n_bins, double temperature, double soft_alpha,
+    int32_t mode, int32_t los, const int32_t* ells, int n_ells, int ell_max,
+    double pair_weight, double pair_scale, TG* hist, bool symmetrise = false) {
+  const int n_dir = symmetrise ? 2 : 1;
+  const double h = symmetrise ? 0.5 : 1.0;
+  double M[kMaxEll + 1];
+  for (int ill = 0; ill < n_ells; ++ill) M[ill] = 0.0;
+  for (int dir = 0; dir < n_dir; ++dir) {
+    const double dd[3] = {dir ? -d[0] : d[0], dir ? -d[1] : d[1],
+                          dir ? -d[2] : d[2]};
+    const double mu = clamp_unit(
+        pair_mu(dd, dir ? s : q, dir ? q : s, los, r, nullptr));
+    double Md[kMaxEll + 1];
+    soft_mu_profile<kMaxEll + 1>(mu, ells, n_ells, ell_max, Md, nullptr);
+    for (int ill = 0; ill < n_ells; ++ill) M[ill] += h * Md[ill];
+  }
+  SoftForwardMulti<TG> v{ells, n_ells, M, pair_weight * pair_scale, hist};
+  soft_window_each(r, centers, n_bins, temperature, soft_alpha, mode, v);
+}
+
+template <typename TG>
+struct SoftBackwardMulti {
+  const int32_t* ells;
+  int n_ells;
+  const TG* g;
+  const double* dM0;
+  const double* dM1;
+  int n_dir;
+  double A[kMaxEll + 1];
+  double C[kMaxEll + 1];
+  double B;
+  double D0;
+  double D1;
+  JZ_HD void operator()(int b, double w, double qp) {
+    B += w * qp;
+    const int base = b * n_ells;
+    for (int ill = 0; ill < n_ells; ++ill) {
+      const double gb = static_cast<double>(g[base + ill]);
+      A[ill] += gb * w;
+      C[ill] += gb * w * qp;
+      D0 += gb * w * dM0[ill];
+      if (n_dir > 1) D1 += gb * w * dM1[ill];
+    }
+  }
+};
+
+// Backward soft multipoles.  The s window is gathered once for the (symmetric)
+// radial and weight terms; the mu cotangents are gathered per orientation
+// because dmu/dx differs between them.
+template <typename T, typename TG, typename TC>
+JZ_HD inline void accumulate_pair_backward_soft_multi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* centers, int n_bins, double temperature, double soft_alpha,
+    int32_t mode, int32_t los, const int32_t* ells, int n_ells, int ell_max,
+    double wq, double ws, double pair_scale, const TG* g, T* gpos_q,
+    T* gpos_s, T* gwq, T* gws, bool symmetrise = false) {
+  const int n_dir = symmetrise ? 2 : 1;
+  const double h = symmetrise ? 0.5 : 1.0;
+  double M[kMaxEll + 1], dM0[kMaxEll + 1], dM1[kMaxEll + 1];
+  for (int ill = 0; ill < n_ells; ++ill) {
+    M[ill] = 0.0;
+    dM0[ill] = 0.0;
+    dM1[ill] = 0.0;
+  }
+  for (int dir = 0; dir < n_dir; ++dir) {
+    const double dd[3] = {dir ? -d[0] : d[0], dir ? -d[1] : d[1],
+                          dir ? -d[2] : d[2]};
+    const double mu = clamp_unit(
+        pair_mu(dd, dir ? s : q, dir ? q : s, los, r, nullptr));
+    double Md[kMaxEll + 1], dMd[kMaxEll + 1];
+    soft_mu_profile<kMaxEll + 1>(mu, ells, n_ells, ell_max, Md, dMd);
+    for (int ill = 0; ill < n_ells; ++ill) {
+      M[ill] += h * Md[ill];
+      if (dir) {
+        dM1[ill] = dMd[ill];
+      } else {
+        dM0[ill] = dMd[ill];
+      }
+    }
+  }
+  SoftBackwardMulti<TG> v;
+  v.ells = ells;
+  v.n_ells = n_ells;
+  v.g = g;
+  v.dM0 = dM0;
+  v.dM1 = dM1;
+  v.n_dir = n_dir;
+  v.B = 0.0;
+  v.D0 = 0.0;
+  v.D1 = 0.0;
+  for (int ill = 0; ill < n_ells; ++ill) {
+    v.A[ill] = 0.0;
+    v.C[ill] = 0.0;
+  }
+  soft_window_each(r, centers, n_bins, temperature, soft_alpha, mode, v);
+
+  const bool softmax = (mode == kModeSoftmax);
+  double A_all = 0.0, dL_dr = 0.0;
+  for (int ill = 0; ill < n_ells; ++ill) {
+    A_all += v.A[ill] * M[ill];
+    dL_dr += M[ill] * (v.C[ill] - (softmax ? v.A[ill] * v.B : 0.0));
+  }
+  atomic_add<T>(gwq, static_cast<T>(pair_scale * ws * A_all));
+  atomic_add<T>(gws, static_cast<T>(pair_scale * wq * A_all));
+  if (dL_dr != 0.0) {
+    const double sr = pair_scale * wq * ws * dL_dr / r;
+    for (int c = 0; c < 3; ++c) {
+      atomic_add<T>(gpos_q + c, static_cast<T>(sr * d[c]));
+      atomic_add<T>(gpos_s + c, static_cast<T>(-sr * d[c]));
+    }
+  }
+  const double D[2] = {v.D0, v.D1};
+  const double inv_r = 1.0 / r;
+  const double inv_r2 = inv_r * inv_r;
+  for (int dir = 0; dir < n_dir; ++dir) {
+    if (D[dir] == 0.0) continue;
+    const double dd[3] = {dir ? -d[0] : d[0], dir ? -d[1] : d[1],
+                          dir ? -d[2] : d[2]};
+    LosGrad grad;
+    const double mu = pair_mu(dd, dir ? s : q, dir ? q : s, los, r, &grad);
+    const double a = pair_scale * wq * ws * h * D[dir];
+    T* gq_c = dir ? gpos_s : gpos_q;
+    T* gs_c = dir ? gpos_q : gpos_s;
+    for (int c = 0; c < 3; ++c) {
+      const double dmq = grad.gq[c] * inv_r - mu * dd[c] * inv_r2;
+      const double dms = grad.gs[c] * inv_r + mu * dd[c] * inv_r2;
+      atomic_add<T>(gq_c + c, static_cast<T>(a * dmq));
+      atomic_add<T>(gs_c + c, static_cast<T>(a * dms));
+    }
+  }
+}
+
 // Periodic lower bound between two axis-aligned boxes (PLAN.md 10.3).
 JZ_HD inline double interval_gap(double a0, double a1, double b0, double b1,
                                  double boxsize) {

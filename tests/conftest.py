@@ -2,6 +2,21 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
+# A development checkout of cucount must win over an older editable install.
+# Mirror scripts/bench_vs_cucount.py: only bootstrap when the caller points at
+# a source tree, so a normal pip-installed cucount still works.
+_CUCOUNT_ROOT = os.environ.get("CUCOUNT_ROOT")
+if _CUCOUNT_ROOT:
+    sys.meta_path[:] = [
+        f for f in sys.meta_path
+        if "ScikitBuildRedirectingFinder" not in type(f).__name__
+    ]
+    sys.path.insert(0, os.path.join(_CUCOUNT_ROOT, ".devlib"))
+    sys.path.insert(0, _CUCOUNT_ROOT)
+
 import jax
 
 # PLAN.md requires float64 by default; JAX disables x64 unless asked.

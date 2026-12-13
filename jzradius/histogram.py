@@ -492,11 +492,6 @@ def _radius_softmax_histogram_impl(
     side = normalize_boxsize(boxsize, periodic)
     ells_t = validate_ells(ells)
     los = validate_los(los)
-    if ells_t and mode != "hard":
-        raise NotImplementedError(
-            "anisotropic multipoles are implemented for mode='hard' only "
-            "(the soft mu weights land in milestone M3)"
-        )
 
     q = jnp.asarray(pos_query)
     if q.ndim != 2 or q.shape[1] != 3:
@@ -681,16 +676,17 @@ def radius_softmax_histogram(
     categorical softmax over ``bin_centers`` with kernel width
     ``temperature``.
 
-    ``ells`` requests anisotropic multipoles in ``mode="hard"``:
-    ``H[b, l] = sum a_ij (2l+1) P_l(mu)`` over the pairs in bin ``b``.  Orders
+    ``ells`` requests anisotropic multipoles in any mode: for ``hard``,
+    ``H[b, l] = sum a_ij (2l+1) P_l(mu)`` over the pairs in bin ``b``; for the
+    soft modes the same projection uses the renormalised mu quadrature profile
+    (``M_0 == 1``), so ``ells=0`` remains the isotropic soft count.  Orders
     must be strictly increasing and at most 8; ``mu`` is defined by ``los``,
     one of ``"x"``, ``"y"``, ``"z"`` (global axes), ``"midpoint"``,
     ``"firstpoint"`` or ``"endpoint"`` (local, following cucount: the stored
     positions are normalised to unit vectors even in a periodic box, while the
     wrap applies to the separation).  The result has shape
     ``(n_bins, len(ells))``, squeezed to ``(n_bins,)`` for a single order.  The
-    default ``ells=None`` is exactly the isotropic count.  Soft multipoles
-    (``softmax``/``gaussian``) are not implemented yet.  ``periodic=False``
+    default ``ells=None`` is exactly the isotropic count.  ``periodic=False``
     disables the minimum-image wrap; ``boxsize`` may then be omitted.
 
     ``self_query`` defaults to ``pos_source is None``; with ``self_query=True``
