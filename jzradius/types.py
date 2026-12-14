@@ -12,13 +12,14 @@ The point of this module is a *drop-in* switch from ``cucount.types``::
 
 The constructor shapes, the ``count2(particles, battrs=..., mattrs=...)``
 signature and the returned ``{name: lsstypes.Count2}`` mapping follow cucount.
-The separation axis and the multipole axis are served:
+The separation axis, the multipole axis and (hard) angular axis are served:
 ``BinAttrs(s=edges)`` returns ``Count2`` and ``BinAttrs(s=edges,
 pole=(ells, los))`` returns ``Count2Poles``, for both hard counts and the soft
-Gaussian estimator.  ``mu`` as a *binning* axis, ``theta``, ``(rp, pi)``,
-jackknife splits, spin/bitwise weights, selections and ``count3`` are not
-implemented and raise ``NotImplementedError`` rather than being silently
-ignored; the design is in ``PLAN_MULTIPOLES.md``.
+Gaussian estimator; ``BinAttrs(theta=edges)`` returns a hard ``Count2`` with
+``coords=['theta']`` for unit-vector sky positions.  ``mu`` as a *binning* axis,
+``(rp, pi)``, soft angular binning, jackknife splits, spin/bitwise weights,
+selections and ``count3`` are not implemented and raise ``NotImplementedError``
+rather than being silently ignored; the design is in ``PLAN_MULTIPOLES.md``.
 
 Conventions, so the numbers mean the same as cucount's:
 
@@ -101,43 +102,66 @@ class Particles:
 
 
 class BinAttrs:
-    """Separation bins, optionally with a multipole axis.
+    """Binning attributes: separation or angular bins, optionally with poles.
 
-    ``BinAttrs(s=edges)`` is the isotropic count.  ``BinAttrs(s=edges,
-    pole=(ells, los))`` adds cucount's pole axis: ``ells`` must be strictly
-    increasing orders in ``[0, 8]`` and ``los`` one of ``'x'``, ``'y'``,
-    ``'z'``, ``'midpoint'``, ``'firstpoint'``, ``'endpoint'``.  ``mu`` as a
-    binning axis, ``theta`` and ``k`` are rejected.  ``s`` must be strictly
-    increasing, as in cucount.
+    Exactly one of ``s=edges`` (separation) or ``theta=edges`` (the angular
+    separation between unit-vector sky positions, in degrees) is required.
+    ``BinAttrs(s=edges, pole=(ells, los))`` adds cucount's pole axis: ``ells``
+    must be strictly increasing orders in ``[0, 8]`` and ``los`` one of
+    ``'x'``, ``'y'``, ``'z'``, ``'midpoint'``, ``'firstpoint'``, ``'endpoint'``.
+    A pole axis needs the separation axis; ``mu`` as a binning axis and ``k``
+    are rejected.  Edges must be finite and strictly increasing, as in cucount.
     """
 
     def __init__(self, s=None, mu=None, pole=None, theta=None, k=None, **kwargs):
         unsupported = {
             name: value
-            for name, value in
-            (("mu", mu), ("theta", theta), ("k", k))
+            for name, value in (("mu", mu), ("k", k))
             if value is not None
         }
         if unsupported:
             raise NotImplementedError(
-                "jzradius serves the s axis and the pole axis only, "
+                "jzradius serves the s/theta axes and the pole axis only, "
                 f"got {sorted(unsupported)}"
             )
         if kwargs:
             raise NotImplementedError(
                 f"unsupported BinAttrs arguments: {sorted(kwargs)}"
             )
-        if s is None:
-            raise RadiusConfigError("BinAttrs requires s=edges")
-        edges = np.asarray(s, dtype=np.float64)
-        if edges.ndim != 1 or edges.size < 2:
-            raise RadiusConfigError("s must be a 1-D array of at least 2 edges")
-        if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0):
-            raise RadiusConfigError("s edges must be finite and strictly increasing")
-        self.s = edges
-        if pole is None:
-            self.pole = None
+        if (s is None) == (theta is None):
+            raise RadiusConfigError(
+                "BinAttrs requires exactly one of s=edges or theta=edges"
+            )
+        self.s = None
+        self.theta = None
+        if s is not None:
+            edges = np.asarray(s, dtype=np.float64)
+            if edges.ndim != 1 or edges.size < 2:
+                raise RadiusConfigError("s must be a 1-D array of at least 2 edges")
+            if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0):
+                raise RadiusConfigError(
+                    "s edges must be finite and strictly increasing"
+                )
+            self.s = edges
         else:
+            edges = np.asarray(theta, dtype=np.float64)
+            if edges.ndim != 1 or edges.size < 2:
+                raise RadiusConfigError(
+                    "theta must be a 1-D array of at least 2 edges"
+                )
+            if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0):
+                raise RadiusConfigError(
+                    "theta edges must be finite and strictly increasing"
+                )
+            if edges[0] < 0.0 or edges[-1] > 180.0:
+                raise RadiusConfigError("theta edges must lie in [0, 180] degrees")
+            if pole is not None:
+                raise NotImplementedError(
+                    "a pole axis needs the separation axis; theta is isotropic"
+                )
+            self.theta = edges
+        self.pole = None
+        if pole is not None:
             try:
                 ells, los = pole
             except (TypeError, ValueError) as exc:
@@ -146,16 +170,29 @@ class BinAttrs:
                 ) from exc
             self.pole = (validate_ells(ells), validate_los(los))
 
-    def edges(self, name="s"):
-        if name != "s":
+    @property
+    def axis(self) -> str:
+        return "s" if self.s is not None else "theta"
+
+    @property
+    def _edges(self):
+        return self.s if self.s is not None else self.theta
+
+    def edges(self, name=None):
+        if name is None:
+            name = self.axis
+        if name != self.axis:
             raise KeyError(name)
-        return np.stack([self.s[:-1], self.s[1:]], axis=-1)
+        edges = self._edges
+        return np.stack([edges[:-1], edges[1:]], axis=-1)
 
     def coords(self, names=None):
-        centres = 0.5 * (self.s[:-1] + self.s[1:])
+        edges = self._edges
+        centres = 0.5 * (edges[:-1] + edges[1:])
         if names is None:
-            return {"s": centres}
-        return [centres if name == "s" else self._missing(name) for name in names]
+            return {self.axis: centres}
+        return [centres if name == self.axis else self._missing(name)
+                for name in names]
 
     @staticmethod
     def _missing(name):
@@ -163,7 +200,7 @@ class BinAttrs:
 
     @property
     def n_bins(self) -> int:
-        return int(self.s.size - 1)
+        return int(self._edges.size - 1)
 
 
 class MeshAttrs:
@@ -251,16 +288,17 @@ def _to_count2(*, counts, norm, battrs, attrs, ells=None):
     """Wrap raw counts in ``lsstypes.Count2``/``Count2Poles`` as cucount does."""
     import lsstypes as types
 
-    edges = battrs.s
+    axis = getattr(battrs, "axis", "s")
+    edges = battrs._edges
     centres = 0.5 * (edges[:-1] + edges[1:])
     shape = counts.shape if ells is None else counts.shape[:-1]
     norm = norm * jnp.ones(shape, dtype=jnp.asarray(counts).dtype)
-    kw = dict(
-        s=centres,
-        s_edges=np.stack([edges[:-1], edges[1:]], axis=-1),
-        coords=["s"],
-        attrs=attrs,
-    )
+    edge_pairs = np.stack([edges[:-1], edges[1:]], axis=-1)
+    if axis == "theta":
+        kw = dict(theta=centres, theta_edges=edge_pairs, coords=["theta"],
+                  attrs=attrs)
+    else:
+        kw = dict(s=centres, s_edges=edge_pairs, coords=["s"], attrs=attrs)
     if ells is not None:
         poles = [
             types.Count2Pole(
@@ -295,10 +333,16 @@ def _pole_of(battrs):
 
 
 def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
-                     ells=None, los="z"):
+                     ells=None, los="z", soft_pad=0.0):
     if battrs is None:
         raise RadiusConfigError("battrs is required")
-    if mattrs is None:
+    theta_axis = getattr(battrs, "theta", None) is not None
+    if theta_axis and mode != "hard":
+        raise NotImplementedError(
+            "angular binning supports mode='hard' only; the soft theta kernel "
+            "lands in M7"
+        )
+    if not theta_axis and mattrs is None:
         raise RadiusConfigError("mattrs is required (with boxsize)")
     if len(particles) == 1:
         q = s = particles[0].positions
@@ -309,22 +353,36 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
         wq, ws = _weights_of(particles[0]), _weights_of(particles[1])
         self_query = False
 
-    edges = battrs.s
+    if theta_axis:
+        edges = battrs.theta
+        boxsize = None
+        periodic = False
+        r_max = float(2.0 * np.sin(0.5 * np.radians(edges[-1])))
+        binning = "theta"
+        soft_pad = 0.0
+    else:
+        edges = battrs.s
+        boxsize = mattrs.boxsize
+        periodic = mattrs.periodic
+        r_max = float(edges[-1])
+        binning = "s"
     raw = radius_softmax_histogram(
         q,
         s if not self_query else None,
         bin_edges=edges,
         mode=mode,
         soft_alpha=soft_alpha,
-        boxsize=mattrs.boxsize,
-        periodic=mattrs.periodic,
-        r_max=float(edges[-1]),
+        boxsize=boxsize,
+        periodic=periodic,
+        r_max=r_max,
         weights_query=wq,
         weights_source=ws,
         self_query=self_query,
         pair_convention="unique",
         ells=ells,
         los=los,
+        soft_pad=soft_pad,
+        binning=binning,
     )
     # cucount reports an autocorrelation as ordered pairs (2x the unique
     # enumeration) and a cross count as each (query, source) pair once, which
@@ -343,6 +401,9 @@ def count2(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
     Mirrors :func:`cucount.types.count2`.  With ``BinAttrs(s=edges, pole=...)``
     the result is a ``Count2Poles`` whose poles are the hard multipoles
     ``(2l+1) P_l(mu)`` of cucount; without a pole axis it is a ``Count2``.
+    ``BinAttrs(theta=edges)`` instead bins the angular separation between
+    unit-vector sky positions (degrees, hard only) and returns a ``Count2``
+    with ``coords=['theta']``; ``mattrs`` is then optional and ignored.
     ``wattrs``/``sattrs``/``spattrs``/``backend`` are accepted for signature
     compatibility; non-default values raise ``NotImplementedError``.
     """
@@ -405,13 +466,18 @@ def count2_soft(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
 
     Drop-in for :func:`cucount.types.count2_soft` on the s axis, with or
     without a pole axis.  The estimator is cucount's ``soft_norm='gaussian'``
-    quadrature kernel with ``soft_pad=0``: ``W_b(r) = A_b exp(-(r-c_b)^2 /
+    quadrature kernel: ``W_b(r) = A_b exp(-(r-c_b)^2 /
     (2 sigma_b^2))`` with ``sigma_b = soft_alpha * ds_b``.  ``soft_sigma=None``
     means half a bin, matching cucount; a scalar or per-bin array with a
     constant ``sigma_b / ds_b`` is translated to ``soft_alpha``.  With
     ``BinAttrs(s=edges, pole=(ells, los))`` the separation window is multiplied
     by the renormalised mu-quadrature profile ``M_l(mu)`` (``M_0 == 1``) and a
     ``Count2Poles`` is returned.
+
+    ``soft_pad=None`` is cucount's default ``2.0`` kernel widths of buffer bins:
+    the outermost bins receive the tails of pairs just outside the requested
+    range, and the buffer bins are discarded.  ``soft_pad=0`` reproduces the
+    bare-range estimator (and every pre-M5 comparison).
 
     ``soft_cutoff``/``soft_taps``/``soft_accum`` are speed/precision knobs of
     cucount's kernel; jzradius's kernel has its own (already validated) taps.
@@ -431,11 +497,12 @@ def count2_soft(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
             "jzradius implements cucount's soft_norm='gaussian' quadrature "
             f"kernel only, got {soft_norm!r}"
         )
-    if soft_pad not in (None, 0, 0.0):
-        raise NotImplementedError(
-            "jzradius has no buffer bins; only soft_pad=0 (the estimator that "
-            "matches cucount with soft_pad=0) is supported"
-        )
+    if soft_pad is None:
+        pad = 2.0  # cucount's SOFT_PAD_DEFAULT
+    else:
+        pad = float(soft_pad)
+        if not np.isfinite(pad) or pad < 0.0:
+            raise ValueError(f"soft_pad must be finite and >= 0, got {soft_pad!r}")
     if not np.isclose(float(soft_cutoff), 1e-13, rtol=0.0, atol=0.0):
         raise NotImplementedError(
             "jzradius's tap window is fixed at soft_cutoff=1e-13"
@@ -449,14 +516,19 @@ def count2_soft(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
         raise NotImplementedError(f"unknown backend {backend!r}")
     particles = _prepare(particles)
     ells, los = _pole_of(battrs)
+    if getattr(battrs, "theta", None) is not None:
+        raise NotImplementedError(
+            "soft angular binning is not implemented yet (M7); use "
+            "BinAttrs(s=edges), or hard count2(BinAttrs(theta=edges))"
+        )
     alpha = _resolve_soft_alpha(battrs, soft_sigma, soft_alpha)
     counts, norm_value, attrs = _counts_and_norm(
         particles, battrs, mattrs, mode="gaussian", soft_alpha=alpha, norm=norm,
-        ells=ells, los=los,
+        ells=ells, los=los, soft_pad=pad,
     )
     attrs = dict(attrs, soft_alpha=alpha, soft_sigma=(
         None if soft_sigma is None else np.asarray(soft_sigma).tolist()
-    ), soft_norm="gaussian")
+    ), soft_norm="gaussian", soft_pad=pad)
     if ells is not None:
         attrs = dict(attrs, ells=list(ells), los=los)
     return {"weight": _to_count2(

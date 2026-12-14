@@ -1,8 +1,10 @@
 # Plan: anisotropic pair counts — multipoles, theta and (s_perp, pi)
 
 Status: **in progress**.  M1/M2 (hard multipoles, all LOS), M3 (soft
-multipoles, `gaussian` and `softmax`) and M4 (pole frontend, oracle harness,
-docs) are implemented and validated against cucount on the GPU; M5-M7 remain.
+multipoles, `gaussian` and `softmax`), M4 (pole frontend, oracle harness,
+docs) and M5 (hard `theta`, plus cucount-style soft padding) are implemented
+and validated against cucount/pyfcfc on the GPU; M6 (hard `(s_perp, pi)`) and
+M7 (soft `theta`/`(s_perp, pi)`) remain.
 
 ## 1. Where things stand
 
@@ -662,7 +664,7 @@ and theta (via `compute_wtheta`); publish the table in `docs/benchmarks.md`.  A 
 | M2 | hard forward + backward (geometry, Legendre, dmu), CPU parity vs oracle and cucount | `jzradius_kernels.cuh`, `jzradius_cuda.cu`, `jzradius_cpu.cpp` | 2-3 d |
 | M3 | soft forward + backward (mu grid/profile, renormalisation, dM/dmu), adjoint tests | same | 3-4 d |
 | M4 | `jzradius.types` poles, the cucount/pyfcfc oracle comparison script, docs, benchmark table, D-note for any deliberate differences | `types.py`, `scripts/compare_anisotropic_oracles.py`, `docs/*`, `benchmarks/*` | 3 d (done) |
-| M5 | two-axis binning machinery (`binning`, second edges buffer, output shapes), `theta` hard forward + backward, angular traversal/chord window, oracle + FD tests | `histogram.py`, `ffi.py`, `config.py`, `reference.py`, `traversal.py`, `src/*`, `types.py` | 3-4 d |
+| M5 | hard `theta` via the chord reduction (`binning="theta"`, unit-vector check, `Count2` theta frontend), oracle (`compute_wtheta`) + tests; cucount-style soft padding in the Python frontend | `histogram.py`, `types.py`, `scripts/compare_anisotropic_oracles.py`, `tests/*`, `docs/*` | 3-4 d (done) |
 | M6 | `(rp, pi)` hard forward + backward, signed `pi`, LOS/jacobian, cucount + pyfcfc tests | same | 3 d |
 | M7 | soft `theta` and soft `rp`/`pi` (width-scaled Gaussian and softmax), tap caps, pyfcfc-softmax tests where applicable (otherwise unoracled), benchmarks | same | 4 d |
 
@@ -691,13 +693,13 @@ clustering analyses before any soft extension.
 * **Soft mu-grid parity.**  Matching cucount's defaults (40 cells, `dmu =
   0.05`, `sigma_mu = 0.025`) is required for `1e-13` counts; any deviation
   becomes a visible systematic in the quadrupole.
-* **Soft padding.**  jzradius has no buffer bins (`soft_pad=0`): pairs outside
-  `[edges[0], edges[-1])` contribute to no bin, so the first and last bins miss
-  the outer kernel tails (~16% less flux per edge bin at `soft_alpha=0.5` on a
-  smooth field, falling as `soft_alpha` shrinks).  Every oracle comparison
-  passes `soft_pad=0`.  Padding is not implemented; matching cucount's default
-  would extend the traversal radius by the pad width and the histogram by
-  buffer bins, then trim the output.
+* **Soft padding.**  Implemented as cucount's extend-then-trim: buffer bins
+  continue the grid beyond both edges and are discarded from the result.
+  `jzradius.types` defaults to cucount's `soft_pad=2.0`; the raw
+  `radius_softmax_histogram` API defaults to `0` so the pre-padding numbers
+  remain reproducible.  In a periodic box the extension is clamped below `L/2`
+  (cucount reduces the pad there); the general softmax mode does not pad
+  (Gaussian only).
 * **Atomics and shared memory.**  `n_bins1 * n_bins2 * n_ells` may push the
   fast path over the shared budget on wide grids (a 100x100 rp/pi grid is
   80 KB); keep a global fallback.

@@ -548,13 +548,14 @@ either add buffer bins to the estimator or remove a deliberate simplification.
 The numeric comparisons in `scripts/compare_anisotropic_oracles.py` and
 `tests/test_multipoles.py` use cucount's *matching* configuration.
 
-* **No soft padding.** jzradius has no buffer bins, i.e. `soft_pad=0`: the
-  estimator domain is exactly `[edges[0], edges[-1])`, and a pair outside it
-  contributes to no bin.  cucount pads by two kernel widths by default, so its
-  first and last bins also collect the outer tails of the edge kernels (~16%
-  more flux per edge bin at `soft_alpha=0.5` on a smooth field).  Every oracle
-  comparison therefore configures `soft_pad=0`.  To obtain the padded
-  estimator with jzradius, extend the edge array and trim the returned bins.
+* **Soft padding.** The frontend defaults to cucount's `soft_pad=2.0` kernel
+  widths: buffer bins continue the grid beyond both edges, the outermost real
+  bins collect the pairs just outside the range, and the buffer bins are
+  trimmed.  `soft_pad=0` is the bare-range estimator used by every pre-padding
+  comparison.  The raw `radius_softmax_histogram` API defaults to `0` to keep
+  those numbers reproducible; the padding, when requested, is the cucount
+  mechanism (geometric continuation on log grids, arithmetic otherwise,
+  clamped below `L/2` in a periodic box).
 * **Fixed mu quadrature.** 40 cells over `[-1, 1]`, `sigma_mu` = half a cell,
   taps below `1e-13`, matching cucount's defaults.  A non-default
   `soft_mu_sigma`/`soft_mu_bins`/`soft_mu_edges` raises instead of silently

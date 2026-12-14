@@ -665,6 +665,33 @@ srun -p gpu --gpus=l40s:1 -w gn01 -n1 -c8 -t 0:20:00 --mem=32G \
     --n 200000 --rmax 200 --ells 0,2,4 --mode hard --time
 ```
 
+## Angular counts: hard theta (M5)
+
+Unit-sphere catalogue, `n=100,000`, 12 linear theta bins in `[1, 20]` degrees,
+weights `U(0.5,1.5)`, float64, `pair_convention="unique"` doubled to ordered
+pairs. The oracle is `pyfcfc.utils.compute_wtheta` (RA/Dec input, chord
+reduction `s = 2 sin(theta/2)`), whose raw `pairs['AA'] x normalization` are the
+ordered counts:
+
+| quantity | value |
+|---|---|
+| max relative count difference vs pyfcfc | **9.3e-14** (worst bin 8) |
+| jzradius forward (12 bins) | **0.029 s** |
+| pyfcfc `compute_wtheta` | 1.92 s |
+
+Hard theta reuses the s-axis kernel through the chord map, so the timings are
+in the same regime as hard s counts; pyfcfc's column includes its RA/Dec →
+Cartesian conversion and its own binning table. There is no cucount theta
+oracle in its JAX frontend. Soft theta is M7 and not served yet.
+
+```bash
+export PYFCFC=/home/dforero/coder/jzradius_dev/.pyfcfc_simd_lto
+export PYTHONPATH=$PWD
+srun -p gpu --gpus=l40s:1 -w gn01 -n1 -c8 -t 0:20:00 --mem=32G \
+  ../.venv/bin/python scripts/compare_anisotropic_oracles.py \
+    --binning theta --n 100000 --time
+```
+
 ## Targets from the plan (§21)
 
 - 10^6 particles forward: seconds, not minutes.

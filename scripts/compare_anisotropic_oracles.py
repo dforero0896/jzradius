@@ -1,12 +1,14 @@
 #!/usr/bin/env python
-"""Compare jzradius multipoles against cucount and pyfcfc.
+"""Compare jzradius multipoles and theta counts against external oracles.
 
 Oracle matrix (``PLAN_MULTIPOLES.md`` section 3): cucount serves hard and soft
 s-axis poles for every line of sight; pyfcfc serves even *hard* poles for a
-periodic box with a z line of sight, by integrating its ``(s, mu)`` counts.
-pyfcfc's soft kernel is softmax-normalised, so it is not an oracle for
-jzradius's width-scaled ``mode='gaussian'``.  Anything outside that matrix is
-printed as ``n/a`` instead of being skipped silently.
+periodic box with a z line of sight, by integrating its ``(s, mu)`` counts,
+and hard ``w(theta)`` via :func:`pyfcfc.utils.compute_wtheta` (the unit-sphere
+chord reduction).  pyfcfc's soft kernel is softmax-normalised, so it is not an
+oracle for jzradius's width-scaled ``mode='gaussian'``, nor for soft theta
+(M7).  Anything outside that matrix is printed as ``n/a`` instead of being
+skipped silently.
 
 Run it on a GPU node (jzradius builds its own tree; cucount is the oracle)::
 
@@ -15,6 +17,11 @@ Run it on a GPU node (jzradius builds its own tree; cucount is the oracle)::
         PYFCFC=/home/dforero/coder/jzradius_dev/.pyfcfc_simd_lto \\
         PYTHONPATH=/home/dforero/coder/jzradius_dev/jzradius \\
         .venv/bin/python scripts/compare_anisotropic_oracles.py --ells 0,2,4
+
+``--binning theta`` switches to the angular axis (unit-sphere positions,
+theta edges in degrees, hard counts; pyfcfc is the only oracle)::
+
+    ... compare_anisotropic_oracles.py --binning theta --rmin 1 --rmax 20
 """
 
 from __future__ import annotations
@@ -88,6 +95,42 @@ def _cucount(pos, edges, args, weights):
     return np.asarray(out)
 
 
+def _jz_theta(pos, edges, args, weights):
+    """Atomic hard theta counts (unique pairs; the caller doubles)."""
+    return np.asarray(
+        radius_softmax_histogram(
+            jnp.asarray(pos),
+            bin_edges=edges,
+            binning="theta",
+            mode="hard",
+            weights_query=jnp.asarray(weights),
+            weights_source=jnp.asarray(weights),
+            self_query=True,
+            pair_convention="unique",
+            max_work_items=int(args.max_work_items),
+        )
+    )
+
+
+def _pyfcfc_theta(pos, edges, weights):
+    """Ordered hard theta counts from pyfcfc's unit-sphere chord reduction."""
+    from pyfcfc.utils import compute_wtheta
+
+    pos = np.asarray(pos, dtype=np.float64)
+    ra = np.degrees(np.arctan2(pos[:, 1], pos[:, 0])) % 360.0
+    dec = np.degrees(np.arcsin(np.clip(pos[:, 2], -1.0, 1.0)))
+    res = compute_wtheta(
+        [np.stack([ra, dec], axis=1)],
+        [np.asarray(weights, dtype=np.float64)],
+        np.asarray(edges, dtype=np.float64),
+        degrees=True,
+    )
+    # `pairs['AA']` are fractions of the normalisation (= ordered pairs for a
+    # single unweighted catalogue), exactly as in the (s, mu) oracle above.
+    norm = float(np.asarray(res["normalization"]["AA"]))
+    return np.asarray(res["pairs"]["AA"], dtype=np.float64) * norm
+
+
 def _pyfcfc(pos, edges, args, weights):
     """Even hard multipoles from pyfcfc's ``(s, mu)`` counts, z LOS only.
 
@@ -149,8 +192,12 @@ def main(argv=None):
     ap.add_argument("--n", type=int, default=200_000)
     ap.add_argument("--box", type=float, default=2000.0)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--rmin", type=float, default=None, help="default 0.01*box")
-    ap.add_argument("--rmax", type=float, default=None, help="default 0.10*box")
+    ap.add_argument("--binning", choices=("s", "theta"), default="s",
+                    help="theta: unit-sphere angular counts (pyfcfc only)")
+    ap.add_argument("--rmin", type=float, default=None,
+                    help="default 0.01*box (s) or 1 deg (theta)")
+    ap.add_argument("--rmax", type=float, default=None,
+                    help="default 0.10*box (s) or 20 deg (theta)")
     ap.add_argument("--nbins", type=int, default=12)
     ap.add_argument("--ells", type=lambda s: [int(x) for x in s.split(",")],
                     default=[0, 2, 4])
@@ -173,12 +220,28 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     jax.config.update("jax_enable_x64", not args.float32)
-    rmin = 0.01 * args.box if args.rmin is None else args.rmin
-    rmax = 0.10 * args.box if args.rmax is None else args.rmax
+    if args.binning == "theta":
+        rmin = 1.0 if args.rmin is None else args.rmin
+        rmax = 20.0 if args.rmax is None else args.rmax
+    else:
+        rmin = 0.01 * args.box if args.rmin is None else args.rmin
+        rmax = 0.10 * args.box if args.rmax is None else args.rmax
     edges = np.linspace(rmin, rmax, args.nbins + 1)
 
     rng = np.random.default_rng(args.seed)
-    if args.clustered:
+    if args.binning == "theta":
+        if args.clustered:
+            centres = rng.normal(size=(20, 3))
+            centres /= np.linalg.norm(centres, axis=1, keepdims=True)
+            per = max(1, args.n // 20)
+            pos = np.concatenate(
+                [c + rng.normal(0.0, 0.02, size=(per, 3)) for c in centres]
+            )
+        else:
+            pos = rng.normal(size=(args.n, 3))
+        pos /= np.linalg.norm(pos, axis=1, keepdims=True)
+        weights = rng.uniform(0.5, 1.5, size=(len(pos),))
+    elif args.clustered:
         centres = rng.uniform(0.0, args.box, size=(20, 3))
         per = max(1, args.n // 20)
         pos = np.concatenate(
@@ -191,6 +254,39 @@ def main(argv=None):
     dtype = jnp.float32 if args.float32 else jnp.float64
     pos_j = jnp.asarray(pos, dtype=dtype)
     w_j = jnp.asarray(weights, dtype=dtype)
+
+    if args.binning == "theta":
+        ours = 2.0 * np.asarray(_jz_theta(pos_j, edges, args, w_j))
+        pf = _pyfcfc_theta(pos, edges, weights)
+        rel = _rel(ours, pf)
+        worst = int(np.argmax(np.abs(ours - pf)))
+        row = {
+            "binning": "theta",
+            "oracle": "pyfcfc.utils.compute_wtheta",
+            "max_rel": rel,
+            "worst_bin": worst,
+        }
+        if args.time:
+            jz_fn = jax.jit(
+                lambda x, w: radius_softmax_histogram(
+                    x, bin_edges=edges, binning="theta", mode="hard",
+                    weights_query=w, weights_source=w, self_query=True,
+                    pair_convention="unique",
+                    max_work_items=int(args.max_work_items),
+                )
+            )
+            row["jz_seconds"] = _time(jz_fn, pos_j, w_j)
+            row["pyfcfc_seconds"] = _time(_pyfcfc_theta, pos, edges, weights)
+        if args.json:
+            print(json.dumps({"config": vars(args), "rows": [row]}, indent=2))
+            return 0
+        print(f"n={args.n} binning=theta bins={args.nbins} "
+              f"dtype={'float32' if args.float32 else 'float64'}")
+        print(f"max rel diff vs pyfcfc.compute_wtheta: {rel:.3e} (bin {worst})")
+        if args.time:
+            print(f"jz {row['jz_seconds']:.4f} s   "
+                  f"pyfcfc {row['pyfcfc_seconds']:.4f} s")
+        return 0
 
     ours = np.asarray(_jz(pos_j, edges, args, w_j))
     # cucount reports an autocorrelation as ordered pairs; our unique

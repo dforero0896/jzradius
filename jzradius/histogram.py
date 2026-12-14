@@ -201,6 +201,19 @@ def _try_planes(pos, *, leaf_size: int, side: str, num_total: Optional[int] = No
         return None, _PlaneUnavailable(side, exc)
 
 
+def _check_theta_positions(pos, name):
+    """Reject a Cartesian catalogue passed by mistake to ``binning='theta'``."""
+    arr = np.asarray(pos)
+    if arr.size == 0:
+        return
+    norms = np.linalg.norm(arr.astype(np.float64, copy=False), axis=-1)
+    if not np.all(np.abs(norms - 1.0) <= 1e-3):
+        raise RadiusConfigError(
+            f"{name} must be unit vectors for binning='theta' (tolerance 1e-3); "
+            f"got |x| in [{float(np.min(norms)):.6g}, {float(np.max(norms)):.6g}]"
+        )
+
+
 def _resolve_centers_and_rmax(
     pos, centers, r_max, temperature, boxsize, mode="softmax"
 ):
@@ -210,6 +223,63 @@ def _resolve_centers_and_rmax(
     return cpu_path.resolve_centers_and_rmax_eager(
         pos, centers, r_max, temperature, boxsize, mode
     )
+
+
+def _soft_continuation_edges(edges, soft_pad, soft_alpha, boxsize):
+    """Buffer bins beyond both edges, cucount ``soft_pad`` style.
+
+    ``soft_pad=z`` extends the counting range by ``z`` kernel widths beyond the
+    outermost edges.  The extension follows the natural continuation of the
+    grid -- geometric for a log-uniform grid, the local spacing otherwise --
+    and is quantised to whole buffer bins.  Returns ``(extended_edges,
+    n_lower)``; the real bins are ``extended_edges[n_lower:n_lower+n_bins+1]``.
+    """
+    edges = np.asarray(edges, dtype=np.float64)
+    if soft_pad <= 0.0 or edges.size < 2:
+        return edges, 0
+    ds_lo = edges[1] - edges[0]
+    ds_hi = edges[-1] - edges[-2]
+    sigma_lo = float(soft_alpha) * ds_lo
+    sigma_hi = float(soft_alpha) * ds_hi
+    n_lo = int(np.ceil(soft_pad * sigma_lo / ds_lo)) if ds_lo > 0.0 else 0
+    n_hi = int(np.ceil(soft_pad * sigma_hi / ds_hi)) if ds_hi > 0.0 else 0
+
+    positive = bool(np.all(edges > 0.0))
+    log_uniform = False
+    dlog = None
+    if positive:
+        dlog = np.diff(np.log(edges))
+        log_uniform = bool(np.allclose(dlog, dlog[0], rtol=1e-9, atol=1e-14))
+
+    lower = []
+    if log_uniform:
+        lower = [edges[0] * np.exp(-k * dlog[0]) for k in range(1, n_lo + 1)]
+    else:
+        lower = [edges[0] - k * ds_lo for k in range(1, n_lo + 1)]
+    # Separations are non-negative: a pad that reaches below zero cannot hold a
+    # pair, so drop those buffer bins instead of putting negative edges in front.
+    lower = [e for e in lower if e > 0.0]
+    upper = []
+    if log_uniform:
+        upper = [edges[-1] * np.exp(k * dlog[-1]) for k in range(1, n_hi + 1)]
+    else:
+        upper = [edges[-1] + k * ds_hi for k in range(1, n_hi + 1)]
+
+    if boxsize is not None:
+        side = float(np.asarray(boxsize, dtype=np.float64).reshape(-1)[0])
+        if side > 0.0:
+            # The minimum-image separation cannot exceed L/2, so a pad that
+            # crosses it would be unreachable; drop those buffer bins.
+            limit = 0.5 * side
+            upper = [e for e in upper if e < limit]
+
+    if not lower and not upper:
+        return edges, 0
+    extended = np.concatenate(
+        [np.asarray(lower[::-1], dtype=np.float64), edges,
+         np.asarray(upper, dtype=np.float64)]
+    )
+    return extended, len(lower)
 
 
 def _resolve_centers_and_rmax_traced(centers, r_max, mode, dtype):
@@ -655,6 +725,8 @@ def radius_softmax_histogram(
     periodic: bool = True,
     ells=None,
     los: str = "z",
+    soft_pad: float = 0.0,
+    binning: str = "s",
 ):
     """Differentiable soft histogram of periodic two-point distances.
 
@@ -672,6 +744,12 @@ def radius_softmax_histogram(
     ``W_b = A_b exp(-(r-c_b)^2/(2 sigma_b^2))`` with
     ``A_b = ds_b/(sqrt(2 pi) sigma_b)``.  It is truncated to
     ``[edge_0, edge_{-1})``, so pairs below the first edge contribute nothing.
+    ``soft_pad=z`` (``mode="gaussian"`` only) extends the counting range by
+    ``z`` kernel widths beyond each edge with buffer bins, following cucount's
+    ``soft_pad``: the outermost real bins then receive the kernel tails of pairs
+    just outside the requested range, and the buffer bins are trimmed from the
+    result.  ``soft_pad=0`` (the default here) keeps the exact requested range;
+    ``jzradius.types`` defaults to cucount's ``2.0`` instead.
     ``temperature`` is unused in this mode.  ``mode="softmax"`` keeps the
     categorical softmax over ``bin_centers`` with kernel width
     ``temperature``.
@@ -692,6 +770,15 @@ def radius_softmax_histogram(
     ``self_query`` defaults to ``pos_source is None``; with ``self_query=True``
     and ``pair_convention="unique"`` each unordered pair is counted once
     (orientation fixed in input-index space, PLAN.md D006/D010).
+
+    ``binning="theta"`` (``mode="hard"`` only) changes the binned axis to the
+    angular separation between sky directions: ``pos_query``/``pos_source``
+    must then be unit vectors and ``bin_edges`` are theta edges *in degrees*.
+    The pair search uses the chord ``r = 2 sin(theta/2)``, which is monotone on
+    ``[0, 180]``, so the theta bins are exactly the corresponding chord bins and
+    the counts (and their weight gradients) are the hard-s counts relabelled.
+    ``boxsize``/``periodic``/``ells``/``los`` do not apply.  Soft theta binning
+    is a separate kernel (M7) and raises.
 
     Positions, weights and bin centres may be float32 or float64, all in the
     same dtype, and the histogram comes back in that dtype.  jzradius does
@@ -718,7 +805,84 @@ def radius_softmax_histogram(
     call is traced, so ``r_max`` must be explicit, and ``max_work_items`` and
     the derived frontier ceiling describe **one device**.
     """
-    return _radius_softmax_histogram_impl(
+    if binning not in ("s", "theta"):
+        raise RadiusConfigError(f"unknown binning {binning!r}")
+    if binning == "theta":
+        if mode != "hard":
+            raise NotImplementedError(
+                "binning='theta' currently supports mode='hard' only; the soft "
+                "theta kernel lands in M7"
+            )
+        if ells is not None:
+            raise NotImplementedError(
+                "binning='theta' is isotropic; multipoles need binning='s'"
+            )
+        if bin_edges is None:
+            raise RadiusConfigError("binning='theta' requires bin_edges in degrees")
+        if _is_tracer(bin_edges):
+            raise RadiusConfigError(
+                "binning='theta' needs concrete bin_edges (degrees to chord map)"
+            )
+        if boxsize is not None:
+            raise RadiusConfigError(
+                "binning='theta' takes unit-vector positions; boxsize does not apply"
+            )
+        theta_edges = np.asarray(bin_edges, dtype=np.float64)
+        if (theta_edges.ndim != 1 or theta_edges.size < 2
+                or not np.all(np.isfinite(theta_edges))
+                or np.any(np.diff(theta_edges) <= 0)):
+            raise RadiusConfigError(
+                "theta edges must be a finite, strictly increasing 1-D array"
+            )
+        if theta_edges[0] < 0.0 or theta_edges[-1] > 180.0:
+            raise RadiusConfigError("theta edges must lie in [0, 180] degrees")
+        if not _is_tracer(pos_query):
+            _check_theta_positions(pos_query, "pos_query")
+            if pos_source is not None:
+                _check_theta_positions(pos_source, "pos_source")
+        # theta -> chord: r = 2 sin(theta/2), monotone on [0, pi].
+        bin_edges = 2.0 * np.sin(0.5 * np.radians(theta_edges))
+        r_max = float(bin_edges[-1])
+        boxsize = None
+        periodic = False
+        soft_pad = 0.0
+
+    pad = float(soft_pad)
+    n_low = 0
+    n_bins_requested = None
+    if pad < 0.0 or not np.isfinite(pad):
+        raise RadiusConfigError(f"soft_pad must be finite and >= 0, got {soft_pad!r}")
+    if pad > 0.0:
+        if mode != "gaussian":
+            raise NotImplementedError(
+                "soft_pad is implemented for mode='gaussian' only"
+            )
+        if bin_edges is None:
+            raise RadiusConfigError("soft_pad requires bin_edges")
+        if _is_tracer(bin_edges):
+            raise RadiusConfigError(
+                "soft_pad needs concrete bin_edges (it extends the grid on the "
+                "host); keep the edge array out of the traced computation"
+            )
+        edges_np = np.asarray(bin_edges, dtype=np.float64)
+        if r_max is not None and not np.isclose(
+            float(r_max), edges_np[-1], rtol=1e-9, atol=0.0
+        ):
+            raise RadiusConfigError(
+                "soft_pad extends r_max to the padded top edge; pass r_max=None "
+                "or r_max=bin_edges[-1]"
+            )
+        extended, n_low = _soft_continuation_edges(
+            edges_np, pad, float(soft_alpha), boxsize
+        )
+        if extended.size > edges_np.size:
+            n_bins_requested = edges_np.size - 1
+            bin_edges = extended
+            r_max = float(extended[-1])
+        else:
+            n_low = 0
+
+    result = _radius_softmax_histogram_impl(
         pos_query,
         pos_source,
         bin_centers,
@@ -741,6 +905,9 @@ def radius_softmax_histogram(
         ells=ells,
         los=los,
     )
+    if n_bins_requested is not None:
+        result = result[n_low:n_low + n_bins_requested]
+    return result
 
 
 @partial(

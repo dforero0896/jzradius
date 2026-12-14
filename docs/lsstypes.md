@@ -78,11 +78,11 @@ native weight-column name; only plain weights are served).
 On the CPU mirror the autocorrelation and cross counts agree with
 `cucount.types.count2` at the `1e-15` level (`tests/test_types.py`).
 jzradius's soft kernel is cucount's `soft_norm='gaussian'` quadrature
-estimator with `soft_pad=0`.  That is the configuration used in every oracle
-comparison (D026/D027).  cucount's default pads the domain by two kernel
-widths, so its first and last bins also collect pairs just outside the
-requested range; for `soft_alpha=0.5` on a smooth field that is ~16% more flux
-in each edge bin, hence `soft_pad=0` must be passed when comparing.
+estimator.  `soft_pad` defaults to cucount's `2.0`: buffer bins continue the
+grid beyond both edges so the outermost real bins collect the tails of pairs
+just outside the requested range, and the buffer bins are trimmed (the same
+extend-then-trim as cucount).  `soft_pad=0` is the bare-range estimator used by
+the pre-padding comparisons.
 
 ## Soft options
 
@@ -92,7 +92,7 @@ in each edge bin, hence `soft_pad=0` must be passed when comparing.
 | `soft_sigma=<float>` | a uniform grid only: translated to `soft_alpha = sigma / ds`. |
 | `soft_sigma=<array>` | accepted when `sigma_b / ds_b` is the same for every bin; otherwise `NotImplementedError` (jzradius's width is a fixed fraction of the bin). |
 | `soft_alpha=<float>` | direct control, the native jzradius parameter. |
-| `soft_cutoff`, `soft_norm`, `soft_pad` | jzradius's kernel has fixed taps at `1e-13`, implements `soft_norm='gaussian'`, and has no buffer bins; other values raise. |
+| `soft_cutoff`, `soft_norm`, `soft_pad` | jzradius's kernel has fixed taps at `1e-13`; `soft_norm='gaussian'` only.  `soft_pad` defaults to `2.0` (buffer bins, trimmed) and `0` disables it; other values change the estimator's support, so only non-negative numbers are accepted (softmax mode raises). |
 | `soft_mu_*` | the mu quadrature is fixed at cucount's defaults: 40 cells over `[-1, 1]`, `sigma_mu` = half a cell; other values raise. |
 
 ## Limits

@@ -90,15 +90,76 @@ def test_soft_counts_are_the_gaussian_kernel():
     raw = radius_softmax_histogram(
         pos, bin_edges=edges, mode="gaussian", soft_alpha=0.5,
         boxsize=100.0, r_max=edges[-1], weights_query=w,
-        weights_source=w, self_query=True,
+        weights_source=w, self_query=True, soft_pad=2.0,
     )
     np.testing.assert_allclose(np.asarray(c.values("counts")), 2.0 * np.asarray(raw),
                                rtol=1e-14, atol=0.0)
     assert c.attrs["soft_alpha"] == 0.5
     assert c.attrs["soft_norm"] == "gaussian"
+    assert c.attrs["soft_pad"] == 2.0
     # Same normalisation as the hard count: only the binning changes.
     want_norm = float(np.sum(w) ** 2 - np.sum(w * w))
     np.testing.assert_allclose(np.asarray(c.norm), want_norm, rtol=1e-14)
+
+
+def test_soft_padding_feeds_the_outer_bins():
+    pytest.importorskip("lsstypes")
+    # A dense small box so the first bin actually contains pairs: with the
+    # default _setup geometry the [1, 1.5) shell is empty at 256 particles and
+    # the lower pad has nothing to add.
+    p, b, m, pos, w, edges = _setup(n=256, seed=0, box=30.0)
+    assert edges[-1] < 15.0  # upper pad still below L/2
+    padded = count2_soft(p, battrs=b, mattrs=m)["weight"]
+    bare = count2_soft(p, battrs=b, mattrs=m, soft_pad=0)["weight"]
+    cp = np.asarray(padded.values("counts"))
+    cb = np.asarray(bare.values("counts"))
+    assert cp.shape == cb.shape == (edges.size - 1,)
+    # Pads only add pairs within ~2 kernel widths of each edge, so the deep
+    # interior bins are untouched; the first/last bins gain the missing tails.
+    np.testing.assert_allclose(cp[4:-2], cb[4:-2], rtol=1e-6, atol=0.0)
+    assert cp[0] > cb[0]
+    assert cp[-1] > cb[-1]
+    assert padded.attrs["soft_pad"] == 2.0
+
+
+def test_soft_pad_equals_an_explicitly_extended_grid():
+    from jzradius.histogram import _soft_continuation_edges
+
+    rng = np.random.default_rng(5)
+    pos = rng.uniform(0.0, 100.0, (256, 3))
+    edges = np.linspace(1.0, 25.0, 9)
+    ext, n_low = _soft_continuation_edges(edges, 2.0, 0.5, 100.0)
+    assert ext.size > edges.size  # the lower pad would cross zero and is dropped
+    kwargs = dict(mode="gaussian", soft_alpha=0.5, boxsize=100.0,
+                  weights_query=None, weights_source=None, self_query=True)
+    padded = radius_softmax_histogram(pos, bin_edges=edges, soft_pad=2.0,
+                                      **kwargs)
+    manual = radius_softmax_histogram(pos, bin_edges=ext,
+                                      r_max=float(ext[-1]), **kwargs)
+    np.testing.assert_allclose(
+        np.asarray(padded),
+        np.asarray(manual)[n_low:n_low + edges.size - 1],
+        rtol=1e-10, atol=0.0,
+    )
+
+
+def test_soft_pad_continuation_follows_a_log_grid():
+    from jzradius.histogram import _soft_continuation_edges
+
+    edges = np.geomspace(1.0, 25.0, 7)
+    ext, n_low = _soft_continuation_edges(edges, 2.0, 0.5, 0.0)
+    assert n_low >= 1
+    ratios = np.exp(np.diff(np.log(ext)))
+    np.testing.assert_allclose(ratios, ratios[0], rtol=1e-12)
+
+
+def test_soft_padding_is_rejected_for_hard_counts():
+    pos = np.zeros((8, 3))
+    with pytest.raises(NotImplementedError, match="gaussian"):
+        radius_softmax_histogram(
+            pos, bin_edges=np.linspace(1.0, 10.0, 5), mode="hard",
+            boxsize=100.0, soft_pad=2.0,
+        )
 
 
 def test_soft_sigma_maps_to_alpha_on_a_uniform_grid():
@@ -129,12 +190,10 @@ def test_unsupported_requests_raise():
     p = Particles(positions=pos)
     b = BinAttrs(s=np.linspace(1.0, 10.0, 5))
     m = MeshAttrs(boxsize=100.0)
-    with pytest.raises(NotImplementedError, match="s axis"):
+    with pytest.raises(NotImplementedError, match="s/theta axes"):
         BinAttrs(s=np.linspace(1.0, 10.0, 5), mu=[0.0, 1.0])
     with pytest.raises(NotImplementedError, match="soft_norm"):
         count2_soft(p, battrs=b, mattrs=m, soft_norm="softmax")
-    with pytest.raises(NotImplementedError, match="soft_pad"):
-        count2_soft(p, battrs=b, mattrs=m, soft_pad=2.0)
     with pytest.raises(NotImplementedError, match="quadrature"):
         count2_soft(p, battrs=b, mattrs=m, soft_mu_bins=64)
     with pytest.raises(NotImplementedError, match="spin"):

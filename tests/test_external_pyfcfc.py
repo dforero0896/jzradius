@@ -194,3 +194,38 @@ def test_self_weight_gradients_match_pyfcfc():
     scale = max(np.abs(out["grad_wts"]).max(), np.abs(ours).max())
     rel = np.abs(ours - out["grad_wts"]).max() / scale
     assert rel < 1e-11, rel
+
+
+def test_hard_theta_matches_pyfcfc_wtheta():
+    """The chord reduction ``s = 2 sin(theta/2)`` against pyfcfc's wtheta."""
+    from pyfcfc.utils import compute_wtheta
+
+    rng = np.random.default_rng(21)
+    n = 400
+    pos = rng.normal(size=(n, 3))
+    pos /= np.linalg.norm(pos, axis=1, keepdims=True)
+    weights = rng.uniform(0.5, 1.5, size=n)
+    theta_edges = np.linspace(1.0, 20.0, 10)
+
+    ours = 2.0 * np.asarray(
+        radius_softmax_histogram(
+            jnp.asarray(pos),
+            bin_edges=theta_edges,
+            binning="theta",
+            mode="hard",
+            weights_query=jnp.asarray(weights),
+            weights_source=jnp.asarray(weights),
+            self_query=True,
+            pair_convention="unique",
+        )
+    )
+    ra = np.degrees(np.arctan2(pos[:, 1], pos[:, 0])) % 360.0
+    dec = np.degrees(np.arcsin(pos[:, 2]))
+    res = compute_wtheta(
+        [np.stack([ra, dec], axis=1)], [weights], theta_edges, degrees=True
+    )
+    theirs = np.asarray(res["pairs"]["AA"]) * float(
+        np.asarray(res["normalization"]["AA"])
+    )
+    rel = np.abs(ours - theirs).max() / np.abs(theirs).max()
+    assert rel < 1e-12, rel
