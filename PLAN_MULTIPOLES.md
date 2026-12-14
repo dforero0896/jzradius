@@ -691,10 +691,13 @@ clustering analyses before any soft extension.
 * **Soft mu-grid parity.**  Matching cucount's defaults (40 cells, `dmu =
   0.05`, `sigma_mu = 0.025`) is required for `1e-13` counts; any deviation
   becomes a visible systematic in the quadrupole.
-* **Soft padding.**  jzradius has no buffer bins (`soft_pad=0`); cucount's
-  default pads.  The isotropic comparison was still `~1e-13`, but the
-  quadrupole is more sensitive to the outer bins — measure before claiming
-  parity, and if it matters implement padding for both.
+* **Soft padding.**  jzradius has no buffer bins (`soft_pad=0`): pairs outside
+  `[edges[0], edges[-1])` contribute to no bin, so the first and last bins miss
+  the outer kernel tails (~16% less flux per edge bin at `soft_alpha=0.5` on a
+  smooth field, falling as `soft_alpha` shrinks).  Every oracle comparison
+  passes `soft_pad=0`.  Padding is not implemented; matching cucount's default
+  would extend the traversal radius by the pad width and the histogram by
+  buffer bins, then trim the output.
 * **Atomics and shared memory.**  `n_bins1 * n_bins2 * n_ells` may push the
   fast path over the shared budget on wide grids (a 100x100 rp/pi grid is
   80 KB); keep a global fallback.

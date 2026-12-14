@@ -78,9 +78,11 @@ native weight-column name; only plain weights are served).
 On the CPU mirror the autocorrelation and cross counts agree with
 `cucount.types.count2` at the `1e-15` level (`tests/test_types.py`).
 jzradius's soft kernel is cucount's `soft_norm='gaussian'` quadrature
-estimator with `soft_pad=0`, the configuration that matches cucount's padded
-default to `~1e-13` on the full LRG catalogue (D026 in
-`docs/discrepancies.md`).
+estimator with `soft_pad=0`.  That is the configuration used in every oracle
+comparison (D026/D027).  cucount's default pads the domain by two kernel
+widths, so its first and last bins also collect pairs just outside the
+requested range; for `soft_alpha=0.5` on a smooth field that is ~16% more flux
+in each edge bin, hence `soft_pad=0` must be passed when comparing.
 
 ## Soft options
 

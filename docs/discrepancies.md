@@ -548,10 +548,13 @@ either add buffer bins to the estimator or remove a deliberate simplification.
 The numeric comparisons in `scripts/compare_anisotropic_oracles.py` and
 `tests/test_multipoles.py` use cucount's *matching* configuration.
 
-* **No soft padding.** jzradius has no buffer bins, i.e. `soft_pad=0`.  cucount
-  pads by two kernel widths by default.  On the isotropic axis the difference
-  is `~1e-13` on the LRG catalogue (D026); the outer-bin sensitivity of the
-  quadrupole is measured in the comparison script before any parity claim.
+* **No soft padding.** jzradius has no buffer bins, i.e. `soft_pad=0`: the
+  estimator domain is exactly `[edges[0], edges[-1])`, and a pair outside it
+  contributes to no bin.  cucount pads by two kernel widths by default, so its
+  first and last bins also collect the outer tails of the edge kernels (~16%
+  more flux per edge bin at `soft_alpha=0.5` on a smooth field).  Every oracle
+  comparison therefore configures `soft_pad=0`.  To obtain the padded
+  estimator with jzradius, extend the edge array and trim the returned bins.
 * **Fixed mu quadrature.** 40 cells over `[-1, 1]`, `sigma_mu` = half a cell,
   taps below `1e-13`, matching cucount's defaults.  A non-default
   `soft_mu_sigma`/`soft_mu_bins`/`soft_mu_edges` raises instead of silently
