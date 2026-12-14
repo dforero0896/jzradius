@@ -1,8 +1,9 @@
 # cucount-style frontend (`jzradius.types`)
 
-`jzradius.types` is a drop-in neighbour of `cucount.types` for isotropic
-two-point counts: same constructor shapes, same call signature, same
-`lsstypes` output containers.  The intended switch is two import lines:
+`jzradius.types` is a drop-in neighbour of `cucount.types` for two-point
+counts: same constructor shapes, same call signature, same `lsstypes` output
+containers.  Both the isotropic count and the multipole axis are served.  The
+intended switch is two import lines:
 
 ```python
 # before
@@ -28,7 +29,7 @@ w = np.ones(len(pos))
 edges = np.geomspace(0.5, 40.0, 26)
 
 particles = Particles(positions=pos, weights=w)
-battrs = BinAttrs(s=edges)                     # only the s axis
+battrs = BinAttrs(s=edges)                     # isotropic counts
 mattrs = MeshAttrs(boxsize=2000.0)             # periodic by default
 
 dd = count2(particles, battrs=battrs, mattrs=mattrs)["weight"]
@@ -37,6 +38,19 @@ dd = count2(particles, battrs=battrs, mattrs=mattrs)["weight"]
 dd_soft = count2_soft(particles, battrs=battrs, mattrs=mattrs)["weight"]
 dd_soft.attrs['soft_alpha']                    # 0.5: sigma_b = alpha * ds_b
 ```
+
+Multipoles use cucount's pole axis and return a `Count2Poles`:
+
+```python
+battrs = BinAttrs(s=edges, pole=((0, 2, 4), "midpoint"))
+poles = count2(particles, battrs=battrs, mattrs=mattrs)["weight"]
+poles.ells                                     # [0, 2, 4]
+poles.get(1).value()                           # quadrupole counts
+```
+
+The same `battrs` works with `count2_soft` for the soft multipoles.  The
+`los` names are `x`, `y`, `z`, `midpoint`, `firstpoint` and `endpoint`, with
+cucount's conventions (stored positions normalised for the local ones).
 
 A cross count is the same call with two `Particles`:
 
@@ -58,7 +72,8 @@ native weight-column name; only plain weights are served).
   bins.  jzradius's unique enumeration never contains the diagonal, so no
   self-pair subtraction is needed (cucount does it explicitly).
 * **`attrs`.** `wsum` is `[sum w1, sum w2]`; the soft container additionally
-  records `soft_alpha`, `soft_sigma` and `soft_norm`.
+  records `soft_alpha`, `soft_sigma` and `soft_norm`, and a pole container
+  records `ells` and `los`.
 
 On the CPU mirror the autocorrelation and cross counts agree with
 `cucount.types.count2` at the `1e-15` level (`tests/test_types.py`).
@@ -76,16 +91,17 @@ default to `~1e-13` on the full LRG catalogue (D026 in
 | `soft_sigma=<array>` | accepted when `sigma_b / ds_b` is the same for every bin; otherwise `NotImplementedError` (jzradius's width is a fixed fraction of the bin). |
 | `soft_alpha=<float>` | direct control, the native jzradius parameter. |
 | `soft_cutoff`, `soft_norm`, `soft_pad` | jzradius's kernel has fixed taps at `1e-13`, implements `soft_norm='gaussian'`, and has no buffer bins; other values raise. |
-| `soft_mu_*` | rejected: there is no `mu`/`pole` axis. |
+| `soft_mu_*` | the mu quadrature is fixed at cucount's defaults: 40 cells over `[-1, 1]`, `sigma_mu` = half a cell; other values raise. |
 
 ## Limits
 
 The shim is deliberately narrow, and every unsupported request raises instead
 of being ignored:
 
-* isotropic separation bins only (`BinAttrs(s=...)`); `mu`, `pole`, `theta`
-  and `k` raise.  Multipoles (`Count2Poles`), `theta` and `(rp, pi)` are
+* `mu` as a *binning* axis, `theta` and `k` raise; `theta` and `(rp, pi)` are
   planned in `PLAN_MULTIPOLES.md`;
+* an anisotropic `boxsize` (unequal components) raises, and `periodic=False`
+  is served (with the `r_max <= L/2` rule dropped); an angular mesh is not;
 * no jackknife splits (`spattrs` with `nsplits`), selections (`sattrs`),
   spin/bitwise weights (`wattrs`), `exchange`, or sharding;
 * no `count3`;

@@ -11,6 +11,7 @@ import pytest
 
 
 from jzradius import radius_softmax_histogram
+from jzradius.errors import RadiusConfigError
 from jzradius.types import (
     BinAttrs,
     MeshAttrs,
@@ -122,22 +123,86 @@ def test_soft_sigma_that_varies_per_bin_is_rejected():
                     mattrs=MeshAttrs(boxsize=100.0), soft_sigma=0.3)
 
 
-def test_non_isotropic_and_unsupported_requests_raise():
+def test_unsupported_requests_raise():
     pytest.importorskip("lsstypes")
     pos = np.zeros((8, 3))
     p = Particles(positions=pos)
     b = BinAttrs(s=np.linspace(1.0, 10.0, 5))
     m = MeshAttrs(boxsize=100.0)
-    with pytest.raises(NotImplementedError, match="isotropic"):
-        BinAttrs(s=np.linspace(1.0, 10.0, 5), pole=([0, 2], "z"))
+    with pytest.raises(NotImplementedError, match="s axis"):
+        BinAttrs(s=np.linspace(1.0, 10.0, 5), mu=[0.0, 1.0])
     with pytest.raises(NotImplementedError, match="soft_norm"):
         count2_soft(p, battrs=b, mattrs=m, soft_norm="softmax")
     with pytest.raises(NotImplementedError, match="soft_pad"):
         count2_soft(p, battrs=b, mattrs=m, soft_pad=2.0)
-    with pytest.raises(NotImplementedError, match="periodic"):
-        MeshAttrs(boxsize=100.0, periodic=False)
+    with pytest.raises(NotImplementedError, match="quadrature"):
+        count2_soft(p, battrs=b, mattrs=m, soft_mu_bins=64)
     with pytest.raises(NotImplementedError, match="spin"):
         Particles(positions=pos, spin_values=np.zeros(8))
+
+
+def test_pole_axis_is_validated():
+    with pytest.raises(RadiusConfigError, match="strictly increasing"):
+        BinAttrs(s=np.linspace(1.0, 10.0, 5), pole=([2, 0], "z"))
+    with pytest.raises(RadiusConfigError, match="los must be"):
+        BinAttrs(s=np.linspace(1.0, 10.0, 5), pole=([0, 2], "nope"))
+    with pytest.raises(RadiusConfigError, match="anisotropic"):
+        MeshAttrs(boxsize=(100.0, 100.0, 50.0))
+    b = BinAttrs(s=np.linspace(1.0, 10.0, 5), pole=([0, 2, 4], "midpoint"))
+    assert b.pole == ((0, 2, 4), "midpoint")
+
+
+def test_hard_poles_are_count2poles():
+    lsstypes = pytest.importorskip("lsstypes")
+    p, _, m, pos, w, edges = _setup()
+    b = BinAttrs(s=edges, pole=([0, 2], "z"))
+    c = count2(p, battrs=b, mattrs=m)["weight"]
+
+    assert isinstance(c, lsstypes.Count2Poles)
+    assert list(c.ells) == [0, 2]
+    raw = radius_softmax_histogram(
+        pos, bin_edges=edges, mode="hard", boxsize=100.0, r_max=edges[-1],
+        weights_query=w, weights_source=w, self_query=True,
+        ells=(0, 2), los="z",
+    )
+    for ill, ell in enumerate(c.ells):
+        pole = c.get(ells=ell)
+        np.testing.assert_allclose(
+            np.asarray(pole.values("counts")), 2.0 * np.asarray(raw)[:, ill],
+            rtol=1e-14, atol=0.0,
+        )
+        assert pole.ell == (0, 2)[ill]
+    assert pole.attrs["ells"] == [0, 2]
+    assert pole.attrs["los"] == "z"
+
+
+def test_soft_poles_monopole_is_the_isotropic_soft_count():
+    lsstypes = pytest.importorskip("lsstypes")
+    p, _, m, pos, w, edges = _setup()
+    b_pole = BinAttrs(s=edges, pole=([0, 2], "midpoint"))
+    poles = count2_soft(p, battrs=b_pole, mattrs=m)["weight"]
+    flat = count2_soft(p, battrs=BinAttrs(s=edges), mattrs=m)["weight"]
+
+    assert isinstance(poles, lsstypes.Count2Poles)
+    np.testing.assert_allclose(
+        np.asarray(poles.get(0).values("counts")),
+        np.asarray(flat.values("counts")),
+        rtol=1e-13, atol=1e-8,
+    )
+
+
+def test_non_periodic_box_is_served():
+    pytest.importorskip("lsstypes")
+    p, _, _, pos, w, edges = _setup()
+    m = MeshAttrs(boxsize=100.0, periodic=False)
+    assert m.periodic is False and m.boxsize == 0.0
+    c = count2(p, battrs=BinAttrs(s=edges), mattrs=m)["weight"]
+    raw = radius_softmax_histogram(
+        pos, bin_edges=edges, mode="hard", boxsize=0.0, periodic=False,
+        r_max=edges[-1], weights_query=w, weights_source=w, self_query=True,
+    )
+    np.testing.assert_allclose(np.asarray(c.values("counts")),
+                               2.0 * np.asarray(raw), rtol=1e-14, atol=0.0)
 
 
 def test_compute_norm2_matches_cucount_formulas():

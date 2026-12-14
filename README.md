@@ -97,8 +97,10 @@ dd = count2(Particles(positions=pos, weights=w), battrs=BinAttrs(s=edges),
 Same constructors, same `{name: Count2}` output, cucount's pair-ordering and
 normalisation conventions, and the same soft estimator (`soft_sigma=None`
 means half a bin). Counts agree with `cucount.types` at `1e-15` on the CPU
-mirror. Multipoles, jackknife splits, spin weights and `count3` raise rather
-than being ignored. `pip install jzradius[types]` pulls `lsstypes`; details and
+mirror. `BinAttrs(s=edges, pole=((0, 2, 4), los))` returns the cucount
+multipoles as a `Count2Poles`, for hard and soft counts. Jackknife splits,
+spin weights and `count3` raise rather than being ignored.
+`pip install jzradius[types]` pulls `lsstypes`; details and
 the exact convention table are in [`docs/lsstypes.md`](docs/lsstypes.md).
 
 ## Tests

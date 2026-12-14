@@ -625,6 +625,46 @@ Artifacts: `benchmarks/multidevice_scaling.json`,
 `scripts/bench_multidevice.py` (needs `JAX_ENABLE_X64=1` for hard counts above
 2^24, which the script sets itself). Design notes: `docs/multidevice-plan.md`.
 
+## Anisotropic multipoles (M4)
+
+Random uniform catalogue, `n=200,000`, `box=2000`, `r_max=200` (12 linear
+bins), `ells=(0,2,4)`, `los='z'`, weights `U(0.5,1.5)`, float64.  One forward
+call produces all three poles; timings are the median of 3 after warm-up, so
+they are not directly comparable to the single-pole row counts above.
+
+| mode | code | ell=0 | ell=2 | ell=4 | seconds |
+|---|---|---|---|---|---|
+| hard | jzradius | 2.9e-14 | 3.1e-12 | 2.4e-12 | 0.095 |
+| hard | cucount | — | — | — | 0.172 |
+| gaussian | jzradius | 1.1e-13 | 1.7e-12 | 1.5e-13 | 0.717 |
+| gaussian | cucount | — | — | — | 0.901 |
+
+The jzradius columns are the maximum relative difference from cucount
+(`count2` / `count2_soft(soft_norm='gaussian', soft_pad=0.0)`); the agreement
+is at float64 round-off for every pole and line of sight.
+
+pyfcfc reproduces the hard monopole exactly (its `pairs` x `normalization` is
+the ordered pair count) and the even higher poles to the finite-`|mu|`
+quadrature.  On the signal-free uniform catalogue above that column is not
+informative — the true multipoles are zero, so the residual is dominated by
+the within-cell scatter of `mu`.  With `--clustered` (`n=20,000`, 20 Gaussian
+clusters, `sigma=6`, `r_max=100`, `--nmu 200`, FCFC's usable cap) the same
+comparison gives `ell=0: 5e-14`, `ell=2: 5.9e-4`, `ell=4: 7.5e-3`; the
+residual is the `|mu|` quadrature, not a kernel disagreement, and FCFC returns
+empty counts above ~200 mu bins.  pyfcfc has no oracle for the width-scaled
+Gaussian (`mode='gaussian'`) because its soft kernel is softmax-normalised.
+
+Reproduce (from the project root, on a GPU node):
+
+```bash
+export CUCOUNT_ROOT=/home/dforero/coder/cucount_dev
+export PYFCFC=/home/dforero/coder/jzradius_dev/.pyfcfc_simd_lto
+export PYTHONPATH=$PWD
+srun -p gpu --gpus=l40s:1 -w gn01 -n1 -c8 -t 0:20:00 --mem=32G \
+  ../.venv/bin/python scripts/compare_anisotropic_oracles.py \
+    --n 200000 --rmax 200 --ells 0,2,4 --mode hard --time
+```
+
 ## Targets from the plan (§21)
 
 - 10^6 particles forward: seconds, not minutes.

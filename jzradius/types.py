@@ -12,11 +12,13 @@ The point of this module is a *drop-in* switch from ``cucount.types``::
 
 The constructor shapes, the ``count2(particles, battrs=..., mattrs=...)``
 signature and the returned ``{name: lsstypes.Count2}`` mapping follow cucount.
-Only the isotropic separation axis is served: ``BinAttrs(s=edges)`` for hard
-and soft Gaussian counts.  Multipoles (``mu``/``pole``), jackknife splits,
-spin/bitwise weights, selections and ``count3`` are not implemented and raise
-``NotImplementedError`` rather than being silently ignored; the multipole
-design is in ``PLAN_MULTIPOLES.md``.
+The separation axis and the multipole axis are served:
+``BinAttrs(s=edges)`` returns ``Count2`` and ``BinAttrs(s=edges,
+pole=(ells, los))`` returns ``Count2Poles``, for both hard counts and the soft
+Gaussian estimator.  ``mu`` as a *binning* axis, ``theta``, ``(rp, pi)``,
+jackknife splits, spin/bitwise weights, selections and ``count3`` are not
+implemented and raise ``NotImplementedError`` rather than being silently
+ignored; the design is in ``PLAN_MULTIPOLES.md``.
 
 Conventions, so the numbers mean the same as cucount's:
 
@@ -42,6 +44,7 @@ import numpy as np
 
 import jax.numpy as jnp
 
+from .config import validate_ells, validate_los
 from .errors import RadiusConfigError
 from .histogram import radius_softmax_histogram
 
@@ -98,23 +101,26 @@ class Particles:
 
 
 class BinAttrs:
-    """Isotropic separation bins: ``BinAttrs(s=edges)``.
+    """Separation bins, optionally with a multipole axis.
 
-    ``mu``, ``pole``, ``theta`` and ``k`` are rejected: jzradius has no
-    angular/multipole binning.  ``s`` must be strictly increasing, as in
-    cucount.
+    ``BinAttrs(s=edges)`` is the isotropic count.  ``BinAttrs(s=edges,
+    pole=(ells, los))`` adds cucount's pole axis: ``ells`` must be strictly
+    increasing orders in ``[0, 8]`` and ``los`` one of ``'x'``, ``'y'``,
+    ``'z'``, ``'midpoint'``, ``'firstpoint'``, ``'endpoint'``.  ``mu`` as a
+    binning axis, ``theta`` and ``k`` are rejected.  ``s`` must be strictly
+    increasing, as in cucount.
     """
 
     def __init__(self, s=None, mu=None, pole=None, theta=None, k=None, **kwargs):
         unsupported = {
             name: value
             for name, value in
-            (("mu", mu), ("pole", pole), ("theta", theta), ("k", k))
+            (("mu", mu), ("theta", theta), ("k", k))
             if value is not None
         }
         if unsupported:
             raise NotImplementedError(
-                "jzradius is isotropic: only BinAttrs(s=edges) is supported, "
+                "jzradius serves the s axis and the pole axis only, "
                 f"got {sorted(unsupported)}"
             )
         if kwargs:
@@ -129,6 +135,16 @@ class BinAttrs:
         if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0):
             raise RadiusConfigError("s edges must be finite and strictly increasing")
         self.s = edges
+        if pole is None:
+            self.pole = None
+        else:
+            try:
+                ells, los = pole
+            except (TypeError, ValueError) as exc:
+                raise RadiusConfigError(
+                    f"pole must be (ells, los), got {pole!r}"
+                ) from exc
+            self.pole = (validate_ells(ells), validate_los(los))
 
     def edges(self, name="s"):
         if name != "s":
@@ -151,10 +167,12 @@ class BinAttrs:
 
 
 class MeshAttrs:
-    """Periodic box geometry.  jzradius needs ``boxsize``; ``cellsize`` is ignored.
+    """Box geometry.  jzradius needs ``boxsize``; ``cellsize`` is ignored.
 
     Accepts cucount's shape ``MeshAttrs(*particles, boxsize=..., battrs=...)``
-    as well as the shorter ``MeshAttrs(boxsize=...)``.
+    as well as the shorter ``MeshAttrs(boxsize=...)``.  A 3-vector is accepted
+    when its components are equal (the kernels' current geometry limit);
+    ``periodic=False`` disables the wrap and drops the ``r_max <= L/2`` rule.
     """
 
     def __init__(
@@ -171,19 +189,29 @@ class MeshAttrs:
             raise NotImplementedError(
                 f"unsupported MeshAttrs arguments: {sorted(kwargs)}"
             )
-        if not periodic:
-            raise NotImplementedError("jzradius only supports periodic boxes")
         if boxsize is None:
             raise RadiusConfigError(
                 "MeshAttrs requires boxsize; jzradius does not infer it"
             )
-        if np.ndim(boxsize) != 0:
-            raise RadiusConfigError(f"boxsize must be a scalar, got {boxsize!r}")
-        self.boxsize = float(boxsize)
-        if not np.isfinite(self.boxsize) or self.boxsize <= 0:
+        box = np.asarray(boxsize, dtype=np.float64)
+        if box.ndim == 0:
+            side = float(box)
+        elif box.shape == (3,):
+            if not np.allclose(box, box[0], rtol=0.0, atol=0.0):
+                raise RadiusConfigError(
+                    "anisotropic boxsize is not supported yet; the kernels "
+                    f"assume a cubic box, got {tuple(box)}"
+                )
+            side = float(box[0])
+        else:
+            raise RadiusConfigError(
+                f"boxsize must be a scalar or a 3-vector, got {boxsize!r}"
+            )
+        if not np.isfinite(side) or side <= 0:
             raise RadiusConfigError(f"boxsize must be positive, got {boxsize}")
+        self.boxsize = side if periodic else 0.0
         self.battrs = battrs
-        self.periodic = True
+        self.periodic = bool(periodic)
         # Kept for signature compatibility; jzradius builds its own tree.
         self.cellsize = cellsize
         self.backend = backend
@@ -219,21 +247,32 @@ def _check_kwargs(kwargs, allowed):
         )
 
 
-def _to_count2(*, counts, norm, battrs, attrs):
-    """Wrap raw counts in ``lsstypes.Count2`` exactly as cucount does."""
+def _to_count2(*, counts, norm, battrs, attrs, ells=None):
+    """Wrap raw counts in ``lsstypes.Count2``/``Count2Poles`` as cucount does."""
     import lsstypes as types
 
     edges = battrs.s
     centres = 0.5 * (edges[:-1] + edges[1:])
-    norm = norm * jnp.ones_like(counts)
-    return types.Count2(
-        counts=counts,
-        norm=norm,
+    shape = counts.shape if ells is None else counts.shape[:-1]
+    norm = norm * jnp.ones(shape, dtype=jnp.asarray(counts).dtype)
+    kw = dict(
         s=centres,
         s_edges=np.stack([edges[:-1], edges[1:]], axis=-1),
         coords=["s"],
         attrs=attrs,
     )
+    if ells is not None:
+        poles = [
+            types.Count2Pole(
+                counts=counts[..., ill],
+                norm=norm,
+                ell=int(ell),
+                **kw,
+            )
+            for ill, ell in enumerate(ells)
+        ]
+        return types.Count2Poles(poles)
+    return types.Count2(counts=counts, norm=norm, **kw)
 
 
 def _prepare(particles):
@@ -248,7 +287,15 @@ def _prepare(particles):
     return list(particles)
 
 
-def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm):
+def _pole_of(battrs):
+    pole = getattr(battrs, "pole", None) if battrs is not None else None
+    if pole is None:
+        return None, "z"
+    return pole
+
+
+def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
+                     ells=None, los="z"):
     if battrs is None:
         raise RadiusConfigError("battrs is required")
     if mattrs is None:
@@ -270,11 +317,14 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm):
         mode=mode,
         soft_alpha=soft_alpha,
         boxsize=mattrs.boxsize,
+        periodic=mattrs.periodic,
         r_max=float(edges[-1]),
         weights_query=wq,
         weights_source=ws,
         self_query=self_query,
         pair_convention="unique",
+        ells=ells,
+        los=los,
     )
     # cucount reports an autocorrelation as ordered pairs (2x the unique
     # enumeration) and a cross count as each (query, source) pair once, which
@@ -290,7 +340,9 @@ def count2(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
            spattrs=None, norm=None, backend=None, **kwargs):
     """Hard-binned pair counts in ``lsstypes.Count2`` form.
 
-    Mirrors :func:`cucount.types.count2` for the isotropic separation axis.
+    Mirrors :func:`cucount.types.count2`.  With ``BinAttrs(s=edges, pole=...)``
+    the result is a ``Count2Poles`` whose poles are the hard multipoles
+    ``(2l+1) P_l(mu)`` of cucount; without a pole axis it is a ``Count2``.
     ``wattrs``/``sattrs``/``spattrs``/``backend`` are accepted for signature
     compatibility; non-default values raise ``NotImplementedError``.
     """
@@ -304,11 +356,15 @@ def count2(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
     if backend not in (None, "cuda", "gpu", "cpu"):
         raise NotImplementedError(f"unknown backend {backend!r}")
     particles = _prepare(particles)
+    ells, los = _pole_of(battrs)
     counts, norm_value, attrs = _counts_and_norm(
-        particles, battrs, mattrs, mode="hard", soft_alpha=0.5, norm=norm
+        particles, battrs, mattrs, mode="hard", soft_alpha=0.5, norm=norm,
+        ells=ells, los=los,
     )
+    if ells is not None:
+        attrs = dict(attrs, ells=list(ells), los=los)
     return {"weight": _to_count2(
-        counts=counts, norm=norm_value, battrs=battrs, attrs=attrs
+        counts=counts, norm=norm_value, battrs=battrs, attrs=attrs, ells=ells
     )}
 
 
@@ -347,17 +403,21 @@ def count2_soft(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
                 soft_mu_edges=None, soft_alpha=None, backend=None, **kwargs):
     """Soft (width-scaled Gaussian) pair counts in ``lsstypes.Count2`` form.
 
-    Drop-in for :func:`cucount.types.count2_soft` on the isotropic axis.  The
-    estimator is cucount's ``soft_norm='gaussian'`` quadrature kernel with
-    ``soft_pad=0``: ``W_b(r) = A_b exp(-(r-c_b)^2 / (2 sigma_b^2))`` with
-    ``sigma_b = soft_alpha * ds_b``.  ``soft_sigma=None`` means half a bin,
-    matching cucount; a scalar or per-bin array with a constant
-    ``sigma_b / ds_b`` is translated to ``soft_alpha``.
+    Drop-in for :func:`cucount.types.count2_soft` on the s axis, with or
+    without a pole axis.  The estimator is cucount's ``soft_norm='gaussian'``
+    quadrature kernel with ``soft_pad=0``: ``W_b(r) = A_b exp(-(r-c_b)^2 /
+    (2 sigma_b^2))`` with ``sigma_b = soft_alpha * ds_b``.  ``soft_sigma=None``
+    means half a bin, matching cucount; a scalar or per-bin array with a
+    constant ``sigma_b / ds_b`` is translated to ``soft_alpha``.  With
+    ``BinAttrs(s=edges, pole=(ells, los))`` the separation window is multiplied
+    by the renormalised mu-quadrature profile ``M_l(mu)`` (``M_0 == 1``) and a
+    ``Count2Poles`` is returned.
 
     ``soft_cutoff``/``soft_taps``/``soft_accum`` are speed/precision knobs of
     cucount's kernel; jzradius's kernel has its own (already validated) taps.
-    A non-default ``soft_cutoff`` or a ``soft_norm`` other than ``'gaussian'``
-    would change the numbers, so they raise.
+    A non-default ``soft_cutoff``, a non-default mu quadrature, or a
+    ``soft_norm`` other than ``'gaussian'`` would change the numbers, so they
+    raise.
     """
     _check_kwargs(kwargs, ())
     if wattrs is not None:
@@ -380,18 +440,25 @@ def count2_soft(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
         raise NotImplementedError(
             "jzradius's tap window is fixed at soft_cutoff=1e-13"
         )
-    if soft_mu_sigma is not None or soft_mu_bins or soft_mu_edges is not None:
-        raise NotImplementedError("jzradius has no mu/pole axis")
+    if soft_mu_edges is not None or soft_mu_sigma is not None or soft_mu_bins not in (0, 40):
+        raise NotImplementedError(
+            "jzradius's multipole quadrature is fixed at cucount's defaults: "
+            "40 mu cells over [-1, 1] with sigma_mu = half a cell"
+        )
     if backend not in (None, "cuda", "gpu", "cpu"):
         raise NotImplementedError(f"unknown backend {backend!r}")
     particles = _prepare(particles)
+    ells, los = _pole_of(battrs)
     alpha = _resolve_soft_alpha(battrs, soft_sigma, soft_alpha)
     counts, norm_value, attrs = _counts_and_norm(
-        particles, battrs, mattrs, mode="gaussian", soft_alpha=alpha, norm=norm
+        particles, battrs, mattrs, mode="gaussian", soft_alpha=alpha, norm=norm,
+        ells=ells, los=los,
     )
     attrs = dict(attrs, soft_alpha=alpha, soft_sigma=(
         None if soft_sigma is None else np.asarray(soft_sigma).tolist()
     ), soft_norm="gaussian")
+    if ells is not None:
+        attrs = dict(attrs, ells=list(ells), los=los)
     return {"weight": _to_count2(
-        counts=counts, norm=norm_value, battrs=battrs, attrs=attrs
+        counts=counts, norm=norm_value, battrs=battrs, attrs=attrs, ells=ells
     )}

@@ -540,3 +540,42 @@ the adjoint fields differed: both were correct for their own loss (verified
 against central finite differences at N=2e5), but the small smooth count
 difference sat at the range edges where `dW/dr` is largest, so individual
 gradient components differed by up to 100x.
+
+## D027 — Deliberate differences from cucount/pyfcfc on the multipole axis (accepted)
+
+Status: **accepted**, documented rather than "fixed", because matching would
+either add buffer bins to the estimator or remove a deliberate simplification.
+The numeric comparisons in `scripts/compare_anisotropic_oracles.py` and
+`tests/test_multipoles.py` use cucount's *matching* configuration.
+
+* **No soft padding.** jzradius has no buffer bins, i.e. `soft_pad=0`.  cucount
+  pads by two kernel widths by default.  On the isotropic axis the difference
+  is `~1e-13` on the LRG catalogue (D026); the outer-bin sensitivity of the
+  quadrupole is measured in the comparison script before any parity claim.
+* **Fixed mu quadrature.** 40 cells over `[-1, 1]`, `sigma_mu` = half a cell,
+  taps below `1e-13`, matching cucount's defaults.  A non-default
+  `soft_mu_sigma`/`soft_mu_bins`/`soft_mu_edges` raises instead of silently
+  producing a different estimator.
+* **No zero-lag term.** jzradius enumerates unique pairs only, so the
+  autocorrelation never contains the `(i, i)` pair and no `(2l+1)P_l(0)`
+  correction is needed.  cucount subtracts that term explicitly; with the
+  documented doubling of our autocorrelation counts the results agree.
+* **Container shape.** The array API squeezes a single requested ell for
+  backward compatibility (`(n_bins, 1) -> (n_bins,)`).  `jzradius.types`
+  mirrors cucount and always returns `Count2Poles` when a pole axis is present,
+  including a single ell.
+* **Local LOS frame.** `midpoint`/`firstpoint`/`endpoint` normalise the
+  *stored* positions, not their periodic images; the wrap applies to the
+  separation only.  This is cucount's convention, and it costs the folded-image
+  fast path for those LOS in a periodic box (a performance, not a numerical,
+  difference).
+* **float32.** Supported and tested, but sky/local-LOS Cartesian coordinates
+  are O(1e3) Mpc, so float32 quantises positions at `~1e-4` Mpc.  float64 is
+  the recommended dtype for that regime.
+* **pyfcfc comparison is quadrature-limited.** FCFC's `boxes` kernel bins
+  `|mu|` on a grid that is capped at ~200 usable cells, so the even hard
+  poles it reports carry a `|mu|` quadrature error (`~1e-4..1e-2` depending on
+  the signal); its raw counts are
+  `pairs['DD'] * normalization['DD']`, already ordered and folded, so no
+  factor of two is applied.  FCFC's soft kernel is softmax-normalised and is
+  therefore not an oracle for the width-scaled `mode='gaussian'`.

@@ -1,0 +1,285 @@
+#!/usr/bin/env python
+"""Compare jzradius multipoles against cucount and pyfcfc.
+
+Oracle matrix (``PLAN_MULTIPOLES.md`` section 3): cucount serves hard and soft
+s-axis poles for every line of sight; pyfcfc serves even *hard* poles for a
+periodic box with a z line of sight, by integrating its ``(s, mu)`` counts.
+pyfcfc's soft kernel is softmax-normalised, so it is not an oracle for
+jzradius's width-scaled ``mode='gaussian'``.  Anything outside that matrix is
+printed as ``n/a`` instead of being skipped silently.
+
+Run it on a GPU node (jzradius builds its own tree; cucount is the oracle)::
+
+    srun -p gpu --gpus=l40s:1 -w gn01 -n1 -c8 -t 0:20:00 --mem=16G \\
+        env CUCOUNT_ROOT=/home/dforero/coder/cucount_dev \\
+        PYFCFC=/home/dforero/coder/jzradius_dev/.pyfcfc_simd_lto \\
+        PYTHONPATH=/home/dforero/coder/jzradius_dev/jzradius \\
+        .venv/bin/python scripts/compare_anisotropic_oracles.py --ells 0,2,4
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+# A source checkout of cucount must win over an older editable install.
+_ROOT = os.environ.get("CUCOUNT_ROOT")
+if _ROOT:
+    sys.meta_path[:] = [
+        f for f in sys.meta_path
+        if "ScikitBuildRedirectingFinder" not in type(f).__name__
+    ]
+    sys.path.insert(0, os.path.join(_ROOT, ".devlib"))
+    sys.path.insert(0, _ROOT)
+if os.environ.get("PYFCFC"):
+    sys.path.insert(0, os.environ["PYFCFC"])
+
+import numpy as np
+
+import jax
+import jax.numpy as jnp
+
+from jzradius.histogram import radius_softmax_histogram
+
+
+def _rel(a, b):
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    scale = np.max(np.abs(b))
+    return float(np.max(np.abs(a - b)) / scale) if scale else float("nan")
+
+
+def _jz(pos, edges, args, weights):
+    return np.asarray(
+        radius_softmax_histogram(
+            jnp.asarray(pos),
+            bin_edges=edges,
+            boxsize=args.box,
+            r_max=float(edges[-1]),
+            mode=args.mode,
+            soft_alpha=args.soft_alpha,
+            weights_query=jnp.asarray(weights),
+            weights_source=jnp.asarray(weights),
+            self_query=True,
+            pair_convention="unique",
+            ells=tuple(args.ells),
+            los=args.los,
+            max_work_items=int(args.max_work_items),
+        )
+    )
+
+
+def _cucount(pos, edges, args, weights):
+    import cucount.jax as cj
+
+    p = cj.Particles(positions=jnp.asarray(pos), weights=jnp.asarray(weights))
+    battrs = cj.BinAttrs(s=edges, pole=(tuple(args.ells), args.los))
+    mattrs = cj.MeshAttrs(p, p, boxsize=args.box, battrs=battrs, periodic=True)
+    if args.mode == "hard":
+        out = cj.count2(p, p, battrs=battrs, mattrs=mattrs)["weight"]
+    else:
+        out = cj.count2_soft(
+            p, p, battrs=battrs, mattrs=mattrs, soft_norm="gaussian",
+            soft_accum="float64", soft_pad=0.0,
+        )["weight"]
+    return np.asarray(out)
+
+
+def _pyfcfc(pos, edges, args, weights):
+    """Even hard multipoles from pyfcfc's ``(s, mu)`` counts, z LOS only.
+
+    FCFC bins pairs by ``|mu|`` in ``[0, 1)`` and counts both orderings, so
+    for even ``l`` the signed-mu integral is just ``sum_j C_j P_l(mu_j)``
+    (no extra factor of two), evaluated as a finite-mu quadrature.  Odd
+    moments cannot be recovered from the folded ``|mu|`` axis.
+    """
+    if args.los != "z" or args.mode != "hard":
+        return None
+    from numpy.polynomial.legendre import Legendre
+    from pyfcfc.boxes import py_compute_cf
+
+    n_mu = int(args.nmu)
+    res = py_compute_cf(
+        [np.asarray(pos, dtype=np.float64)],
+        [np.asarray(weights, dtype=np.float64)],
+        np.asarray(edges, dtype=np.float64),
+        None,
+        n_mu,
+        label=["A"],
+        bin=1,
+        pair=["AA"],
+        box=float(args.box),
+        verbose=False,
+    )
+    # `pairs` carries the normalisation; the raw counts are their product.
+    raw = np.asarray(res["pairs"]["AA"]) * np.asarray(
+        res["normalization"]["AA"]
+    )
+    mu = 0.5 * (
+        np.asarray(res["pairs"]["mumin"][0])
+        + np.asarray(res["pairs"]["mumax"][0])
+    )
+    out = np.full((len(edges) - 1, len(args.ells)), np.nan)
+    for ill, ell in enumerate(args.ells):
+        if ell % 2:
+            continue
+        out[:, ill] = (2 * ell + 1) * (raw @ Legendre.basis(ell)(mu))
+    return out
+
+
+def _time(fn, *a, repeats=3):
+    out = fn(*a)
+    if hasattr(out, "block_until_ready"):
+        out.block_until_ready()
+    ts = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        out = fn(*a)
+        if hasattr(out, "block_until_ready"):
+            out.block_until_ready()
+        ts.append(time.perf_counter() - t0)
+    return float(np.median(ts))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--n", type=int, default=200_000)
+    ap.add_argument("--box", type=float, default=2000.0)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--rmin", type=float, default=None, help="default 0.01*box")
+    ap.add_argument("--rmax", type=float, default=None, help="default 0.10*box")
+    ap.add_argument("--nbins", type=int, default=12)
+    ap.add_argument("--ells", type=lambda s: [int(x) for x in s.split(",")],
+                    default=[0, 2, 4])
+    ap.add_argument("--los", default="z")
+    ap.add_argument("--mode", choices=("hard", "gaussian"), default="hard")
+    ap.add_argument("--soft-alpha", type=float, default=0.5)
+    ap.add_argument("--nmu", type=int, default=200,
+                    help="|mu| bins for the pyfcfc quadrature (even hard poles); "
+                         "FCFC returns empty counts above ~200")
+    ap.add_argument("--float32", action="store_true",
+                    help="run jzradius in float32 (cucount oracle stays float64)")
+    ap.add_argument("--clustered", action="store_true",
+                    help="20 Gaussian clusters (sigma=6) instead of uniform; "
+                         "the pyfcfc column needs a non-zero signal to be "
+                         "meaningful")
+    ap.add_argument("--time", action="store_true", help="time jzradius/cucount")
+    ap.add_argument("--max-work-items", type=int, default=1 << 22,
+                    help="traversal work-item cap (raise for deep pairs lists)")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+
+    jax.config.update("jax_enable_x64", not args.float32)
+    rmin = 0.01 * args.box if args.rmin is None else args.rmin
+    rmax = 0.10 * args.box if args.rmax is None else args.rmax
+    edges = np.linspace(rmin, rmax, args.nbins + 1)
+
+    rng = np.random.default_rng(args.seed)
+    if args.clustered:
+        centres = rng.uniform(0.0, args.box, size=(20, 3))
+        per = max(1, args.n // 20)
+        pos = np.concatenate(
+            [c + rng.normal(0.0, 6.0, size=(per, 3)) for c in centres]
+        ) % args.box
+        weights = rng.uniform(0.5, 1.5, size=(len(pos),))
+    else:
+        pos = rng.uniform(0.0, args.box, size=(args.n, 3))
+        weights = rng.uniform(0.5, 1.5, size=(args.n,))
+    dtype = jnp.float32 if args.float32 else jnp.float64
+    pos_j = jnp.asarray(pos, dtype=dtype)
+    w_j = jnp.asarray(weights, dtype=dtype)
+
+    ours = np.asarray(_jz(pos_j, edges, args, w_j))
+    # cucount reports an autocorrelation as ordered pairs; our unique
+    # enumeration doubles into it.
+    ours = 2.0 * ours
+
+    cc = _cucount(pos, edges, args, weights)
+    pf = None
+    need_pf = (args.mode == "hard" and args.los == "z" and
+               any(ell % 2 == 0 for ell in args.ells))
+    if need_pf:
+        pf = _pyfcfc(pos, edges, args, weights)
+    rows = []
+    for ill, ell in enumerate(args.ells):
+        row = {
+            "ell": ell,
+            "los": args.los,
+            "mode": args.mode,
+            "vs_cucount": _rel(ours[:, ill], cc[:, ill]),
+            "vs_pyfcfc": None,
+            "pyfcfc_note": "",
+        }
+        if ell % 2:
+            row["pyfcfc_note"] = "odd ell: no pyfcfc oracle"
+        elif args.los != "z":
+            row["pyfcfc_note"] = f"los={args.los}: pyfcfc boxes are z only"
+        elif args.mode != "hard":
+            row["pyfcfc_note"] = (
+                f"mode={args.mode}: pyfcfc's soft kernel is softmax-normalised"
+            )
+        elif pf is None:
+            row["pyfcfc_note"] = "no pyfcfc oracle"
+        else:
+            # The (s, mu) integration is a finite-mu approximation.
+            row["vs_pyfcfc"] = _rel(ours[:, ill], pf[:, ill])
+        rows.append(row)
+
+    if args.time:
+        import cucount.jax as cj
+
+        p = cj.Particles(positions=pos_j, weights=w_j)
+        battrs = cj.BinAttrs(s=edges, pole=(tuple(args.ells), args.los))
+        mattrs = cj.MeshAttrs(p, p, boxsize=args.box, battrs=battrs,
+                              periodic=True)
+        if args.mode == "hard":
+            cc_fn = lambda: cj.count2(p, p, battrs=battrs, mattrs=mattrs)["weight"]
+        else:
+            cc_fn = lambda: cj.count2_soft(
+                p, p, battrs=battrs, mattrs=mattrs, soft_norm="gaussian",
+                soft_accum="float64", soft_pad=0.0,
+            )["weight"]
+        jz_raw = lambda x, w: radius_softmax_histogram(
+            x, bin_edges=edges, boxsize=args.box, r_max=float(edges[-1]),
+            mode=args.mode, soft_alpha=args.soft_alpha,
+            weights_query=w, weights_source=w, self_query=True,
+            pair_convention="unique", ells=tuple(args.ells), los=args.los,
+            max_work_items=int(args.max_work_items),
+        )
+        jz_fn = jz_raw if jax.default_backend() == "cpu" else jax.jit(jz_raw)
+        jz_fn(pos_j, w_j).block_until_ready()
+        cc_fn().block_until_ready()
+        jz_seconds = _time(jz_fn, pos_j, w_j)
+        cc_seconds = _time(cc_fn)
+        for row in rows:
+            row["jz_seconds"] = jz_seconds
+            row["cucount_seconds"] = cc_seconds
+
+    if args.json:
+        print(json.dumps({"config": vars(args), "rows": rows}, indent=2))
+        return 0
+
+    print(f"n={args.n} box={args.box} mode={args.mode} los={args.los} "
+          f"dtype={'float32' if args.float32 else 'float64'}")
+    header = f"{'ell':>3} {'vs cucount':>12} {'vs pyfcfc':>12}"
+    if args.time:
+        header += f" {'jz (s)':>9} {'cucount (s)':>12}"
+    print(header)
+    for row in rows:
+        cc_s = f"{row['vs_cucount']:.3e}"
+        pf_s = ("n/a" if row["vs_pyfcfc"] is None
+                else f"{row['vs_pyfcfc']:.3e}")
+        line = f"{row['ell']:>3} {cc_s:>12} {pf_s:>12}"
+        if args.time:
+            line += f" {row['jz_seconds']:>9.4f} {row['cucount_seconds']:>12.4f}"
+        if row["pyfcfc_note"]:
+            line += f"   # {row['pyfcfc_note']}"
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

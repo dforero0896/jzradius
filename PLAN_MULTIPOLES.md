@@ -1,18 +1,20 @@
 # Plan: anisotropic pair counts — multipoles, theta and (s_perp, pi)
 
-Status: **in progress**.  M1/M2 (hard multipoles, all LOS) and M3 (soft
-multipoles, `gaussian` and `softmax`) are implemented and validated against
-cucount on the GPU; M4-M7 remain.
+Status: **in progress**.  M1/M2 (hard multipoles, all LOS), M3 (soft
+multipoles, `gaussian` and `softmax`) and M4 (pole frontend, oracle harness,
+docs) are implemented and validated against cucount on the GPU; M5-M7 remain.
 
 ## 1. Where things stand
 
-jzradius counts one isotropic separation axis only.  `radius_softmax_histogram`
-takes `bin_edges` and returns `(n_bins,)`; the kernels never compute a
-line-of-sight angle or a second binning coordinate.  The cucount-style frontend
-(`jzradius/types.py`) rejects `BinAttrs(pole=...)`, `theta`, `rp` and `pi` with
-`NotImplementedError`, and `docs/limitations.md` records the gap.  (`PLAN.md`'s
-"multipole" exclusion refers to fast multipole *expansions*, not redshift-space
-multipoles, and is unrelated.)
+jzradius counts the isotropic separation axis, and since M1-M3 it also counts
+redshift-space multipoles on the same s bins.  `radius_softmax_histogram` takes
+`bin_edges`, optional `ells` and a `los`, and returns `(n_bins,)` without a
+pole axis and `(n_bins, n_ells)` with one.  The cucount-style frontend
+(`jzradius/types.py`) serves `BinAttrs(s=edges, pole=(ells, los))` as a
+`Count2Poles` and still rejects `theta`, `rp`/`pi` and `mu` as a binning axis
+with `NotImplementedError`; `docs/limitations.md` records the remaining gaps.
+(`PLAN.md`'s "multipole" exclusion refers to fast multipole *expansions*, not
+redshift-space multipoles, and is unrelated.)
 
 The target is parity with `cucount`'s hard kernels and with the pyfcfc/pycorr
 conventions, since the frontend is meant to be a drop-in.  Three binning
@@ -217,13 +219,17 @@ than a shared bug.  What it can and cannot validate must be stated up front:
 * **Hard multipoles, periodic cubic, `los='z'`, even `ell` only.**
   `pyfcfc.boxes.py_compute_cf(..., bin=1, nmu=N, multipole=[0, 2, 4],
   pair=['DD'], label=[...], box=L)` takes periodic-box coordinates with
-  "the z axis along the line of sight" and returns raw pair counts
-  `pairs['DD']` with shape `(ns, nmu)` plus `normalization`.  pyfcfc folds
-  `mu` to `[0, 1]` (`mu` is the absolute value), exactly as FCFC's own
-  `eval_cf_mp` does with `fac = (2*ell+1)/nmu` and `mu = (j+0.5)/nmu`; the
-  oracle multipole is `sum_j fac * P_ell(mu_j) * pairs[:, j]`.  This is the
-  independent check for the **periodic cubic + z-LOS** case, the one the
-  current benchmarks use.
+  "the z axis along the line of sight".  Verified empirically (D027, M4):
+  `pairs['DD']` is already normalised, so the raw ordered counts are
+  `pairs['DD'] * normalization['DD']`; they have shape `(ns, nmu)`, both
+  orderings are included, and `mu` is folded to `|mu|` in `[0, 1)`
+  (`mu = (j+0.5)/nmu`).  The oracle multipole is therefore
+  `sum_j (2*ell+1) * P_ell(mu_j) * raw[:, j]` — no extra factor of two (the
+  fold is already ordered), and no `1/nmu` (the cells hold counts, not a
+  density).  This is the independent check for the **periodic cubic + z-LOS**
+  case.  FCFC's `|mu|` grid is capped (~200 usable bins; larger requests
+  return empty counts), so the comparison is quadrature-limited at the
+  ~1e-4..1e-2 level depending on how much signal the catalogue has.
 * **Hard multipoles, survey/sky, local LOS, even `ell` only.**
   `pyfcfc.sky.py_compute_cf(...)` is the survey-like component: no periodic
   wrap, positions may be `{RA, Dec, redshift}` converted internally
@@ -655,7 +661,7 @@ and theta (via `compute_wtheta`); publish the table in `docs/benchmarks.md`.  A 
 | M1 | API, config, FFI attrs, ells buffer, output shapes, `ell=0` fast path, cucount/pyfcfc oracle harness, validation, geometry (`boxsize` 3-vector + `periodic` flag) | `histogram.py`, `ffi.py`, `config.py`, `traversal.py`, `cpu_path.py`, `src/*` | 3-4 d |
 | M2 | hard forward + backward (geometry, Legendre, dmu), CPU parity vs oracle and cucount | `jzradius_kernels.cuh`, `jzradius_cuda.cu`, `jzradius_cpu.cpp` | 2-3 d |
 | M3 | soft forward + backward (mu grid/profile, renormalisation, dM/dmu), adjoint tests | same | 3-4 d |
-| M4 | `jzradius.types` poles, the cucount/pyfcfc oracle comparison script, docs, benchmark table, D-note for any deliberate differences | `types.py`, `scripts/compare_anisotropic_oracles.py`, `docs/*`, `benchmarks/*` | 3 d |
+| M4 | `jzradius.types` poles, the cucount/pyfcfc oracle comparison script, docs, benchmark table, D-note for any deliberate differences | `types.py`, `scripts/compare_anisotropic_oracles.py`, `docs/*`, `benchmarks/*` | 3 d (done) |
 | M5 | two-axis binning machinery (`binning`, second edges buffer, output shapes), `theta` hard forward + backward, angular traversal/chord window, oracle + FD tests | `histogram.py`, `ffi.py`, `config.py`, `reference.py`, `traversal.py`, `src/*`, `types.py` | 3-4 d |
 | M6 | `(rp, pi)` hard forward + backward, signed `pi`, LOS/jacobian, cucount + pyfcfc tests | same | 3 d |
 | M7 | soft `theta` and soft `rp`/`pi` (width-scaled Gaussian and softmax), tap caps, pyfcfc-softmax tests where applicable (otherwise unoracled), benchmarks | same | 4 d |
