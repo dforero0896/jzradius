@@ -112,6 +112,27 @@ def _jz_theta(pos, edges, args, weights):
     )
 
 
+def _jz_rp_pi(pos, rp_edges, pi_edges, args, weights):
+    """Atomic hard (s_perp, pi) counts (unique pairs; the caller doubles)."""
+    return radius_softmax_histogram(
+        pos, bin_edges=rp_edges, bin_edges2=pi_edges, binning="rp_pi",
+        boxsize=args.box, mode="hard", los=args.los,
+        weights_query=weights, weights_source=weights, self_query=True,
+        pair_convention="unique",
+        max_work_items=int(args.max_work_items),
+    )
+
+
+def _cucount_rp_pi(pos, rp_edges, pi_edges, args, weights):
+    import cucount.jax as cj
+
+    p = cj.Particles(positions=pos, weights=weights)
+    battrs = cj.BinAttrs(rp=(rp_edges, args.los), pi=(pi_edges, args.los))
+    mattrs = cj.MeshAttrs(p, p, boxsize=args.box, battrs=battrs,
+                          periodic=True)
+    return np.asarray(cj.count2(p, p, battrs=battrs, mattrs=mattrs)["weight"])
+
+
 def _pyfcfc_theta(pos, edges, weights):
     """Ordered hard theta counts from pyfcfc's unit-sphere chord reduction."""
     from pyfcfc.utils import compute_wtheta
@@ -192,8 +213,12 @@ def main(argv=None):
     ap.add_argument("--n", type=int, default=200_000)
     ap.add_argument("--box", type=float, default=2000.0)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--binning", choices=("s", "theta"), default="s",
-                    help="theta: unit-sphere angular counts (pyfcfc only)")
+    ap.add_argument("--binning", choices=("s", "theta", "rp_pi"), default="s",
+                    help="theta: unit-sphere angular counts (pyfcfc only); "
+                         "rp_pi: hard Cartesian projections vs cucount")
+    ap.add_argument("--pi-rmax", type=float, default=None,
+                    help="rp_pi: |pi| upper edge (default --rmax); pi bins are "
+                         "symmetric, --nbins applies to rp")
     ap.add_argument("--rmin", type=float, default=None,
                     help="default 0.01*box (s) or 1 deg (theta)")
     ap.add_argument("--rmax", type=float, default=None,
@@ -223,6 +248,9 @@ def main(argv=None):
     if args.binning == "theta":
         rmin = 1.0 if args.rmin is None else args.rmin
         rmax = 20.0 if args.rmax is None else args.rmax
+    elif args.binning == "rp_pi":
+        rmin = 0.0 if args.rmin is None else args.rmin
+        rmax = 0.10 * args.box if args.rmax is None else args.rmax
     else:
         rmin = 0.01 * args.box if args.rmin is None else args.rmin
         rmax = 0.10 * args.box if args.rmax is None else args.rmax
@@ -254,6 +282,54 @@ def main(argv=None):
     dtype = jnp.float32 if args.float32 else jnp.float64
     pos_j = jnp.asarray(pos, dtype=dtype)
     w_j = jnp.asarray(weights, dtype=dtype)
+
+    if args.binning == "rp_pi":
+        rp_edges = np.linspace(rmin, rmax, args.nbins + 1)
+        pi_max = rmax if args.pi_rmax is None else args.pi_rmax
+        pi_edges = np.linspace(-pi_max, pi_max, 2 * args.nbins + 1)
+        ours = 2.0 * np.asarray(
+            _jz_rp_pi(pos_j, rp_edges, pi_edges, args, w_j)
+        )
+        ref = _cucount_rp_pi(pos, rp_edges, pi_edges, args, weights)
+        rel = _rel(ours, ref)
+        worst = np.unravel_index(int(np.argmax(np.abs(ours - ref))),
+                                 ours.shape)
+        row = {
+            "binning": "rp_pi",
+            "los": args.los,
+            "mode": "hard",
+            "oracle": "cucount.jax.count2",
+            "max_rel": rel,
+            "worst_bin": [int(worst[0]), int(worst[1])],
+        }
+        if args.time:
+            jz_fn = jax.jit(
+                lambda x, w: radius_softmax_histogram(
+                    x, bin_edges=rp_edges, bin_edges2=pi_edges,
+                    binning="rp_pi", boxsize=args.box, mode="hard",
+                    los=args.los, weights_query=w, weights_source=w,
+                    self_query=True, pair_convention="unique",
+                    max_work_items=int(args.max_work_items),
+                )
+            )
+            cc_fn = lambda: _cucount_rp_pi(
+                pos, rp_edges, pi_edges, args, weights
+            )
+            jz_fn(pos_j, w_j).block_until_ready()
+            cc_fn()
+            row["jz_seconds"] = _time(jz_fn, pos_j, w_j)
+            row["cucount_seconds"] = _time(cc_fn)
+        if args.json:
+            print(json.dumps({"config": vars(args), "rows": [row]}, indent=2))
+            return 0
+        print(f"n={args.n} binning=rp_pi rp_bins={args.nbins} "
+              f"pi_bins={pi_edges.size - 1} los={args.los} "
+              f"dtype={'float32' if args.float32 else 'float64'}")
+        print(f"max rel diff vs cucount: {rel:.3e} (bin {worst})")
+        if args.time:
+            print(f"jz {row['jz_seconds']:.4f} s   "
+                  f"cucount {row['cucount_seconds']:.4f} s")
+        return 0
 
     if args.binning == "theta":
         ours = 2.0 * np.asarray(_jz_theta(pos_j, edges, args, w_j))

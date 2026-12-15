@@ -217,17 +217,18 @@ is pending `docs/validation-plan.md` V2.
 - Timing (not a correctness gate) is in `docs/benchmarks.md`; the recorded table
   reflects the M9.1 host-side construction, see item 11.
 
-## `jzradius.types` has no angular or projected axes
+## `jzradius.types`: what the frontend does not serve
 
 The cucount-style frontend (`docs/lsstypes.md`) serves `BinAttrs(s=...)` with
-an optional `pole=(ells, los)` axis, and plain weights.  `mu` as a *binning*
-axis, `theta`, `(rp, pi)`, jackknife splits, selections, spin/bitwise weights
-and `count3` are not implemented; the wrappers raise `NotImplementedError`
-instead of silently counting something else.  An anisotropic `boxsize` also
-raises: the kernels currently assume a cubic box.
+an optional `pole=(ells, los)` axis, `BinAttrs(theta=...)` on unit-vector
+positions and hard `BinAttrs(rp=(edges, los), pi=(edges, los))`, always with
+plain weights.  `mu` as a *binning* axis, `k`, jackknife splits, selections,
+spin/bitwise weights and `count3` are not implemented; the wrappers raise
+`NotImplementedError` instead of silently counting something else.  An
+anisotropic `boxsize` also raises: the kernels currently assume a cubic box.
 
-Angular (`theta`) correlations and `(s_perp, pi)` binning are planned next:
-`PLAN_MULTIPOLES.md` at the repository root specifies the hard and soft
-kernels, the LOS/geometry conventions (cucount compatible), the adjoint, the
-oracles (cucount and pyfcfc, including what each can and cannot validate) and
-the validation/benchmark gates.
+Soft `theta` and soft `(rp, pi)` are the remaining M7 items of
+`PLAN_MULTIPOLES.md` and raise rather than falling back to a different
+estimator.  That plan also records the LOS/geometry conventions (cucount
+compatible), the adjoint, the oracles (cucount and pyfcfc, including what each
+can and cannot validate) and the validation/benchmark gates.

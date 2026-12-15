@@ -23,6 +23,7 @@ from .config import (
     validate_temperature,
 )
 from .histogram import radius_softmax_histogram
+from .projected import landy_szalay, projected_wp
 from .mesh import create_sharding_mesh
 from .errors import (
     ApproximateModeWarning,
@@ -89,12 +90,14 @@ __all__ = [
     "gaussian_logits",
     "gaussian_weights",
     "histogram_vjp_r",
+    "landy_szalay",
     "logits",
     "logits_derivative",
     "math",
     "periodic_delta",
     "periodic_distance",
     "periodic_distance_matrix",
+    "projected_wp",
     "radius_softmax_histogram",
     "r_safe",
     "reference",

@@ -583,3 +583,48 @@ The numeric comparisons in `scripts/compare_anisotropic_oracles.py` and
   `pairs['DD'] * normalization['DD']`, already ordered and folded, so no
   factor of two is applied.  FCFC's soft kernel is softmax-normalised and is
   therefore not an oracle for the width-scaled `mode='gaussian'`.
+
+## D028 — Cartesian projections `(rp, pi)`
+
+* **Signed `pi`.** jzradius bins the signed parallel separation, exactly like
+  cucount; the sign is part of the bin index.  pyfcfc's `(s_perp, pi)` output
+  folds to `|pi|`, so a comparison must sum our `+pi` and `-pi` bins before it
+  is meaningful (`scripts/compare_anisotropic_oracles.py` does that for the
+  folded oracle and states so in its output).
+* **Self-correlations store half in each orientation.** For an unordered pair
+  the two orientations usually land in different `pi` bins, so the unique-pair
+  count stores `0.5` in each.  The documented doubling of an autocorrelation
+  then reproduces cucount's ordered counts bin by bin (including `pi ~ 0`,
+  where both halves hit the same bin).
+* **Hard only.** `mode="hard"` is implemented; soft `(rp, pi)` (and soft
+  `theta`) is M7 and raises `NotImplementedError` rather than silently using a
+  different estimator.  `ells` and `binning="theta"` are likewise rejected on
+  this axis.
+* **No coordinate gradients.** The hard 2-D bin assignment is piecewise
+  constant in the positions, so position cotangents are exactly zero; the
+  weight cotangents are the exact derivative of the count.
+* **Shared histogram.** The per-block shared histogram is `n_rp * n_pi`
+  doubles.  A dense grid (e.g. 100x100) can exceed the per-block budget; use a
+  coarser grid or a smaller `leaf_size` until the global-atomic fallback lands.
+
+## D029 — Role order of a self-pair in the forward (fixed)
+
+`pair_convention="unique"` counts each unordered pair once, and the roles are
+`(query, source) = (smaller input index, larger input index)` (D010).  The
+backward pass always implemented that rule, but the **CUDA forward** picked the
+roles from the *tree* order instead: the pair weight was `wq[i]*ws[j]` with
+`i` the smaller *sorted* index.
+
+* With `wq == ws` the value is unchanged (the product is symmetric), so every
+  count-based oracle still matched and the bug only showed up in the adjoint of
+  a self-correlation: the analytic gradient no longer matched a central
+  difference of the counts (it disagreed by up to a factor of ~4 on the test
+  cloud), and the forward returned a tree-permutation-dependent answer when
+  `wq != ws`.
+* The forward now canonicalises the roles exactly like the backward (weights,
+  `d` sign and the two positions for the LOS/multipole kernels).  The CPU
+  mirror does the same, including in the `rp_pi` and soft-multipole branches.
+* The hard/multipole counts are bit-identical to before for `wq == ws`, so no
+  benchmark or oracle table changed; only the asymmetric-weight forward and the
+  self-query weight gradient changed (both are now correct and match finite
+  differences to ~1e-10).

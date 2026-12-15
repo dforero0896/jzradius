@@ -73,7 +73,14 @@ struct Params {
   int32_t n_ells;        // number of requested multipole orders (>= 1)
   int32_t ell_max;       // largest ell in `ells`, for the Legendre recurrence
   int32_t los;           // kLos* above; only read when ell_max > 0
+  int32_t n_bins2;       // second binning axis (rp_pi): pi bins
+  int32_t rp_pi;         // 1: bin by (s_perp, pi) instead of s
 };
+
+// Cells in one per-block/flat histogram.
+JZ_HD inline int32_t hist_cells(const Params& p) {
+  return p.rp_pi ? p.n_bins * p.n_bins2 : p.n_bins * p.n_ells;
+}
 
 JZ_HD inline double clamp_unit(double x) {
   return x > 1.0 ? 1.0 : (x < -1.0 ? -1.0 : x);
@@ -125,22 +132,21 @@ JZ_HD inline void normalize3(const double v[3], double* out, double* norm) {
   *norm = n;
 }
 
-// Pair ``mu`` under cucount's LOS conventions.
+// Unit line-of-sight vector under cucount's conventions.
 //
 // ``d`` is the (minimum-image) separation q - s, while ``q`` and ``s`` are the
 // *stored* positions.  cucount normalises the stored positions to unit
 // vectors before projecting, even in a periodic Cartesian box; the periodic
 // wrap is applied to the separation only.  Mirroring that exactly is what
-// makes the multipoles comparable.
+// makes the multipoles and (rp, pi) comparable.
 //
 // When ``grad`` is non-null it receives d(s_parallel)/dx_q and
 // d(s_parallel)/dx_s, so the caller forms
 //     dmu/dx_q = gq / r - mu * d / r^2,
 //     dmu/dx_s = gs / r + mu * d / r^2.
-JZ_HD inline double pair_mu(const double d[3], const double q[3],
-                            const double s[3], int32_t los, double r,
-                            LosGrad* grad) {
-  double u[3];
+JZ_HD inline void los_unit(const double d[3], const double q[3],
+                           const double s[3], int32_t los, double* u,
+                           LosGrad* grad) {
   double gq[3] = {0.0, 0.0, 0.0};
   double gs[3] = {0.0, 0.0, 0.0};
 
@@ -192,14 +198,36 @@ JZ_HD inline double pair_mu(const double d[3], const double q[3],
     }
   }
 
-  const double sp = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
   if (grad != nullptr) {
     for (int c = 0; c < 3; ++c) {
       grad->gq[c] = gq[c];
       grad->gs[c] = gs[c];
     }
   }
+}
+
+JZ_HD inline double pair_mu(const double d[3], const double q[3],
+                            const double s[3], int32_t los, double r,
+                            LosGrad* grad) {
+  double u[3];
+  los_unit(d, q, s, los, u, grad);
+  const double sp = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
   return r > 0.0 ? sp / r : 0.0;
+}
+
+// Signed (s_perp, pi) of one pair.  ``d`` is the jzradius separation
+// ``q - s``; cucount measures ``pi = (s - q) . u``, hence the minus sign.
+// Folded-pi oracles must fold explicitly; ``s_perp`` is non-negative and
+// guarded at the rp = 0 pole where float round-off can make r^2 < pi^2.
+JZ_HD inline void pair_rp_pi(double r, const double d[3], const double q[3],
+                             const double s[3], int32_t los, double* rp,
+                             double* pi) {
+  double u[3];
+  los_unit(d, q, s, los, u, nullptr);
+  const double par = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+  const double perp2 = r * r - par * par;
+  *pi = -par;  // cucount's orientation: (s - q) . u
+  *rp = perp2 > 0.0 ? sqrt(perp2) : 0.0;
 }
 
 JZ_HD inline double mic_component(double d, double boxsize) {
@@ -609,6 +637,73 @@ JZ_HD inline void accumulate_pair_backward_multi(
     atomic_add<T>(dir ? gws : gwq, static_cast<T>(ps * ws_c * A));
     atomic_add<T>(dir ? gwq : gws, static_cast<T>(ps * wq_c * A));
   }
+}
+
+// --- Cartesian projections: (s_perp, pi) ------------------------------------
+//
+// Like the hard-s count, the bin assignment is piecewise constant in the
+// positions, so the coordinate cotangents vanish and only the pair weight
+// carries a derivative.  ``pi`` is signed (cucount); pyfcfc reports |pi|.
+template <typename T, typename TC>
+JZ_HD inline int rp_pi_slot(double r, const double d[3], const double q[3],
+                            const double s[3], const TC* rp_edges, int n_rp,
+                            const TC* pi_edges, int n_pi, int32_t los) {
+  double rp, pi;
+  pair_rp_pi(r, d, q, s, los, &rp, &pi);
+  const int i1 = hard_bin(rp, rp_edges, n_rp);
+  if (i1 < 0) return -1;
+  const int i2 = hard_bin(pi, pi_edges, n_pi);
+  if (i2 < 0) return -1;
+  return i1 * n_pi + i2;
+}
+
+template <typename T, typename TC, typename TG>
+JZ_HD inline void accumulate_pair_forward_rp_pi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* rp_edges, int n_rp, const TC* pi_edges, int n_pi, int32_t los,
+    double pair_weight, double pair_scale, TG* hist, bool symmetrise) {
+  const double scale = pair_weight * pair_scale;
+  if (symmetrise) {
+    // pi is odd under swapping the pair, so the two orientations usually land
+    // in *different* pi bins: store half in each and let the 2x of the
+    // autocorrelation convention reproduce cucount's ordered counts.
+    const int k0 = rp_pi_slot<T, TC>(r, d, q, s, rp_edges, n_rp, pi_edges,
+                                     n_pi, los);
+    if (k0 >= 0) atomic_add<TG>(hist + k0, static_cast<TG>(0.5 * scale));
+    const double dd[3] = {-d[0], -d[1], -d[2]};
+    const int k1 = rp_pi_slot<T, TC>(r, dd, s, q, rp_edges, n_rp, pi_edges,
+                                     n_pi, los);
+    if (k1 >= 0) atomic_add<TG>(hist + k1, static_cast<TG>(0.5 * scale));
+    return;
+  }
+  const int k = rp_pi_slot<T, TC>(r, d, q, s, rp_edges, n_rp, pi_edges, n_pi,
+                                  los);
+  if (k >= 0) atomic_add<TG>(hist + k, static_cast<TG>(scale));
+}
+
+template <typename T, typename TC, typename TG>
+JZ_HD inline void accumulate_pair_backward_rp_pi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* rp_edges, int n_rp, const TC* pi_edges, int n_pi, int32_t los,
+    double wq, double ws, double pair_scale, const TG* g, T* gwq, T* gws,
+    bool symmetrise) {
+  double gk = 0.0;
+  if (symmetrise) {
+    const int k0 = rp_pi_slot<T, TC>(r, d, q, s, rp_edges, n_rp, pi_edges,
+                                     n_pi, los);
+    const double dd[3] = {-d[0], -d[1], -d[2]};
+    const int k1 = rp_pi_slot<T, TC>(r, dd, s, q, rp_edges, n_rp, pi_edges,
+                                     n_pi, los);
+    if (k0 >= 0) gk += 0.5 * static_cast<double>(g[k0]);
+    if (k1 >= 0) gk += 0.5 * static_cast<double>(g[k1]);
+  } else {
+    const int k = rp_pi_slot<T, TC>(r, d, q, s, rp_edges, n_rp, pi_edges,
+                                    n_pi, los);
+    if (k < 0) return;
+    gk = static_cast<double>(g[k]);
+  }
+  atomic_add<T>(gwq, static_cast<T>(pair_scale * ws * gk));
+  atomic_add<T>(gws, static_cast<T>(pair_scale * wq * gk));
 }
 
 // Backward contribution of one accepted pair: position and weight cotangents.

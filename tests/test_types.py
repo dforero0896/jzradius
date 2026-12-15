@@ -123,12 +123,12 @@ def test_soft_padding_feeds_the_outer_bins():
 
 
 def test_soft_pad_equals_an_explicitly_extended_grid():
-    from jzradius.histogram import _soft_continuation_edges
+    from jzradius.histogram import _soft_continuation_edges_eager
 
     rng = np.random.default_rng(5)
     pos = rng.uniform(0.0, 100.0, (256, 3))
     edges = np.linspace(1.0, 25.0, 9)
-    ext, n_low = _soft_continuation_edges(edges, 2.0, 0.5, 100.0)
+    ext, n_low = _soft_continuation_edges_eager(edges, 2.0, 0.5, 100.0)
     assert ext.size > edges.size  # the lower pad would cross zero and is dropped
     kwargs = dict(mode="gaussian", soft_alpha=0.5, boxsize=100.0,
                   weights_query=None, weights_source=None, self_query=True)
@@ -144,10 +144,10 @@ def test_soft_pad_equals_an_explicitly_extended_grid():
 
 
 def test_soft_pad_continuation_follows_a_log_grid():
-    from jzradius.histogram import _soft_continuation_edges
+    from jzradius.histogram import _soft_continuation_edges_eager
 
     edges = np.geomspace(1.0, 25.0, 7)
-    ext, n_low = _soft_continuation_edges(edges, 2.0, 0.5, 0.0)
+    ext, n_low = _soft_continuation_edges_eager(edges, 2.0, 0.5, 0.0)
     assert n_low >= 1
     ratios = np.exp(np.diff(np.log(ext)))
     np.testing.assert_allclose(ratios, ratios[0], rtol=1e-12)
@@ -190,7 +190,7 @@ def test_unsupported_requests_raise():
     p = Particles(positions=pos)
     b = BinAttrs(s=np.linspace(1.0, 10.0, 5))
     m = MeshAttrs(boxsize=100.0)
-    with pytest.raises(NotImplementedError, match="s/theta axes"):
+    with pytest.raises(NotImplementedError, match="s/theta/rp-pi axes"):
         BinAttrs(s=np.linspace(1.0, 10.0, 5), mu=[0.0, 1.0])
     with pytest.raises(NotImplementedError, match="soft_norm"):
         count2_soft(p, battrs=b, mattrs=m, soft_norm="softmax")

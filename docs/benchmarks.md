@@ -692,6 +692,36 @@ srun -p gpu --gpus=l40s:1 -w gn01 -n1 -c8 -t 0:20:00 --mem=32G \
     --binning theta --n 100000 --time
 ```
 
+## Cartesian projections: hard (rp, pi) (M6)
+
+Cubic box, `n=100,000`, 10 linear `rp` bins in `[1, 40]`, 20 signed `pi` bins
+in `[-60, 60]`, unit weights, float64, `pair_convention="unique"` doubled to
+ordered pairs.  The oracle is `cucount.jax.count2` with
+`BinAttrs(rp=(edges, los), pi=(edges, los))`:
+
+| line of sight | max relative count difference vs cucount | jzradius | cucount |
+|---|---|---|---|
+| `z` (global) | **3.9e-15** | **0.0119 s** | 0.0108 s |
+| `midpoint` (local) | **3.7e-15** | **0.0149 s** | 0.0135 s |
+
+Local lines of sight disable the folded-image fast path (cucount's convention
+normalises the *stored* positions), which is why `midpoint` costs ~25% more.
+
+```bash
+export CUCOUNT_ROOT=/home/dforero/coder/cucount_dev
+export PYTHONPATH=$PWD
+srun -p gpu --gpus=l40s:1 -w gn01 -n1 -c8 -t 0:20:00 --mem=32G \
+  ../.venv/bin/python scripts/compare_anisotropic_oracles.py \
+    --binning rp_pi --n 100000 --nbins 10 --rmin 1 --rmax 40 --pi-rmax 60 \
+    --los z --time
+```
+
+`jzradius.projected` turns those counts into the standard projected
+correlation: `landy_szalay` (raw counts plus pair normalisations) and
+`projected_wp(xi, pi_edges)` = `2 * sum_i xi * dpi_i`.
+`examples/projected_correlation.py` runs the whole chain on a toy clustered
+catalogue.
+
 ## Targets from the plan (§21)
 
 - 10^6 particles forward: seconds, not minutes.

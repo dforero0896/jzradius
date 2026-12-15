@@ -84,6 +84,24 @@ just outside the requested range, and the buffer bins are trimmed (the same
 extend-then-trim as cucount).  `soft_pad=0` is the bare-range estimator used by
 the pre-padding comparisons.
 
+## Cartesian projections
+
+`BinAttrs(rp=(rp_edges, los), pi=(pi_edges, los))` (hard counts only) returns a
+`Count2` with `coords=['rp', 'pi']`, signed `pi` (cucount's convention; pyfcfc
+reports `|pi|`, so fold explicitly when comparing) and counts shaped
+`(n_rp, n_pi)`.  The two axes must share one `los`.  `mattrs` may be omitted for
+a non-periodic box.  The autocorrelation doubling and `norm` convention are
+unchanged.
+
+```python
+from jzradius.types import BinAttrs, MeshAttrs, Particles, count2
+
+p = Particles(positions=pos)
+b = BinAttrs(rp=(rp_edges, "z"), pi=(pi_edges, "z"))
+c = count2(p, battrs=b, mattrs=MeshAttrs(boxsize=1000.0))["weight"]
+c.values("counts").shape   # (n_rp, n_pi)
+```
+
 ## Soft options
 
 | argument | behaviour |
@@ -100,8 +118,8 @@ the pre-padding comparisons.
 The shim is deliberately narrow, and every unsupported request raises instead
 of being ignored:
 
-* `mu` as a *binning* axis, `theta` and `k` raise; `theta` and `(rp, pi)` are
-  planned in `PLAN_MULTIPOLES.md`;
+* `mu` as a *binning* axis and `k` raise; `theta` and hard `(rp, pi)` are
+  served (soft `theta`/`rp, pi` are M7 and raise);
 * an anisotropic `boxsize` (unequal components) raises, and `periodic=False`
   is served (with the `r_max <= L/2` rule dropped); an angular mesh is not;
 * no jackknife splits (`spattrs` with `nsplits`), selections (`sattrs`),

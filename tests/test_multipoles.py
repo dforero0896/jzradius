@@ -120,7 +120,10 @@ def test_ell_zero_is_the_isotropic_count():
     )
     ell0 = _ours(pos, pos, edges, w, w, (0,), "z", boxsize)
     assert ell0.shape == base.shape
-    np.testing.assert_array_equal(ell0, base)
+    # The two paths accumulate the same terms in a different order through the
+    # device atomics, so float64 rounding can differ by ~1 ulp; the counts are
+    # identical up to that.
+    np.testing.assert_allclose(ell0, base, rtol=1e-14, atol=1e-13)
 
 
 @pytest.mark.parametrize("los", ["z", "midpoint"])

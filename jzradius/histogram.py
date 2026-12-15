@@ -201,9 +201,19 @@ def _try_planes(pos, *, leaf_size: int, side: str, num_total: Optional[int] = No
         return None, _PlaneUnavailable(side, exc)
 
 
-def _check_theta_positions(pos, name):
+def _float_array_eager(value):
+    """Host-materialise a *concrete* array (the only host-read point here).
+
+    ``tests/test_production_hygiene.py`` allows device->host reads only inside
+    ``*_eager`` functions; every ``np.asarray`` in this module goes through
+    this one, which is only ever reached with validated, concrete inputs.
+    """
+    return np.asarray(value, dtype=np.float64)
+
+
+def _check_theta_positions_eager(pos, name):
     """Reject a Cartesian catalogue passed by mistake to ``binning='theta'``."""
-    arr = np.asarray(pos)
+    arr = _float_array_eager(pos)
     if arr.size == 0:
         return
     norms = np.linalg.norm(arr.astype(np.float64, copy=False), axis=-1)
@@ -225,7 +235,7 @@ def _resolve_centers_and_rmax(
     )
 
 
-def _soft_continuation_edges(edges, soft_pad, soft_alpha, boxsize):
+def _soft_continuation_edges_eager(edges, soft_pad, soft_alpha, boxsize):
     """Buffer bins beyond both edges, cucount ``soft_pad`` style.
 
     ``soft_pad=z`` extends the counting range by ``z`` kernel widths beyond the
@@ -234,7 +244,7 @@ def _soft_continuation_edges(edges, soft_pad, soft_alpha, boxsize):
     and is quantised to whole buffer bins.  Returns ``(extended_edges,
     n_lower)``; the real bins are ``extended_edges[n_lower:n_lower+n_bins+1]``.
     """
-    edges = np.asarray(edges, dtype=np.float64)
+    edges = _float_array_eager(edges)
     if soft_pad <= 0.0 or edges.size < 2:
         return edges, 0
     ds_lo = edges[1] - edges[0]
@@ -536,6 +546,7 @@ def _radius_softmax_histogram_impl(
     bin_centers=None,
     *,
     bin_edges=None,
+    bin_edges2=None,
     temperature: float = 0.05,
     soft_alpha: float = 0.5,
     boxsize: float | tuple[float, float, float] | None = None,
@@ -562,6 +573,31 @@ def _radius_softmax_histogram_impl(
     side = normalize_boxsize(boxsize, periodic)
     ells_t = validate_ells(ells)
     los = validate_los(los)
+    rp_pi = bin_edges2 is not None
+    if rp_pi:
+        if mode != "hard":
+            raise NotImplementedError(
+                "binning='rp_pi' currently supports mode='hard' only; the soft "
+                "rp/pi kernel lands in M7"
+            )
+        if ells_t:
+            raise NotImplementedError(
+                "binning='rp_pi' is isotropic; multipoles need binning='s'"
+            )
+        if bin_edges is None:
+            raise RadiusConfigError("binning='rp_pi' requires bin_edges (rp)")
+        rp_e = _float_array_eager(bin_edges)
+        pi_e = _float_array_eager(bin_edges2)
+        for name, e in (("rp", rp_e), ("pi", pi_e)):
+            if (e.ndim != 1 or e.size < 2 or not np.all(np.isfinite(e))
+                    or np.any(np.diff(e) <= 0)):
+                raise RadiusConfigError(
+                    f"{name} edges must be a finite, strictly increasing 1-D array"
+                )
+        if rp_e[0] < 0.0:
+            raise RadiusConfigError("rp edges must be non-negative")
+        if r_max is None:
+            r_max = float(np.hypot(rp_e[-1], max(abs(pi_e[0]), abs(pi_e[-1]))))
 
     q = jnp.asarray(pos_query)
     if q.ndim != 2 or q.shape[1] != 3:
@@ -661,10 +697,21 @@ def _radius_softmax_histogram_impl(
             if bin_centers is None
             else jnp.asarray(bin_centers, dtype=q.dtype)
         )
+    # Nondifferentiable, and must stay a *concrete* array: a jnp array built
+    # inside a traced call becomes a tracer, which custom_vjp rejects in a
+    # nondiff_argnums position.  `bin_edges2` is validated to be concrete.
+    centers2 = (
+        None if bin_edges2 is None
+        else _float_array_eager(bin_edges2).astype(np.dtype(q.dtype))
+    )
     if sharding_mesh is not None and sharding_mesh.axis_names:
         if ells_t:
             raise NotImplementedError(
                 "multipoles with sharding_mesh are not implemented yet"
+            )
+        if rp_pi:
+            raise NotImplementedError(
+                "binning='rp_pi' with sharding_mesh is not implemented yet"
             )
         return _sharded_hist_core(
             q, s, wq, ws, centers,
@@ -699,6 +746,7 @@ def _radius_softmax_histogram_impl(
         False,
         ells_t or (0,),
         LOS_CODES[los],
+        centers2,
     )
 
 
@@ -708,6 +756,7 @@ def radius_softmax_histogram(
     bin_centers=None,
     *,
     bin_edges=None,
+    bin_edges2=None,
     temperature: float = 0.05,
     soft_alpha: float = 0.5,
     boxsize: float | tuple[float, float, float] | None = None,
@@ -780,6 +829,17 @@ def radius_softmax_histogram(
     ``boxsize``/``periodic``/``ells``/``los`` do not apply.  Soft theta binning
     is a separate kernel (M7) and raises.
 
+    ``binning="rp_pi"`` (``mode="hard"`` only) bins by the Cartesian
+    projections of the separation: ``bin_edges`` are the non-negative
+    ``s_perp`` edges and ``bin_edges2`` the (signed) ``pi`` edges.  ``pi`` is
+    measured along ``los`` and keeps cucount's sign; ``r_max`` is derived as
+    ``hypot(s_perp_max, max|pi|)``.  The result has shape
+    ``(n_bins, n_bins2)`` with ``slot = i1 * n_bins2 + i2``.  The bin
+    assignment is piecewise constant, so only the weight gradients are
+    non-zero.  For a self-correlation an unordered pair whose two orientations
+    fall in different ``pi`` bins is stored as half in each, so the usual
+    autocorrelation doubling reproduces cucount's ordered counts.
+
     Positions, weights and bin centres may be float32 or float64, all in the
     same dtype, and the histogram comes back in that dtype.  jzradius does
     **not** require ``jax_enable_x64``: the kernels stage positions and the
@@ -805,8 +865,39 @@ def radius_softmax_histogram(
     call is traced, so ``r_max`` must be explicit, and ``max_work_items`` and
     the derived frontier ceiling describe **one device**.
     """
-    if binning not in ("s", "theta"):
+    if binning not in ("s", "theta", "rp_pi"):
         raise RadiusConfigError(f"unknown binning {binning!r}")
+    if binning == "rp_pi":
+        if mode != "hard":
+            raise NotImplementedError(
+                "binning='rp_pi' currently supports mode='hard' only; the soft "
+                "rp/pi kernel lands in M7"
+            )
+        if ells is not None:
+            raise NotImplementedError(
+                "binning='rp_pi' is isotropic; multipoles need binning='s'"
+            )
+        if bin_edges is None or bin_edges2 is None:
+            raise RadiusConfigError(
+                "binning='rp_pi' requires bin_edges (rp) and bin_edges2 (pi)"
+            )
+        if _is_tracer(bin_edges) or _is_tracer(bin_edges2):
+            raise RadiusConfigError(
+                "binning='rp_pi' needs concrete edges for the r_max bound"
+            )
+        rp_e = _float_array_eager(bin_edges)
+        pi_e = _float_array_eager(bin_edges2)
+        for name, e in (("rp", rp_e), ("pi", pi_e)):
+            if (e.ndim != 1 or e.size < 2 or not np.all(np.isfinite(e))
+                    or np.any(np.diff(e) <= 0)):
+                raise RadiusConfigError(
+                    f"{name} edges must be a finite, strictly increasing 1-D array"
+                )
+        if rp_e[0] < 0.0:
+            raise RadiusConfigError("rp edges must be non-negative")
+        r_max = float(np.hypot(rp_e[-1], max(abs(pi_e[0]), abs(pi_e[-1]))))
+        if soft_pad:
+            raise NotImplementedError("soft_pad does not apply to hard rp/pi")
     if binning == "theta":
         if mode != "hard":
             raise NotImplementedError(
@@ -827,7 +918,7 @@ def radius_softmax_histogram(
             raise RadiusConfigError(
                 "binning='theta' takes unit-vector positions; boxsize does not apply"
             )
-        theta_edges = np.asarray(bin_edges, dtype=np.float64)
+        theta_edges = _float_array_eager(bin_edges)
         if (theta_edges.ndim != 1 or theta_edges.size < 2
                 or not np.all(np.isfinite(theta_edges))
                 or np.any(np.diff(theta_edges) <= 0)):
@@ -837,9 +928,9 @@ def radius_softmax_histogram(
         if theta_edges[0] < 0.0 or theta_edges[-1] > 180.0:
             raise RadiusConfigError("theta edges must lie in [0, 180] degrees")
         if not _is_tracer(pos_query):
-            _check_theta_positions(pos_query, "pos_query")
+            _check_theta_positions_eager(pos_query, "pos_query")
             if pos_source is not None:
-                _check_theta_positions(pos_source, "pos_source")
+                _check_theta_positions_eager(pos_source, "pos_source")
         # theta -> chord: r = 2 sin(theta/2), monotone on [0, pi].
         bin_edges = 2.0 * np.sin(0.5 * np.radians(theta_edges))
         r_max = float(bin_edges[-1])
@@ -864,7 +955,7 @@ def radius_softmax_histogram(
                 "soft_pad needs concrete bin_edges (it extends the grid on the "
                 "host); keep the edge array out of the traced computation"
             )
-        edges_np = np.asarray(bin_edges, dtype=np.float64)
+        edges_np = _float_array_eager(bin_edges)
         if r_max is not None and not np.isclose(
             float(r_max), edges_np[-1], rtol=1e-9, atol=0.0
         ):
@@ -872,7 +963,7 @@ def radius_softmax_histogram(
                 "soft_pad extends r_max to the padded top edge; pass r_max=None "
                 "or r_max=bin_edges[-1]"
             )
-        extended, n_low = _soft_continuation_edges(
+        extended, n_low = _soft_continuation_edges_eager(
             edges_np, pad, float(soft_alpha), boxsize
         )
         if extended.size > edges_np.size:
@@ -882,11 +973,16 @@ def radius_softmax_histogram(
         else:
             n_low = 0
 
+    if binning != "rp_pi" and bin_edges2 is not None:
+        raise RadiusConfigError(
+            "bin_edges2 is only valid with binning='rp_pi'"
+        )
     result = _radius_softmax_histogram_impl(
         pos_query,
         pos_source,
         bin_centers,
         bin_edges=bin_edges,
+        bin_edges2=bin_edges2,
         temperature=temperature,
         soft_alpha=soft_alpha,
         boxsize=boxsize,
@@ -912,7 +1008,7 @@ def radius_softmax_histogram(
 
 @partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(5, 22)),
+    nondiff_argnums=tuple(range(5, 23)),
 )
 def _hist_core(
     pos_q,
@@ -937,12 +1033,13 @@ def _hist_core(
     unique_cross=False,
     ells=(0,),
     los=6,
+    edges2=None,
 ):
     return _hist_core_fwd(
         pos_q, pos_s, wq, ws, centers, self_query, pair_convention, temperature,
         soft_alpha, boxsize, r_max, leaf_size, mode, max_work_items, has_wq,
         has_ws, fold_ws_into_wq, fold_wq_into_ws, plane_num_totals,
-        unique_cross, ells, los,
+        unique_cross, ells, los, edges2,
     )[0]
 
 
@@ -969,6 +1066,7 @@ def _hist_core_fwd(
     unique_cross=False,
     ells=(0,),
     los=6,
+    edges2=None,
 ):
     traced = _is_tracer(pos_q) or _is_tracer(pos_s)
     centers_j, r_max, config_ok = _resolve_centers_and_rmax(
@@ -1176,6 +1274,12 @@ def _hist_core_fwd(
     n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
     n_ells = len(ells)
     ell_max = int(max(ells))
+    rp_pi = edges2 is not None
+    if rp_pi:
+        edges2 = jnp.asarray(edges2, dtype=pos_q.dtype)
+        n_bins2 = int(edges2.shape[0]) - 1
+    else:
+        n_bins2 = 0
     params = ffi.build_params(
         n_q=int(pos_q.shape[0]),
         n_s=int(pos_s.shape[0]),
@@ -1196,6 +1300,8 @@ def _hist_core_fwd(
         n_ells=n_ells,
         ell_max=ell_max,
         los=int(los),
+        n_bins2=n_bins2,
+        rp_pi=int(rp_pi),
     )
 
     # `perm_q`/`perm_s` orient unordered pairs by *input* index: the plain
@@ -1206,11 +1312,15 @@ def _hist_core_fwd(
     hist = ffi.forward(
         q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted, perm_q,
         params, orig_s=perm_s, ells=jnp.asarray(ells, dtype=jnp.int32),
+        edges2=edges2,
     )
-    hist = hist.reshape(n_bins, n_ells)
-    if n_ells == 1:
-        # A single multipole keeps the pre-multipole `(n_bins,)` shape.
-        hist = hist[:, 0]
+    if rp_pi:
+        hist = hist.reshape(n_bins, n_bins2)
+    else:
+        hist = hist.reshape(n_bins, n_ells)
+        if n_ells == 1:
+            # A single multipole keeps the pre-multipole `(n_bins,)` shape.
+            hist = hist[:, 0]
     bad = None
     if traced and status is not None:
         # A trace cannot raise: overflow would leave the interaction list
@@ -1254,6 +1364,7 @@ def _hist_core_bwd(
     unique_cross,
     ells,
     los,
+    edges2,
     res,
     g,
 ):
@@ -1263,13 +1374,20 @@ def _hist_core_bwd(
     ) = res
     g = jnp.asarray(g, dtype=q_sorted.dtype)
     n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
-    g = g.reshape(n_bins * len(ells))
+    rp_pi_b = edges2 is not None
+    if rp_pi_b:
+        n_bins2 = int(edges2.shape[0]) - 1
+        g = g.reshape(n_bins * n_bins2)
+    else:
+        n_bins2 = 0
+        g = g.reshape(n_bins * len(ells))
     # Hard mode goes through the same kernel: `pair_statistics` returns
     # B = C = 0 there, so coordinate cotangents vanish while the weight
     # cotangents stay the exact derivative of a count (D017).
     gq_s, gs_s, gwq_s, gws_s = ffi.backward(
         q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted, perm_q, g,
         params, orig_s=perm_s, ells=jnp.asarray(ells, dtype=jnp.int32),
+        edges2=edges2,
     )
     gq = jnp.zeros_like(q_sorted).at[perm_q].add(gq_s).astype(q_sorted.dtype)
     gs = jnp.zeros_like(s_sorted).at[perm_s].add(gs_s).astype(s_sorted.dtype)

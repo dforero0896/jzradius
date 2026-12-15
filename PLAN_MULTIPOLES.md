@@ -2,19 +2,23 @@
 
 Status: **in progress**.  M1/M2 (hard multipoles, all LOS), M3 (soft
 multipoles, `gaussian` and `softmax`), M4 (pole frontend, oracle harness,
-docs) and M5 (hard `theta`, plus cucount-style soft padding) are implemented
-and validated against cucount/pyfcfc on the GPU; M6 (hard `(s_perp, pi)`) and
-M7 (soft `theta`/`(s_perp, pi)`) remain.
+docs), M5 (hard `theta`, plus cucount-style soft padding) and M6 (hard
+`(s_perp, pi)`, signed `pi`, all LOS) are implemented; M1-M5 are validated
+against cucount/pyfcfc on the GPU.  M7 (soft `theta`/`(s_perp, pi)`) remains.
 
 ## 1. Where things stand
 
 jzradius counts the isotropic separation axis, and since M1-M3 it also counts
 redshift-space multipoles on the same s bins.  `radius_softmax_histogram` takes
 `bin_edges`, optional `ells` and a `los`, and returns `(n_bins,)` without a
-pole axis and `(n_bins, n_ells)` with one.  The cucount-style frontend
-(`jzradius/types.py`) serves `BinAttrs(s=edges, pole=(ells, los))` as a
-`Count2Poles` and still rejects `theta`, `rp`/`pi` and `mu` as a binning axis
-with `NotImplementedError`; `docs/limitations.md` records the remaining gaps.
+pole axis and `(n_bins, n_ells)` with one.  `binning="theta"` takes degree
+edges on unit-vector positions, and `binning="rp_pi"` takes `bin_edges` (rp)
+plus `bin_edges2` (signed pi) and returns `(n_rp, n_pi)`.  The cucount-style
+frontend (`jzradius/types.py`) serves `BinAttrs(s=edges, pole=(ells, los))`
+as a `Count2Poles`, `BinAttrs(theta=edges)` and
+`BinAttrs(rp=(edges, los), pi=(edges, los))` as `Count2`; only `mu` as a
+binning axis and `k` remain rejected, and soft `theta`/`rp`-`pi` raise
+(``M7``).
 (`PLAN.md`'s "multipole" exclusion refers to fast multipole *expansions*, not
 redshift-space multipoles, and is unrelated.)
 
@@ -665,7 +669,7 @@ and theta (via `compute_wtheta`); publish the table in `docs/benchmarks.md`.  A 
 | M3 | soft forward + backward (mu grid/profile, renormalisation, dM/dmu), adjoint tests | same | 3-4 d |
 | M4 | `jzradius.types` poles, the cucount/pyfcfc oracle comparison script, docs, benchmark table, D-note for any deliberate differences | `types.py`, `scripts/compare_anisotropic_oracles.py`, `docs/*`, `benchmarks/*` | 3 d (done) |
 | M5 | hard `theta` via the chord reduction (`binning="theta"`, unit-vector check, `Count2` theta frontend), oracle (`compute_wtheta`) + tests; cucount-style soft padding in the Python frontend | `histogram.py`, `types.py`, `scripts/compare_anisotropic_oracles.py`, `tests/*`, `docs/*` | 3-4 d (done) |
-| M6 | `(rp, pi)` hard forward + backward, signed `pi`, LOS/jacobian, cucount + pyfcfc tests | same | 3 d |
+| M6 | `(rp, pi)` hard forward + backward, signed `pi`, LOS/jacobian, cucount + pyfcfc tests | same | 3 d (done) |
 | M7 | soft `theta` and soft `rp`/`pi` (width-scaled Gaussian and softmax), tap caps, pyfcfc-softmax tests where applicable (otherwise unoracled), benchmarks | same | 4 d |
 
 Total ~3.5 weeks of focused work; M1+M2 give usable hard multipoles and

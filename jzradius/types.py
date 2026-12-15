@@ -102,10 +102,12 @@ class Particles:
 
 
 class BinAttrs:
-    """Binning attributes: separation or angular bins, optionally with poles.
+    """Binning attributes: separation, angular bins, projections, poles.
 
-    Exactly one of ``s=edges`` (separation) or ``theta=edges`` (the angular
-    separation between unit-vector sky positions, in degrees) is required.
+    Exactly one axis family is required: ``s=edges`` (separation),
+    ``theta=edges`` (degrees, unit-vector sky positions) or
+    ``rp=(edges, los), pi=(edges, los)`` (Cartesian projections).  The ``los``
+    of the two projection axes must agree.
     ``BinAttrs(s=edges, pole=(ells, los))`` adds cucount's pole axis: ``ells``
     must be strictly increasing orders in ``[0, 8]`` and ``los`` one of
     ``'x'``, ``'y'``, ``'z'``, ``'midpoint'``, ``'firstpoint'``, ``'endpoint'``.
@@ -113,7 +115,8 @@ class BinAttrs:
     are rejected.  Edges must be finite and strictly increasing, as in cucount.
     """
 
-    def __init__(self, s=None, mu=None, pole=None, theta=None, k=None, **kwargs):
+    def __init__(self, s=None, mu=None, pole=None, theta=None, rp=None, pi=None,
+                 k=None, **kwargs):
         unsupported = {
             name: value
             for name, value in (("mu", mu), ("k", k))
@@ -121,38 +124,31 @@ class BinAttrs:
         }
         if unsupported:
             raise NotImplementedError(
-                "jzradius serves the s/theta axes and the pole axis only, "
+                "jzradius serves the s/theta/rp-pi axes and the pole axis only, "
                 f"got {sorted(unsupported)}"
             )
         if kwargs:
             raise NotImplementedError(
                 f"unsupported BinAttrs arguments: {sorted(kwargs)}"
             )
-        if (s is None) == (theta is None):
+        has_rp = rp is not None or pi is not None
+        if has_rp and (rp is None or pi is None):
+            raise RadiusConfigError("rp and pi must be given together")
+        n_axes = int(s is not None) + int(theta is not None) + int(has_rp)
+        if n_axes != 1:
             raise RadiusConfigError(
-                "BinAttrs requires exactly one of s=edges or theta=edges"
+                "BinAttrs requires exactly one of s=edges, theta=edges, or "
+                "(rp=edges, pi=edges)"
             )
         self.s = None
         self.theta = None
+        self.rp = None
+        self.pi = None
+        self.los = None
         if s is not None:
-            edges = np.asarray(s, dtype=np.float64)
-            if edges.ndim != 1 or edges.size < 2:
-                raise RadiusConfigError("s must be a 1-D array of at least 2 edges")
-            if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0):
-                raise RadiusConfigError(
-                    "s edges must be finite and strictly increasing"
-                )
-            self.s = edges
-        else:
-            edges = np.asarray(theta, dtype=np.float64)
-            if edges.ndim != 1 or edges.size < 2:
-                raise RadiusConfigError(
-                    "theta must be a 1-D array of at least 2 edges"
-                )
-            if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0):
-                raise RadiusConfigError(
-                    "theta edges must be finite and strictly increasing"
-                )
+            self.s = self._edges_array(s, "s")
+        elif theta is not None:
+            edges = self._edges_array(theta, "theta")
             if edges[0] < 0.0 or edges[-1] > 180.0:
                 raise RadiusConfigError("theta edges must lie in [0, 180] degrees")
             if pole is not None:
@@ -160,6 +156,21 @@ class BinAttrs:
                     "a pole axis needs the separation axis; theta is isotropic"
                 )
             self.theta = edges
+        else:
+            rp_edges, rp_los = self._projection_axis(rp, "rp")
+            pi_edges, pi_los = self._projection_axis(pi, "pi")
+            if rp_edges[0] < 0.0:
+                raise RadiusConfigError("rp edges must be non-negative")
+            los = validate_los(rp_los)
+            if validate_los(pi_los) != los:
+                raise RadiusConfigError("rp and pi must share one line of sight")
+            if pole is not None:
+                raise NotImplementedError(
+                    "a pole axis needs the separation axis; rp/pi is isotropic"
+                )
+            self.rp = rp_edges
+            self.pi = pi_edges
+            self.los = los
         self.pole = None
         if pole is not None:
             try:
@@ -170,15 +181,52 @@ class BinAttrs:
                 ) from exc
             self.pole = (validate_ells(ells), validate_los(los))
 
+    @staticmethod
+    def _edges_array(value, name):
+        edges = np.asarray(value, dtype=np.float64)
+        if edges.ndim != 1 or edges.size < 2:
+            raise RadiusConfigError(
+                f"{name} must be a 1-D array of at least 2 edges"
+            )
+        if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0):
+            raise RadiusConfigError(
+                f"{name} edges must be finite and strictly increasing"
+            )
+        return edges
+
+    @classmethod
+    def _projection_axis(cls, value, name):
+        try:
+            edges, los = value
+        except (TypeError, ValueError) as exc:
+            raise RadiusConfigError(
+                f"{name} must be (edges, los), got {value!r}"
+            ) from exc
+        return cls._edges_array(edges, name), los
+
     @property
     def axis(self) -> str:
-        return "s" if self.s is not None else "theta"
+        if self.s is not None:
+            return "s"
+        return "theta" if self.theta is not None else "rp_pi"
 
     @property
     def _edges(self):
+        if self.axis == "rp_pi":
+            return (self.rp, self.pi)
         return self.s if self.s is not None else self.theta
 
     def edges(self, name=None):
+        if self.axis == "rp_pi":
+            pairs = {
+                "rp": np.stack([self.rp[:-1], self.rp[1:]], axis=-1),
+                "pi": np.stack([self.pi[:-1], self.pi[1:]], axis=-1),
+            }
+            if name is None:
+                return pairs
+            if name not in pairs:
+                raise KeyError(name)
+            return pairs[name]
         if name is None:
             name = self.axis
         if name != self.axis:
@@ -187,6 +235,14 @@ class BinAttrs:
         return np.stack([edges[:-1], edges[1:]], axis=-1)
 
     def coords(self, names=None):
+        if self.axis == "rp_pi":
+            centres = {
+                "rp": 0.5 * (self.rp[:-1] + self.rp[1:]),
+                "pi": 0.5 * (self.pi[:-1] + self.pi[1:]),
+            }
+            if names is None:
+                return centres
+            return [centres[name] for name in names]
         edges = self._edges
         centres = 0.5 * (edges[:-1] + edges[1:])
         if names is None:
@@ -200,7 +256,13 @@ class BinAttrs:
 
     @property
     def n_bins(self) -> int:
-        return int(self._edges.size - 1)
+        edges = self._edges
+        return int((edges[0] if isinstance(edges, tuple) else edges).size - 1)
+
+    @property
+    def n_bins2(self) -> int:
+        """Second-axis bins for ``rp_pi`` (0 for one-dimensional axes)."""
+        return int(self.pi.size - 1) if self.axis == "rp_pi" else 0
 
 
 class MeshAttrs:
@@ -289,10 +351,23 @@ def _to_count2(*, counts, norm, battrs, attrs, ells=None):
     import lsstypes as types
 
     axis = getattr(battrs, "axis", "s")
-    edges = battrs._edges
-    centres = 0.5 * (edges[:-1] + edges[1:])
     shape = counts.shape if ells is None else counts.shape[:-1]
     norm = norm * jnp.ones(shape, dtype=jnp.asarray(counts).dtype)
+    if axis == "rp_pi":
+        rp_c = 0.5 * (battrs.rp[:-1] + battrs.rp[1:])
+        pi_c = 0.5 * (battrs.pi[:-1] + battrs.pi[1:])
+        return types.Count2(
+            counts=counts,
+            norm=norm,
+            rp=rp_c,
+            pi=pi_c,
+            rp_edges=np.stack([battrs.rp[:-1], battrs.rp[1:]], axis=-1),
+            pi_edges=np.stack([battrs.pi[:-1], battrs.pi[1:]], axis=-1),
+            coords=["rp", "pi"],
+            attrs=attrs,
+        )
+    edges = battrs._edges
+    centres = 0.5 * (edges[:-1] + edges[1:])
     edge_pairs = np.stack([edges[:-1], edges[1:]], axis=-1)
     if axis == "theta":
         kw = dict(theta=centres, theta_edges=edge_pairs, coords=["theta"],
@@ -337,12 +412,13 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
     if battrs is None:
         raise RadiusConfigError("battrs is required")
     theta_axis = getattr(battrs, "theta", None) is not None
+    rp_pi_axis = getattr(battrs, "axis", "s") == "rp_pi"
     if theta_axis and mode != "hard":
         raise NotImplementedError(
             "angular binning supports mode='hard' only; the soft theta kernel "
             "lands in M7"
         )
-    if not theta_axis and mattrs is None:
+    if not theta_axis and not rp_pi_axis and mattrs is None:
         raise RadiusConfigError("mattrs is required (with boxsize)")
     if len(particles) == 1:
         q = s = particles[0].positions
@@ -355,13 +431,24 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
 
     if theta_axis:
         edges = battrs.theta
+        edges2 = None
         boxsize = None
         periodic = False
         r_max = float(2.0 * np.sin(0.5 * np.radians(edges[-1])))
         binning = "theta"
         soft_pad = 0.0
+    elif rp_pi_axis:
+        edges = battrs.rp
+        edges2 = battrs.pi
+        boxsize = None if mattrs is None else mattrs.boxsize
+        periodic = False if mattrs is None else mattrs.periodic
+        r_max = float(np.hypot(edges[-1], max(abs(edges2[0]), abs(edges2[-1]))))
+        binning = "rp_pi"
+        los = battrs.los
+        soft_pad = 0.0
     else:
         edges = battrs.s
+        edges2 = None
         boxsize = mattrs.boxsize
         periodic = mattrs.periodic
         r_max = float(edges[-1])
@@ -370,6 +457,7 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
         q,
         s if not self_query else None,
         bin_edges=edges,
+        bin_edges2=edges2,
         mode=mode,
         soft_alpha=soft_alpha,
         boxsize=boxsize,
@@ -404,6 +492,9 @@ def count2(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
     ``BinAttrs(theta=edges)`` instead bins the angular separation between
     unit-vector sky positions (degrees, hard only) and returns a ``Count2``
     with ``coords=['theta']``; ``mattrs`` is then optional and ignored.
+    ``BinAttrs(rp=(edges, los), pi=(edges, los))`` bins the Cartesian
+    projections with signed ``pi`` and returns a ``Count2`` with
+    ``coords=['rp', 'pi']``; ``mattrs`` may be omitted for a non-periodic box.
     ``wattrs``/``sattrs``/``spattrs``/``backend`` are accepted for signature
     compatibility; non-default values raise ``NotImplementedError``.
     """
