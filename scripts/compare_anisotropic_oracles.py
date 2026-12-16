@@ -279,8 +279,11 @@ def main(argv=None):
                     help="time jzradius/cucount/pyfcfc")
     ap.add_argument("--repeats", type=int, default=3,
                     help="timed repetitions (median reported)")
-    ap.add_argument("--max-work-items", type=int, default=1 << 22,
-                    help="traversal work-item cap (raise for deep pairs lists)")
+    ap.add_argument("--max-work-items", type=int, default=1 << 26,
+                    help="traversal work-item cap (the 7.2M-point catalogue "
+                         "needs more than the old 1<<22 default; the eager "
+                         "list grows on demand up to this cap, so small runs "
+                         "do not pay for it)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
