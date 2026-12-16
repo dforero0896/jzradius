@@ -773,6 +773,22 @@ hard kernels require), `--no-adjoint` skips the backward pass, and
 `over_hard_monopole` (the §7 target ratio) and `oracle_max_rel`.  The engine
 column is recorded too, so a run on a different GPU is self-describing.
 
+For a head-to-head against both external oracles (cucount and pyfcfc) on the
+real catalogue, including pyfcfc's CPU time, use the oracle harness:
+
+```bash
+PYFCFC=$PWD/../.pyfcfc_simd_lto OMP_NUM_THREADS=32 CUCOUNT_ROOT=$CUCOUNT_ROOT \
+python scripts/compare_anisotropic_oracles.py --binning s --time \
+    --catalog $JZRADIUS_CATALOG --n 0 --nbins 12 --ells 0,2,4
+```
+
+`--n 0` keeps every row of the FITS file (`--n N` subsamples with a fixed
+seed), the catalogue is wrapped into `[0, --box)` and its weight column used
+when present.  The table reports per-ell parity against cucount and pyfcfc
+(even ells only for pyfcfc, whose `|mu|` grid is folded) and the median times
+with `cc/jz` and `pfc/jz` speed-up columns.  The default `--rmax` is
+`0.10 * box` (200 Mpc/h for the AbacusSummit 2000 Mpc/h box).
+
 ## Targets from the plan (§21)
 
 - 10^6 particles forward: seconds, not minutes.

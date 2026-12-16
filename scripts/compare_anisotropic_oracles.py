@@ -79,6 +79,39 @@ def _jz(pos, edges, args, weights):
     )
 
 
+def _load_catalog(path, n, box, weighted=True):
+    """Read a FITS catalogue, wrapping it into ``[0, box)``.
+
+    Only a rigid translation is applied (the counts are periodic, so the
+    absolute origin is not physical); ``--n`` subsamples, ``None``/0 keeps
+    every row.  Coordinates are the first three of ``X``, ``Y``, ``Z`` and the
+    weight is ``W``/``Weight``/``weights`` when the catalogue carries one.
+    """
+    from astropy.io import fits
+
+    with fits.open(path, memmap=True) as h:
+        d = h[1].data
+        m = len(d)
+        if not n or n >= m:
+            idx = slice(None)
+        else:
+            idx = np.sort(np.random.default_rng(0).choice(m, n, replace=False))
+        cols = [np.asarray(d[c][idx], dtype=np.float64) for c in ("X", "Y", "Z")]
+        weight = None
+        if weighted:
+            names = {c.upper(): c for c in d.columns.names}
+            for cand in ("W", "WEIGHT", "WEIGHTS"):
+                if cand in names:
+                    weight = np.asarray(d[names[cand]][idx], dtype=np.float64)
+                    break
+    pos = np.column_stack(cols)
+    pos -= pos.min(axis=0)
+    pos %= float(box)
+    if weight is None:
+        weight = np.ones(len(pos), dtype=np.float64)
+    return (np.ascontiguousarray(pos), np.ascontiguousarray(weight))
+
+
 def _cucount(pos, edges, args, weights):
     import cucount.jax as cj
 
@@ -210,7 +243,11 @@ def _time(fn, *a, repeats=3):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--n", type=int, default=200_000)
+    ap.add_argument("--n", type=int, default=200_000,
+                    help="catalogue size; with --catalog this is a subsample "
+                         "(0 or >= the row count keeps every row)")
+    ap.add_argument("--catalog", default=os.environ.get("JZRADIUS_CATALOG"),
+                    help="FITS catalogue (X,Y,Z[,W]); default: a random box")
     ap.add_argument("--box", type=float, default=2000.0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--binning", choices=("s", "theta", "rp_pi"), default="s",
@@ -238,7 +275,10 @@ def main(argv=None):
                     help="20 Gaussian clusters (sigma=6) instead of uniform; "
                          "the pyfcfc column needs a non-zero signal to be "
                          "meaningful")
-    ap.add_argument("--time", action="store_true", help="time jzradius/cucount")
+    ap.add_argument("--time", action="store_true",
+                    help="time jzradius/cucount/pyfcfc")
+    ap.add_argument("--repeats", type=int, default=3,
+                    help="timed repetitions (median reported)")
     ap.add_argument("--max-work-items", type=int, default=1 << 22,
                     help="traversal work-item cap (raise for deep pairs lists)")
     ap.add_argument("--json", action="store_true")
@@ -257,7 +297,12 @@ def main(argv=None):
     edges = np.linspace(rmin, rmax, args.nbins + 1)
 
     rng = np.random.default_rng(args.seed)
-    if args.binning == "theta":
+    if args.catalog:
+        if args.binning == "theta":
+            raise SystemExit("--catalog is not meaningful for theta (unit sphere)")
+        pos, weights = _load_catalog(args.catalog, args.n, args.box)
+        args.n = len(pos)
+    elif args.binning == "theta":
         if args.clustered:
             centres = rng.normal(size=(20, 3))
             centres /= np.linalg.norm(centres, axis=1, keepdims=True)
@@ -426,9 +471,21 @@ def main(argv=None):
         cc_fn().block_until_ready()
         jz_seconds = _time(jz_fn, pos_j, w_j)
         cc_seconds = _time(cc_fn)
+        # pyfcfc has no GPU path: this is the CPU baseline on the strongest
+        # build (PYFCFC_WITH_SIMD=1 + LTO, OMP_NUM_THREADS pinned by the caller).
+        pf_seconds = None
+        if pf is not None:
+            _time(lambda: _pyfcfc(pos, edges, args, weights), repeats=1)
+            pf_seconds = _time(
+                lambda: _pyfcfc(pos, edges, args, weights), repeats=args.repeats
+            )
         for row in rows:
             row["jz_seconds"] = jz_seconds
             row["cucount_seconds"] = cc_seconds
+            if pf_seconds is not None:
+                row["pyfcfc_seconds"] = pf_seconds
+                row["speedup_vs_cucount"] = cc_seconds / jz_seconds
+                row["speedup_vs_pyfcfc"] = pf_seconds / jz_seconds
 
     if args.json:
         print(json.dumps({"config": vars(args), "rows": rows}, indent=2))
@@ -438,7 +495,8 @@ def main(argv=None):
           f"dtype={'float32' if args.float32 else 'float64'}")
     header = f"{'ell':>3} {'vs cucount':>12} {'vs pyfcfc':>12}"
     if args.time:
-        header += f" {'jz (s)':>9} {'cucount (s)':>12}"
+        header += f" {'jz (s)':>9} {'cucount (s)':>12} {'pyfcfc (s)':>11}"
+        header += f" {'cc/jz':>7} {'pfc/jz':>7}"
     print(header)
     for row in rows:
         cc_s = f"{row['vs_cucount']:.3e}"
@@ -447,6 +505,11 @@ def main(argv=None):
         line = f"{row['ell']:>3} {cc_s:>12} {pf_s:>12}"
         if args.time:
             line += f" {row['jz_seconds']:>9.4f} {row['cucount_seconds']:>12.4f}"
+            pf_t = row.get("pyfcfc_seconds")
+            line += " " + ("      n/a" if pf_t is None else f"{pf_t:>11.3f}")
+            line += f" {row['speedup_vs_cucount']:>7.2f}"
+            line += (" " * 7 if pf_t is None
+                     else f" {row['speedup_vs_pyfcfc']:>7.2f}")
         if row["pyfcfc_note"]:
             line += f"   # {row['pyfcfc_note']}"
         print(line)
