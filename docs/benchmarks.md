@@ -751,6 +751,28 @@ The traversal window is the chord radius for theta and
 the Gaussian products are separable across axes, so `soft_axes="rp"` costs
 less than both axes.
 
+## Anisotropic sweep: one run, one artifact (M1-M7)
+
+The tables above are individual measurements.  The whole anisotropic family
+(multipoles, `theta`, `(rp, pi)`; hard, Gaussian and softmax) sweeps in one
+process with forward and adjoint timings, hard-case parity against cucount and
+the ratio of every case to the hard monopole:
+
+```bash
+python scripts/bench_anisotropic.py \
+    --n 100000 1000000 7178983 \
+    --catalog $JZRADIUS_CATALOG \
+    --out benchmarks/anisotropic.json --fig figures/anisotropic
+```
+
+`--families multipoles theta rp_pi` selects a subset, `--dtype float32`
+switches precision (parity is only computed in float64, which is what cucount's
+hard kernels require), `--no-adjoint` skips the backward pass, and
+`--plot-only` re-renders the figure from an existing JSON.  The JSON records
+`forward_s`/`adjoint_s` medians per case, `adjoint_over_forward`,
+`over_hard_monopole` (the §7 target ratio) and `oracle_max_rel`.  The engine
+column is recorded too, so a run on a different GPU is self-describing.
+
 ## Targets from the plan (§21)
 
 - 10^6 particles forward: seconds, not minutes.

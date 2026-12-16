@@ -14,6 +14,7 @@ checked against the rivals in the same run.
 | `multidevice_scaling{,_self}.json` | `bench_multidevice.py` | D=1/2/3 scaling for cross and self |
 | `vs_pyfcfc*.json`, `vs_cucount*.json` | `bench_vs_pyfcfc.py`, `bench_vs_cucount.py` | uniform-box regime maps on CPU/GPU rivals |
 | `components.json` | `bench_components.py` | Rev 4 component breakdown on the plane path (the `*_m9.1.json` file is the retired host path, kept for comparison) |
+| `anisotropic.json` | `bench_anisotropic.py` | multipoles (hard (0)/(0,2)/(0,2,4), gaussian (0,2,4)), `theta` (hard/gaussian/softmax) and `(rp, pi)` (hard, gaussian both/rp, softmax) on the real catalogue: forward and adjoint times, hard-case parity vs cucount, and each case's cost over the hard monopole |
 | `baseline_v1.json` | — | the frozen v1.0.0 baseline |
 
 `docs/benchmarks.md` is the narrative; this directory is the raw record.
