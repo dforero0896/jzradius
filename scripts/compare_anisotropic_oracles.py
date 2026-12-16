@@ -75,6 +75,7 @@ def _jz(pos, edges, args, weights):
             ells=tuple(args.ells),
             los=args.los,
             max_work_items=int(args.max_work_items),
+            leaf_size=int(args.leaf_size),
         )
     )
 
@@ -141,6 +142,7 @@ def _jz_theta(pos, edges, args, weights):
             self_query=True,
             pair_convention="unique",
             max_work_items=int(args.max_work_items),
+            leaf_size=int(args.leaf_size),
         )
     )
 
@@ -153,6 +155,7 @@ def _jz_rp_pi(pos, rp_edges, pi_edges, args, weights):
         weights_query=weights, weights_source=weights, self_query=True,
         pair_convention="unique",
         max_work_items=int(args.max_work_items),
+            leaf_size=int(args.leaf_size),
     )
 
 
@@ -279,6 +282,11 @@ def main(argv=None):
                     help="time jzradius/cucount/pyfcfc")
     ap.add_argument("--repeats", type=int, default=3,
                     help="timed repetitions (median reported)")
+    ap.add_argument("--leaf-size", type=int, default=128,
+                    help="tree leaf size; the API default (32) has 4x as many "
+                         "leaves and overflows the traversal frontier on "
+                         "multi-million-point catalogues (bench_real_catalog_"
+                         "2pcf.py also uses 128)")
     ap.add_argument("--max-work-items", type=int, default=1 << 26,
                     help="traversal work-item cap (the 7.2M-point catalogue "
                          "needs more than the old 1<<22 default; the eager "
@@ -358,6 +366,7 @@ def main(argv=None):
                     los=args.los, weights_query=w, weights_source=w,
                     self_query=True, pair_convention="unique",
                     max_work_items=int(args.max_work_items),
+            leaf_size=int(args.leaf_size),
                 )
             )
             cc_fn = lambda: _cucount_rp_pi(
@@ -397,6 +406,7 @@ def main(argv=None):
                     weights_query=w, weights_source=w, self_query=True,
                     pair_convention="unique",
                     max_work_items=int(args.max_work_items),
+            leaf_size=int(args.leaf_size),
                 )
             )
             row["jz_seconds"] = _time(jz_fn, pos_j, w_j)
@@ -468,6 +478,7 @@ def main(argv=None):
             weights_query=w, weights_source=w, self_query=True,
             pair_convention="unique", ells=tuple(args.ells), los=args.los,
             max_work_items=int(args.max_work_items),
+            leaf_size=int(args.leaf_size),
         )
         jz_fn = jz_raw if jax.default_backend() == "cpu" else jax.jit(jz_raw)
         jz_fn(pos_j, w_j).block_until_ready()
