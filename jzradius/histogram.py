@@ -402,16 +402,18 @@ def _traverse_plane_eager(run, work_cap: int, frontier_cap: int,
         if word == 0:
             return work, status, work_cap, frontier_cap
         bigger_work = min(int(max_work_items), work_cap * int(growth))
-        # 1 << 24 is the traversal handler's own frontier clamp; growing past
-        # the 1 << 22 starting point is what dense radii with small leaves need
-        # (see `_caps`).
-        bigger_front = min(1 << 24, frontier_cap * int(growth))
+        # 1 << 26 is the self-traversal handler's own frontier clamp
+        # (`kFrontierMax`, the same ceiling `_caps` uses for a dense traced
+        # call).  A 1 << 24 ceiling here was below what a 5-7 M-point
+        # catalogue needs with the default leaf size (leaf 64 wants more),
+        # so the grow-and-retry loop stalled before the walk could finish.
+        bigger_front = min(1 << 26, frontier_cap * int(growth))
         if bigger_work <= work_cap and bigger_front <= frontier_cap:
             raise WorkQueueOverflow(
                 f"device traversal exceeded work_cap={work_cap} / "
                 f"frontier_cap={frontier_cap} and cannot grow further "
                 f"(max_work_items={int(max_work_items)}, frontier ceiling "
-                f"1<<24; attempt {attempt + 1})"
+                f"1<<26; attempt {attempt + 1})"
             )
         work_cap, frontier_cap = bigger_work, bigger_front
     raise WorkQueueOverflow(
@@ -425,6 +427,7 @@ def _sharded_hist_core(
     q, s, wq, ws, centers, *, self_query, pair_convention, temperature,
     soft_alpha, boxsize,
     r_max, leaf_size, mode, max_work_items, has_wq, has_ws, mesh, exchange,
+    ells=(0,), los=6, centers2=None, soft_axes=1, theta_soft=0,
 ):
     """Two-point counts over a device mesh (plan Phases 1-2).
 
@@ -444,6 +447,14 @@ def _sharded_hist_core(
     comparing their local values is the global comparison.  Only
     ``pair_convention="unique"`` is implemented; ``directed_half`` would need an
     "exclude i == j" rule that is not written yet and is refused.
+
+    Anisotropic axes (``ells``/``los`` multipoles, ``theta``, ``(rp, pi)``)
+    ride the same walk: the histogram is a flat output of whatever length the
+    kernel produces, so a pole axis or a second binning axis only changes the
+    per-shard histogram size.  ``centers2`` (the angular or ``pi`` axis) is
+    replicated like ``centers``.  For a sharded *self* correlation the
+    unordered rule is still the global input index, so every unordered pair is
+    visited on exactly one device and the counts are the unsharded ones.
 
     Capacities are per shard: ``max_work_items`` and the frontier ceiling
     ``_caps`` derives from it both describe *one device's* buffers, because
@@ -516,7 +527,7 @@ def _sharded_hist_core(
         ws_ext = ws
         plane_num_totals = (int(nq_pad), int(s.shape[0]) * int(ndev))
 
-    def _per_device(q_, s_, wq_, ws_, c_):
+    def _per_device(q_, s_, wq_, ws_, c_, c2_):
         if self_query:
             k = jax.lax.axis_index(axis)
             s_ = jax.lax.dynamic_slice_in_dim(s_, k * shard_len, nq_pad, axis=0)
@@ -533,15 +544,28 @@ def _sharded_hist_core(
             True, True, False, False,
             plane_num_totals,
             bool(self_query),
+            ells, los,
+            # `_hist_core` decides `rp_pi` from this array being present, so a
+            # placeholder zeros(0) operand must never reach it.
+            None if centers2 is None else c2_,
+            int(soft_axes), int(theta_soft),
         )
         return jax.lax.psum(counts, axis)
 
+    # `shard_map` operands are pytree leaves: `None` would desynchronise
+    # `in_specs` from the argument list, so a missing second grid travels as an
+    # empty array and is turned back into `None` inside the mapped function.
+    c2 = (
+        jnp.zeros((0,), dtype=q.dtype)
+        if centers2 is None
+        else jnp.asarray(centers2, dtype=q.dtype)
+    )
     return shard_map(
         _per_device,
         mesh=mesh,
-        in_specs=(P(axis), P(None), P(axis), P(None), P(None)),
+        in_specs=(P(axis), P(None), P(axis), P(None), P(None), P(None)),
         out_specs=P(None),
-    )(sharded_q, s_ext, sharded_wq, ws_ext, centers)
+    )(sharded_q, s_ext, sharded_wq, ws_ext, centers, c2)
 
 
 def _radius_softmax_histogram_impl(
@@ -732,14 +756,6 @@ def _radius_softmax_histogram_impl(
         else _float_array_eager(bin_edges2).astype(np.dtype(q.dtype))
     )
     if sharding_mesh is not None and sharding_mesh.axis_names:
-        if ells_t:
-            raise NotImplementedError(
-                "multipoles with sharding_mesh are not implemented yet"
-            )
-        if rp_pi:
-            raise NotImplementedError(
-                "binning='rp_pi' with sharding_mesh is not implemented yet"
-            )
         return _sharded_hist_core(
             q, s, wq, ws, centers,
             self_query=self_query, pair_convention=pair_convention,
@@ -749,6 +765,8 @@ def _radius_softmax_histogram_impl(
             leaf_size=int(leaf_size), mode=mode,
             max_work_items=int(max_work_items), has_wq=has_wq, has_ws=has_ws,
             mesh=sharding_mesh, exchange=exchange,
+            ells=ells_t or (0,), los=LOS_CODES[los], centers2=centers2,
+            soft_axes=int(soft_axes), theta_soft=int(theta_soft),
         )
     return _hist_core(
         q,
