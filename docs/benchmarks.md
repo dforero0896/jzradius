@@ -722,6 +722,35 @@ correlation: `landy_szalay` (raw counts plus pair normalisations) and
 `examples/projected_correlation.py` runs the whole chain on a toy clustered
 catalogue.
 
+## Soft angular and projected kernels (M7)
+
+Unit-sphere catalogue (`n=100,000` random unit vectors, 12 theta bins in
+`[1, 20]` deg, local LOS irrelevant) and cubic box (`n=100,000`, 10 `rp` bins
+in `[1, 40]`, 20 signed `pi` bins in `[-60, 60]`, `los="z"`), unit weights,
+float64, `pair_convention="unique"`, soft width `temperature=2.0` Mpc for
+`rp`/`pi`, default Gaussian `soft_alpha=0.5`:
+
+| kernel | forward | adjoint |
+|---|---|---|
+| theta, hard | 0.0357 s | — |
+| theta, gaussian | 0.2677 s | 0.2384 s |
+| theta, softmax | 0.4000 s | 0.2659 s |
+| `(rp, pi)`, hard | 0.0126 s | — |
+| `(rp, pi)`, gaussian, both axes | 0.0329 s | 0.0423 s |
+| `(rp, pi)`, gaussian, `soft_axes="rp"` | 0.0217 s | — |
+| `(rp, pi)`, softmax, both axes | 0.1161 s | 0.1111 s |
+
+There is no oracle for the soft anisotropic kernels: cucount's anisotropic
+frontend is hard-only (its soft `s` kernel is isotropic) and pyfcfc's soft
+kernel is softmax-normalised with a different temperature convention.  They
+are validated instead against an independent ordered-pair NumPy reference
+(Gaussian taps `w >= 1e-13`, softmax normalised per soft axis) and central
+finite differences of the position gradients (`tests/test_soft_anisotropic.py`).
+The traversal window is the chord radius for theta and
+`hypot(rp_max, |pi|_max)` for projections; softmax per-axis denormalisation and
+the Gaussian products are separable across axes, so `soft_axes="rp"` costs
+less than both axes.
+
 ## Targets from the plan (§21)
 
 - 10^6 particles forward: seconds, not minutes.

@@ -14,8 +14,13 @@ if _CUCOUNT_ROOT:
         f for f in sys.meta_path
         if "ScikitBuildRedirectingFinder" not in type(f).__name__
     ]
+    # Order matters: the freshly built extension lives in $CUCOUNT_ROOT/.devlib
+    # and must win over the (older) editable install in site-packages.  With
+    # CUCOUNT_ROOT on the path *after* .devlib, `import cucountlib` resolves to
+    # the build tree's .so files, which is what the soft oracle needs
+    # (`ffi_cuda.set_count2_soft_attrs` is missing from the stale copy).
+    sys.path.insert(0, os.path.join(_CUCOUNT_ROOT, "cucount"))
     sys.path.insert(0, os.path.join(_CUCOUNT_ROOT, ".devlib"))
-    sys.path.insert(0, _CUCOUNT_ROOT)
 
 import jax
 

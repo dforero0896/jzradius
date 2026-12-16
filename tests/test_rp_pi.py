@@ -149,8 +149,10 @@ def test_cross_weight_gradient_matches_fd():
 
 
 @pytest.mark.parametrize("kwargs,error", [
-    (dict(mode="gaussian", soft_alpha=0.5), NotImplementedError),
+    # Multipoles need a single separation axis, not a (rp, pi) grid.
     (dict(ells=(0, 2)), NotImplementedError),
+    # An axis-soft request without the matching geometry is a config error.
+    (dict(mode="gaussian", soft_axes="diagonal"), RadiusConfigError),
 ])
 def test_unsupported_rp_pi_requests_raise(kwargs, error):
     pos = np.random.default_rng(17).uniform(0.0, 10.0, size=(20, 3))

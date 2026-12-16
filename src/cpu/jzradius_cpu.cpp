@@ -28,7 +28,7 @@ inline jzradius::Params decode_params(
     double temperature, double soft_alpha, double eps, double r_safe,
     double pair_scale, int32_t n_ells = 1, int32_t ell_max = 0,
     int32_t los = jzradius::kLosZ, int32_t n_bins2 = 0,
-    int32_t rp_pi = 0) {
+    int32_t rp_pi = 0, int32_t soft_axes = 1, int32_t soft_theta = 0) {
   jzradius::Params p;
   p.n_q = n_q;
   p.n_s = n_s;
@@ -50,6 +50,8 @@ inline jzradius::Params decode_params(
   p.los = los;
   p.n_bins2 = n_bins2;
   p.rp_pi = rp_pi;
+  p.soft_axes = soft_axes;
+  p.soft_theta = soft_theta;
   return p;
 }
 
@@ -211,6 +213,19 @@ void forward_cpu(const T* qpos, const T* spos, const C* centers,
           }
           continue;
         }
+        if (p.rp_pi && p.mode != jzradius::kModeHard) {
+          jzradius::accumulate_pair_forward_soft_rp_pi<T>(
+              r, dd, qv, sv, centers, p.n_bins, edges2, p.n_bins2, p.los,
+              p.temperature, p.soft_alpha, p.mode, p.soft_axes, a,
+              p.pair_scale, hist, p.self_query && p.unique_pairs);
+          continue;
+        }
+        if (p.soft_theta) {
+          jzradius::accumulate_pair_forward_soft_theta<T>(
+              r, edges2, p.n_bins, p.temperature, p.soft_alpha, p.mode, a,
+              p.pair_scale, hist);
+          continue;
+        }
         if (p.ell_max > 0 || p.n_ells > 1) {
           jzradius::accumulate_pair_forward_soft_multi<T>(
               r, dd, qv, sv, centers, p.n_bins, p.temperature, p.soft_alpha,
@@ -276,6 +291,22 @@ void backward_cpu(const T* qpos, const T* spos, const C* centers,
               r, d, qv, sv, centers, p.n_bins, edges2,
               p.n_bins2, p.los, wq_sel, ws_sel, p.pair_scale, g, gwq + wi,
               gws + wj, p.self_query && p.unique_pairs);
+        } else if (p.mode != jzradius::kModeHard && p.rp_pi) {
+          double qv[3], sv[3];
+          for (int c = 0; c < 3; ++c) {
+            qv[c] = static_cast<double>(qpos[3 * wi + c]);
+            sv[c] = static_cast<double>(spos[3 * wj + c]);
+          }
+          jzradius::accumulate_pair_backward_soft_rp_pi<T>(
+              r, d, qv, sv, centers, p.n_bins, edges2, p.n_bins2, p.los,
+              p.temperature, p.soft_alpha, p.mode, p.soft_axes, wq_sel, ws_sel,
+              p.pair_scale, g, gpos_q + 3 * wi, gpos_s + 3 * wj, gwq + wi,
+              gws + wj, p.self_query && p.unique_pairs);
+        } else if (p.soft_theta) {
+          jzradius::accumulate_pair_backward_soft_theta<T>(
+              r, d, edges2, p.n_bins, p.temperature, p.soft_alpha, p.mode,
+              wq_sel, ws_sel, p.pair_scale, g, gpos_q + 3 * wi,
+              gpos_s + 3 * wj, gwq + wi, gws + wj);
         } else if (p.mode == jzradius::kModeHard &&
             (p.ell_max > 0 || p.n_ells > 1)) {
           double qv[3], sv[3];
@@ -349,7 +380,8 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
                              double r_safe, double pair_scale,
                              int32_t max_leaf_size, int32_t n_ells,
                              int32_t ell_max, int32_t los, int32_t n_bins2,
-                             int32_t rp_pi,
+                             int32_t rp_pi, int32_t soft_axes,
+                             int32_t soft_theta,
                              ffi::Result<ffi::AnyBuffer> hist) {
   (void)max_leaf_size;  // the CPU mirror uses global memory only
   const int32_t n_bins =
@@ -360,7 +392,7 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
       mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
-      n_ells, ell_max, los, n_bins2, rp_pi);
+      n_ells, ell_max, los, n_bins2, rp_pi, soft_axes, soft_theta);
   if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
@@ -369,7 +401,14 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
       ells.element_count() != p.n_ells ||
       ells.element_type() != ffi::DataType::S32 ||
       (p.rp_pi && edges2.element_count() !=
-                      static_cast<int64_t>(p.n_bins2) + 1) ||
+                      static_cast<int64_t>(p.n_bins2) +
+                          (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
+      (p.soft_theta && edges2.element_count() !=
+                      static_cast<int64_t>(p.n_bins) +
+                          (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
+      (p.soft_theta && edges2.element_count() !=
+                           static_cast<int64_t>(p.n_bins) +
+                               (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
       hist->element_count() != jzradius::hist_cells(p)) {
     return ffi::Error::InvalidArgument("jzradius: forward buffer mismatch");
   }
@@ -437,6 +476,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("los")
         .Attr<int32_t>("n_bins2")
         .Attr<int32_t>("rp_pi")
+        .Attr<int32_t>("soft_axes")
+        .Attr<int32_t>("soft_theta")
         .Ret<ffi::AnyBuffer>());
 
 static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
@@ -452,7 +493,8 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
                               double pair_scale,
                               int32_t max_leaf_size, int32_t n_ells,
                               int32_t ell_max, int32_t los, int32_t n_bins2,
-                              int32_t rp_pi,
+                              int32_t rp_pi, int32_t soft_axes,
+                              int32_t soft_theta,
                               ffi::Result<ffi::AnyBuffer> gpos_q,
                               ffi::Result<ffi::AnyBuffer> gpos_s,
                               ffi::Result<ffi::AnyBuffer> gwq,
@@ -469,7 +511,7 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
       mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
-      n_ells, ell_max, los, n_bins2, rp_pi);
+      n_ells, ell_max, los, n_bins2, rp_pi, soft_axes, soft_theta);
   if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
@@ -478,7 +520,14 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
       ells.element_count() != p.n_ells ||
       ells.element_type() != ffi::DataType::S32 ||
       (p.rp_pi && edges2.element_count() !=
-                      static_cast<int64_t>(p.n_bins2) + 1) ||
+                      static_cast<int64_t>(p.n_bins2) +
+                          (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
+      (p.soft_theta && edges2.element_count() !=
+                      static_cast<int64_t>(p.n_bins) +
+                          (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
+      (p.soft_theta && edges2.element_count() !=
+                           static_cast<int64_t>(p.n_bins) +
+                               (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
       g.element_count() != jzradius::hist_cells(p)) {
     return ffi::Error::InvalidArgument("jzradius: backward buffer mismatch");
   }
@@ -556,6 +605,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("los")
         .Attr<int32_t>("n_bins2")
         .Attr<int32_t>("rp_pi")
+        .Attr<int32_t>("soft_axes")
+        .Attr<int32_t>("soft_theta")
         .Ret<ffi::AnyBuffer>()  // gpos_q
         .Ret<ffi::AnyBuffer>()  // gpos_s
         .Ret<ffi::AnyBuffer>()  // gwq

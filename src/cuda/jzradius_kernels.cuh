@@ -75,6 +75,13 @@ struct Params {
   int32_t los;           // kLos* above; only read when ell_max > 0
   int32_t n_bins2;       // second binning axis (rp_pi): pi bins
   int32_t rp_pi;         // 1: bin by (s_perp, pi) instead of s
+  // Soft axes of the binned coordinate(s).  Bit 0 is the first axis (s, theta
+  // or rp) and bit 1 the pi axis; hard mode and the s/theta soft paths leave
+  // this at 1, and only `(rp, pi)` can soften one axis without the other.
+  int32_t soft_axes;
+  // 1: the first soft axis is *theta*, in radians, and `edges2` holds its grid
+  // (edges for gaussian, centres for softmax) instead of the pi edges.
+  int32_t soft_theta;
 };
 
 // Cells in one per-block/flat histogram.
@@ -997,6 +1004,245 @@ JZ_HD inline void accumulate_pair_backward_soft_multi(
       atomic_add<T>(gq_c + c, static_cast<T>(a * dmq));
       atomic_add<T>(gs_c + c, static_cast<T>(a * dms));
     }
+  }
+}
+
+// --- Soft theta and soft (s_perp, pi) (M7) -----------------------------------
+//
+// Both reuse the one-dimensional machinery above: `soft_window_each` is
+// already parameterised by (value, edges, n_bins), so a *different* axis only
+// needs its own grid buffer (`edges2`) and the matching coordinate.
+//
+// estimator, per axis (documented in PLAN_MULTIPOLES.md M7):
+//   gaussian: W_b(x) = A_b exp(-(x - c_b)^2 / (2 sigma_b^2)), sigma_b and A_b
+//             from that axis's bin widths -- a separable quadrature, so the
+//             joint weight W_b1(rp) W_b2(pi) carries unit mass;
+//   softmax:  W_b(x) = softmax_b(-(x - c_b)^2 / (2 T^2)), normalised over that
+//             axis alone, matching pyfcfc's `soft_hist` x `soft_pi` product.
+//
+// A *hard* axis contributes its indicator, so `(soft rp, hard pi)` is the same
+// estimator as pyfcfc with `soft_hist=True, soft_pi=False`.
+
+// Upper bound on the number of taps (or bins) one axis may spread over.  The
+// Python frontend refuses wider grids for the soft paths rather than letting
+// the kernel silently truncate a window.
+constexpr int kSoftMaxAxisBins = 128;
+
+// Taps of one axis of one pair: bin index, weight and dlogit/dx.
+struct AxisTaps {
+  int* idx;
+  double* w;
+  double* qp;
+  int n;
+  int cap;
+  JZ_HD void operator()(int b, double wb, double qpb) {
+    if (n >= cap) return;
+    idx[n] = b;
+    w[n] = wb;
+    qp[n] = qpb;
+    ++n;
+  }
+};
+
+// Fill `idx`/`w`/`qp` with the taps of `x` on `edges` (edges for gaussian, as
+// everywhere else; centres for softmax) when `soft`, else with the single hard
+// bin.  Returns 0 when the pair does not touch the axis at all.
+template <typename TC>
+JZ_HD inline int soft_axis_taps(double x, const TC* edges, int n_bins,
+                                double temperature, double soft_alpha,
+                                int32_t mode, bool soft, int* idx, double* w,
+                                double* qp) {
+  if (!soft) {
+    const int b = hard_bin(x, edges, n_bins);
+    if (b < 0) return 0;
+    idx[0] = b;
+    w[0] = 1.0;
+    qp[0] = 0.0;  // hard indicator: the assignment is piecewise constant
+    return 1;
+  }
+  AxisTaps t{idx, w, qp, 0, kSoftMaxAxisBins};
+  soft_window_each(x, edges, n_bins, temperature, soft_alpha, mode, t);
+  return t.n;
+}
+
+// theta of a chord separation r: theta = 2 asin(r / 2), in radians.
+JZ_HD inline double chord_to_theta(double r) {
+  return 2.0 * asin(clamp_unit(0.5 * r));
+}
+
+// dtheta/dr for the same map (1 / cos(theta / 2)); zero at the antipode.
+JZ_HD inline double dtheta_dr(double r) {
+  const double c = sqrt(fmax(1.0 - 0.25 * r * r, 0.0));
+  return c > 0.0 ? 1.0 / c : 0.0;
+}
+
+// Soft theta forward: one window on the angular axis, whose edges (gaussian)
+// or centres (softmax) live in `theta_edges` in radians.
+template <typename T, typename TG, typename TC>
+JZ_HD inline void accumulate_pair_forward_soft_theta(
+    double r, const TC* theta_edges, int n_bins, double temperature,
+    double soft_alpha, int32_t mode, double pair_weight, double pair_scale,
+    TG* hist) {
+  const double theta = chord_to_theta(r);
+  const double scale = pair_weight * pair_scale;
+  int idx[kSoftMaxAxisBins];
+  double w[kSoftMaxAxisBins], qp[kSoftMaxAxisBins];
+  AxisTaps taps{idx, w, qp, 0, kSoftMaxAxisBins};
+  soft_window_each(theta, theta_edges, n_bins, temperature, soft_alpha, mode,
+                   taps);
+  for (int i = 0; i < taps.n; ++i) {
+    atomic_add<TG>(hist + idx[i], static_cast<TG>(scale * w[i]));
+  }
+}
+
+// Soft theta backward: dL/dtheta = C - B A (softmax) or C (gaussian), chained
+// through dtheta/dr and then the same r cotangent as the isotropic kernel.
+template <typename T, typename TG, typename TC>
+JZ_HD inline void accumulate_pair_backward_soft_theta(
+    double r, const double d[3], const TC* theta_edges, int n_bins,
+    double temperature, double soft_alpha, int32_t mode, double wq, double ws,
+    double pair_scale, const TG* g, T* gpos_q, T* gpos_s, T* gwq, T* gws) {
+  const double theta = chord_to_theta(r);
+  int idx[kSoftMaxAxisBins];
+  double w[kSoftMaxAxisBins], qp[kSoftMaxAxisBins];
+  AxisTaps taps{idx, w, qp, 0, kSoftMaxAxisBins};
+  soft_window_each(theta, theta_edges, n_bins, temperature, soft_alpha, mode,
+                   taps);
+  double A = 0.0, B = 0.0, C = 0.0;
+  for (int i = 0; i < taps.n; ++i) {
+    const double gb = static_cast<double>(g[idx[i]]);
+    A += gb * w[i];
+    B += w[i] * qp[i];
+    C += gb * w[i] * qp[i];
+  }
+  const double dL_dtheta =
+      (mode == kModeSoftmax) ? (C - A * B) : C;
+  const double s = (pair_scale * wq * ws) * dL_dtheta * dtheta_dr(r) / r;
+  for (int c = 0; c < 3; ++c) {
+    atomic_add<T>(gpos_q + c, static_cast<T>(s * d[c]));
+    atomic_add<T>(gpos_s + c, static_cast<T>(-s * d[c]));
+  }
+  atomic_add<T>(gwq, static_cast<T>(pair_scale * ws * A));
+  atomic_add<T>(gws, static_cast<T>(pair_scale * wq * A));
+}
+
+// Soft (s_perp, pi) forward.  `symmetrise` averages the two orientations of an
+// unordered pair (pi changes sign, and with a local line of sight so does the
+// axis), which is what makes doubling a self-correlation equal cucount's
+// ordered sum.
+template <typename T, typename TG, typename TC>
+JZ_HD inline void accumulate_pair_forward_soft_rp_pi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* rp_edges, int n_rp, const TC* pi_edges, int n_pi, int32_t los,
+    double temperature, double soft_alpha, int32_t mode, int32_t soft_axes,
+    double pair_weight, double pair_scale, TG* hist, bool symmetrise) {
+  const double scale = pair_weight * pair_scale;
+  const bool soft_rp = (soft_axes & 1) != 0;
+  const bool soft_pi = (soft_axes & 2) != 0;
+  const int n_dir = symmetrise ? 2 : 1;
+  const double h = symmetrise ? 0.5 : 1.0;
+  for (int dir = 0; dir < n_dir; ++dir) {
+    const double dd[3] = {dir ? -d[0] : d[0], dir ? -d[1] : d[1],
+                          dir ? -d[2] : d[2]};
+    double rp, pi;
+    pair_rp_pi(r, dd, dir ? s : q, dir ? q : s, los, &rp, &pi);
+    int i1[kSoftMaxAxisBins], i2[kSoftMaxAxisBins];
+    double w1[kSoftMaxAxisBins], q1[kSoftMaxAxisBins];
+    double w2[kSoftMaxAxisBins], q2[kSoftMaxAxisBins];
+    const int n1 = soft_axis_taps(rp, rp_edges, n_rp, temperature, soft_alpha,
+                                  mode, soft_rp, i1, w1, q1);
+    if (n1 == 0) continue;
+    const int n2 = soft_axis_taps(pi, pi_edges, n_pi, temperature, soft_alpha,
+                                  mode, soft_pi, i2, w2, q2);
+    if (n2 == 0) continue;
+    for (int a = 0; a < n1; ++a) {
+      const int base = i1[a] * n_pi;
+      for (int b = 0; b < n2; ++b) {
+        atomic_add<TG>(hist + base + i2[b],
+                       static_cast<TG>(h * scale * w1[a] * w2[b]));
+      }
+    }
+  }
+}
+
+// Soft (s_perp, pi) backward.  Both axes are gathered once per orientation;
+// the coordinate cotangents chain through rp(pi) -> positions, including the
+// line-of-sight derivative of pi for the local (first/end/midpoint) frames.
+template <typename T, typename TG, typename TC>
+JZ_HD inline void accumulate_pair_backward_soft_rp_pi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* rp_edges, int n_rp, const TC* pi_edges, int n_pi, int32_t los,
+    double temperature, double soft_alpha, int32_t mode, int32_t soft_axes,
+    double wq, double ws, double pair_scale, const TG* g, T* gpos_q, T* gpos_s,
+    T* gwq, T* gws, bool symmetrise) {
+  const bool soft_rp = (soft_axes & 1) != 0;
+  const bool soft_pi = (soft_axes & 2) != 0;
+  const bool softmax = (mode == kModeSoftmax);
+  const int n_dir = symmetrise ? 2 : 1;
+  const double h = symmetrise ? 0.5 : 1.0;
+  double A = 0.0;
+  // Position cotangents are accumulated per orientation, because the sign of
+  // pi (and the LOS gradient itself) differs between them.
+  double dL_dq[3] = {0.0, 0.0, 0.0};
+  double dL_ds[3] = {0.0, 0.0, 0.0};
+  for (int dir = 0; dir < n_dir; ++dir) {
+    const double dd[3] = {dir ? -d[0] : d[0], dir ? -d[1] : d[1],
+                          dir ? -d[2] : d[2]};
+    const double* qq = dir ? s : q;
+    const double* ss = dir ? q : s;
+    LosGrad grad;
+    double u[3];
+    los_unit(dd, qq, ss, los, u, &grad);
+    const double par = dd[0] * u[0] + dd[1] * u[1] + dd[2] * u[2];
+    const double pi = -par;
+    const double rp2 = r * r - par * par;
+    const double rp = rp2 > 0.0 ? sqrt(rp2) : 0.0;
+    int i1[kSoftMaxAxisBins], i2[kSoftMaxAxisBins];
+    double w1[kSoftMaxAxisBins], q1[kSoftMaxAxisBins];
+    double w2[kSoftMaxAxisBins], q2[kSoftMaxAxisBins];
+    const int n1 = soft_axis_taps(rp, rp_edges, n_rp, temperature, soft_alpha,
+                                  mode, soft_rp, i1, w1, q1);
+    if (n1 == 0) continue;
+    const int n2 = soft_axis_taps(pi, pi_edges, n_pi, temperature, soft_alpha,
+                                  mode, soft_pi, i2, w2, q2);
+    if (n2 == 0) continue;
+    double Ad = 0.0, B1 = 0.0, B2 = 0.0, C1 = 0.0, C2 = 0.0;
+    for (int a = 0; a < n1; ++a) {
+      const int base = i1[a] * n_pi;
+      for (int b = 0; b < n2; ++b) {
+        const double gb = static_cast<double>(g[base + i2[b]]);
+        const double ww = w1[a] * w2[b];
+        Ad += gb * ww;
+        C1 += gb * ww * q1[a];
+        C2 += gb * ww * q2[b];
+        B1 += ww * q1[a];
+        B2 += ww * q2[b];
+      }
+    }
+    A += h * Ad;
+    const double dL_drp = softmax ? (C1 - B1 * Ad) : C1;
+    const double dL_dpi = softmax ? (C2 - B2 * Ad) : C2;
+    // pi = -(d . u): dpi/dq = -grad.gq, dpi/ds = -grad.gs.
+    // rp^2 = r^2 - pi^2, so drp = (r dr - pi dpi) / rp with dr/dq = dd / r.
+    const double inv_rp = rp > 0.0 ? 1.0 / rp : 0.0;
+    for (int c = 0; c < 3; ++c) {
+      const double dpi_q = -grad.gq[c];
+      const double dpi_s = -grad.gs[c];
+      const double drp_q = (dd[c] - pi * dpi_q) * inv_rp;
+      const double drp_s = (-dd[c] - pi * dpi_s) * inv_rp;
+      dL_dq[c] += h * (dL_drp * drp_q + dL_dpi * dpi_q);
+      dL_ds[c] += h * (dL_drp * drp_s + dL_dpi * dpi_s);
+    }
+  }
+  if (A != 0.0) {
+    atomic_add<T>(gwq, static_cast<T>(pair_scale * ws * A));
+    atomic_add<T>(gws, static_cast<T>(pair_scale * wq * A));
+  }
+  for (int c = 0; c < 3; ++c) {
+    const double aq = pair_scale * wq * ws * dL_dq[c];
+    const double as = pair_scale * wq * ws * dL_ds[c];
+    if (aq != 0.0) atomic_add<T>(gpos_q + c, static_cast<T>(aq));
+    if (as != 0.0) atomic_add<T>(gpos_s + c, static_cast<T>(as));
   }
 }
 

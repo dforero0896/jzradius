@@ -221,14 +221,15 @@ is pending `docs/validation-plan.md` V2.
 
 The cucount-style frontend (`docs/lsstypes.md`) serves `BinAttrs(s=...)` with
 an optional `pole=(ells, los)` axis, `BinAttrs(theta=...)` on unit-vector
-positions and hard `BinAttrs(rp=(edges, los), pi=(edges, los))`, always with
-plain weights.  `mu` as a *binning* axis, `k`, jackknife splits, selections,
+positions and `BinAttrs(rp=(edges, los), pi=(edges, los))`, always with plain
+weights.  `mu` as a *binning* axis, `k`, jackknife splits, selections,
 spin/bitwise weights and `count3` are not implemented; the wrappers raise
 `NotImplementedError` instead of silently counting something else.  An
 anisotropic `boxsize` also raises: the kernels currently assume a cubic box.
 
-Soft `theta` and soft `(rp, pi)` are the remaining M7 items of
-`PLAN_MULTIPOLES.md` and raise rather than falling back to a different
-estimator.  That plan also records the LOS/geometry conventions (cucount
-compatible), the adjoint, the oracles (cucount and pyfcfc, including what each
-can and cannot validate) and the validation/benchmark gates.
+Soft `theta` and soft `(rp, pi)` (width-scaled Gaussian and softmax) are served
+(M7).  There is no cucount or pyfcfc oracle for them — cucount's anisotropic
+frontend is hard-only and pyfcfc's soft kernel is softmax-normalised — so they
+are validated against an ordered-pair NumPy reference and finite differences.
+`PLAN_MULTIPOLES.md` records the conventions, the adjoint and the validation
+gates.

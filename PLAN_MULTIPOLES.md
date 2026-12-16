@@ -1,10 +1,12 @@
 # Plan: anisotropic pair counts — multipoles, theta and (s_perp, pi)
 
-Status: **in progress**.  M1/M2 (hard multipoles, all LOS), M3 (soft
-multipoles, `gaussian` and `softmax`), M4 (pole frontend, oracle harness,
-docs), M5 (hard `theta`, plus cucount-style soft padding) and M6 (hard
-`(s_perp, pi)`, signed `pi`, all LOS) are implemented; M1-M5 are validated
-against cucount/pyfcfc on the GPU.  M7 (soft `theta`/`(s_perp, pi)`) remains.
+Status: **implemented through M7** (M7 is the final milestone).  M1/M2 (hard
+multipoles, all LOS), M3 (soft multipoles, `gaussian` and `softmax`), M4
+(pole frontend, oracle harness, docs), M5 (hard `theta`, plus cucount-style
+soft padding), M6 (hard `(s_perp, pi)`, signed `pi`, all LOS) and M7 (soft
+`theta`/`(s_perp, pi)`, Gaussian + softmax) are implemented; M1-M5 are
+validated on the GPU against cucount/pyfcfc, M6 against cucount, and M7
+(which has no oracle) against a NumPy reference and finite differences.
 
 ## 1. Where things stand
 
@@ -670,7 +672,7 @@ and theta (via `compute_wtheta`); publish the table in `docs/benchmarks.md`.  A 
 | M4 | `jzradius.types` poles, the cucount/pyfcfc oracle comparison script, docs, benchmark table, D-note for any deliberate differences | `types.py`, `scripts/compare_anisotropic_oracles.py`, `docs/*`, `benchmarks/*` | 3 d (done) |
 | M5 | hard `theta` via the chord reduction (`binning="theta"`, unit-vector check, `Count2` theta frontend), oracle (`compute_wtheta`) + tests; cucount-style soft padding in the Python frontend | `histogram.py`, `types.py`, `scripts/compare_anisotropic_oracles.py`, `tests/*`, `docs/*` | 3-4 d (done) |
 | M6 | `(rp, pi)` hard forward + backward, signed `pi`, LOS/jacobian, cucount + pyfcfc tests | same | 3 d (done) |
-| M7 | soft `theta` and soft `rp`/`pi` (width-scaled Gaussian and softmax), tap caps, pyfcfc-softmax tests where applicable (otherwise unoracled), benchmarks | same | 4 d |
+| M7 | soft `theta` and soft `rp`/`pi` (width-scaled Gaussian and softmax), tap caps, pyfcfc-softmax tests where applicable (otherwise unoracled), benchmarks | same | 4 d | (done)
 
 Total ~3.5 weeks of focused work; M1+M2 give usable hard multipoles and
 M5+M6 the hard `theta`/`(s_perp, pi)` counts, which cover the standard

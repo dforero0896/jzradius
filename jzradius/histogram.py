@@ -53,6 +53,10 @@ from .errors import JzRadiusError, RadiusConfigError, WorkQueueOverflow
 __all__ = ["radius_softmax_histogram", "build_radius_trees", "jztree_planes"]
 
 _MODES = ("softmax", "gaussian", "hard")
+# Taps (softmax: bins) one soft axis may spread over.  The kernels hold
+# the window in fixed-size stack arrays; wider grids are refused here
+# rather than silently truncated there.
+_SOFT_AXIS_MAX_BINS = 128
 
 
 def _is_tracer(x) -> bool:
@@ -564,6 +568,9 @@ def _radius_softmax_histogram_impl(
     periodic: bool = True,
     ells=None,
     los: str = "z",
+    binning: str = "s",
+    soft_axes: int = 1,
+    theta_soft: int = 0,
 ):
     """Internal implementation; use :func:`radius_softmax_histogram`."""
     if mode not in _MODES:
@@ -573,31 +580,51 @@ def _radius_softmax_histogram_impl(
     side = normalize_boxsize(boxsize, periodic)
     ells_t = validate_ells(ells)
     los = validate_los(los)
-    rp_pi = bin_edges2 is not None
+    # Theta's angular axis travels in `bin_edges2` too, so `rp_pi` is decided
+    # by the flag the public entry point sets, not by the array being present.
+    rp_pi = bin_edges2 is not None and not theta_soft
     if rp_pi:
-        if mode != "hard":
-            raise NotImplementedError(
-                "binning='rp_pi' currently supports mode='hard' only; the soft "
-                "rp/pi kernel lands in M7"
-            )
         if ells_t:
             raise NotImplementedError(
                 "binning='rp_pi' is isotropic; multipoles need binning='s'"
             )
-        if bin_edges is None:
-            raise RadiusConfigError("binning='rp_pi' requires bin_edges (rp)")
-        rp_e = _float_array_eager(bin_edges)
-        pi_e = _float_array_eager(bin_edges2)
-        for name, e in (("rp", rp_e), ("pi", pi_e)):
-            if (e.ndim != 1 or e.size < 2 or not np.all(np.isfinite(e))
-                    or np.any(np.diff(e) <= 0)):
+        softmax_axes = mode == "softmax"
+        if softmax_axes:
+            # Softmax takes the axis *centres*, exactly like the s axis.
+            if bin_centers is None:
                 raise RadiusConfigError(
-                    f"{name} edges must be a finite, strictly increasing 1-D array"
+                    "binning='rp_pi' with mode='softmax' requires bin_centers (rp)"
                 )
-        if rp_e[0] < 0.0:
-            raise RadiusConfigError("rp edges must be non-negative")
-        if r_max is None:
-            r_max = float(np.hypot(rp_e[-1], max(abs(pi_e[0]), abs(pi_e[-1]))))
+            rp_e = _float_array_eager(bin_centers)
+            pi_e = _float_array_eager(bin_edges2)
+            for name, e in (("rp centres", rp_e), ("pi centres", pi_e)):
+                if (e.ndim != 1 or e.size < 1 or not np.all(np.isfinite(e))
+                        or np.any(np.diff(e) <= 0)):
+                    raise RadiusConfigError(
+                        f"{name} must be a finite, strictly increasing 1-D array"
+                    )
+            if r_max is None:
+                # Half a bin of slack so the outermost window is not clipped.
+                drp = 0.5 * float(np.max(np.diff(rp_e))) if rp_e.size > 1 else 0.0
+                dpi = 0.5 * float(np.max(np.diff(pi_e))) if pi_e.size > 1 else 0.0
+                r_max = float(np.hypot(
+                    rp_e[-1] + drp, max(abs(pi_e[0]), abs(pi_e[-1])) + dpi))
+        else:
+            if bin_edges is None:
+                raise RadiusConfigError("binning='rp_pi' requires bin_edges (rp)")
+            rp_e = _float_array_eager(bin_edges)
+            pi_e = _float_array_eager(bin_edges2)
+            for name, e in (("rp", rp_e), ("pi", pi_e)):
+                if (e.ndim != 1 or e.size < 2 or not np.all(np.isfinite(e))
+                        or np.any(np.diff(e) <= 0)):
+                    raise RadiusConfigError(
+                        f"{name} edges must be a finite, strictly increasing 1-D array"
+                    )
+            if rp_e[0] < 0.0:
+                raise RadiusConfigError("rp edges must be non-negative")
+            if r_max is None:
+                r_max = float(np.hypot(
+                    rp_e[-1], max(abs(pi_e[0]), abs(pi_e[-1]))))
 
     q = jnp.asarray(pos_query)
     if q.ndim != 2 or q.shape[1] != 3:
@@ -747,6 +774,8 @@ def _radius_softmax_histogram_impl(
         ells_t or (0,),
         LOS_CODES[los],
         centers2,
+        int(soft_axes),
+        int(theta_soft),
     )
 
 
@@ -776,6 +805,7 @@ def radius_softmax_histogram(
     los: str = "z",
     soft_pad: float = 0.0,
     binning: str = "s",
+    soft_axes: str = "both",
 ):
     """Differentiable soft histogram of periodic two-point distances.
 
@@ -867,25 +897,39 @@ def radius_softmax_histogram(
     """
     if binning not in ("s", "theta", "rp_pi"):
         raise RadiusConfigError(f"unknown binning {binning!r}")
+    # The theta path derives its own angular axis below; only `rp_pi` takes a
+    # user-supplied second edge array.
+    user_edges2 = bin_edges2
+    soft_axes_code = 1
+    theta_soft = 0
     if binning == "rp_pi":
-        if mode != "hard":
-            raise NotImplementedError(
-                "binning='rp_pi' currently supports mode='hard' only; the soft "
-                "rp/pi kernel lands in M7"
-            )
+        if mode not in ("hard", "gaussian", "softmax"):
+            raise RadiusConfigError(f"unknown mode {mode!r}")
         if ells is not None:
             raise NotImplementedError(
                 "binning='rp_pi' is isotropic; multipoles need binning='s'"
             )
-        if bin_edges is None or bin_edges2 is None:
+        if bin_edges2 is None:
             raise RadiusConfigError(
-                "binning='rp_pi' requires bin_edges (rp) and bin_edges2 (pi)"
+                "binning='rp_pi' requires bin_edges2 (pi edges)"
             )
-        if _is_tracer(bin_edges) or _is_tracer(bin_edges2):
+        if mode == "softmax":
+            if bin_centers is None or bin_edges is not None:
+                raise RadiusConfigError(
+                    "binning='rp_pi' with mode='softmax' takes bin_centers (rp "
+                    "midpoints), not bin_edges"
+                )
+        elif bin_edges is None:
             raise RadiusConfigError(
-                "binning='rp_pi' needs concrete edges for the r_max bound"
+                "binning='rp_pi' requires bin_edges (rp edges)"
             )
-        rp_e = _float_array_eager(bin_edges)
+        if _is_tracer(bin_edges) or _is_tracer(bin_centers) or _is_tracer(
+                bin_edges2):
+            raise RadiusConfigError(
+                "binning='rp_pi' needs concrete edges/centres for the r_max bound"
+            )
+        rp_e = _float_array_eager(
+            bin_centers if mode == "softmax" else bin_edges)
         pi_e = _float_array_eager(bin_edges2)
         for name, e in (("rp", rp_e), ("pi", pi_e)):
             if (e.ndim != 1 or e.size < 2 or not np.all(np.isfinite(e))
@@ -895,15 +939,59 @@ def radius_softmax_histogram(
                 )
         if rp_e[0] < 0.0:
             raise RadiusConfigError("rp edges must be non-negative")
-        r_max = float(np.hypot(rp_e[-1], max(abs(pi_e[0]), abs(pi_e[-1]))))
+        if mode == "softmax":
+            # The centres stop half a bin inside the estimator's support.
+            drp = 0.5 * float(np.max(np.diff(rp_e)))
+            dpi = 0.5 * float(np.max(np.diff(pi_e)))
+            r_max = float(np.hypot(rp_e[-1] + drp,
+                                   max(abs(pi_e[0]), abs(pi_e[-1])) + dpi))
+        else:
+            r_max = float(np.hypot(rp_e[-1], max(abs(pi_e[0]), abs(pi_e[-1]))))
         if soft_pad:
-            raise NotImplementedError("soft_pad does not apply to hard rp/pi")
-    if binning == "theta":
-        if mode != "hard":
-            raise NotImplementedError(
-                "binning='theta' currently supports mode='hard' only; the soft "
-                "theta kernel lands in M7"
+            raise NotImplementedError("soft_pad does not apply to rp/pi binning")
+        # Which axes are soft: rp, pi or both (ignored in hard mode).
+        axes_code = {"rp": 1, "pi": 2, "both": 3}
+        if soft_axes not in axes_code:
+            raise RadiusConfigError(
+                "soft_axes must be 'rp', 'pi' or 'both' for binning='rp_pi', "
+                f"got {soft_axes!r}"
             )
+        rp_pi_axes = axes_code[soft_axes]
+        n_axis = (lambda e: e.size) if mode == "softmax" else (
+            lambda e: e.size - 1)
+        if n_axis(rp_e) > _SOFT_AXIS_MAX_BINS or (
+                n_axis(pi_e) > _SOFT_AXIS_MAX_BINS):
+            raise RadiusConfigError(
+                f"soft rp/pi supports at most {_SOFT_AXIS_MAX_BINS} bins per axis"
+            )
+        if mode == "softmax" and soft_axes != "both":
+            # Softmax needs the axis centres as its geometry, so an axis that
+            # is *not* soft would have no edges to assign hard bins with.
+            raise NotImplementedError(
+                "mode='softmax' needs soft_axes='both' for binning='rp_pi'; "
+                "use mode='gaussian' for a hard axis next to a soft one"
+            )
+        if mode == "softmax":
+            # Softmax takes centres on both axes, exactly like the s axis;
+            # gaussian/hard keep the edges (the kernel derives widths from
+            # them).  These stay host arrays: `_impl` casts to the particle
+            # dtype once, and a jnp array built inside a trace would reach the
+            # custom_vjp as a tracer.
+            bin_centers = rp_e
+            bin_edges = None
+            bin_edges2 = pi_e
+        else:
+            bin_edges = rp_e
+            bin_edges2 = pi_e
+        soft_axes_code = rp_pi_axes if mode != "hard" else 1
+        theta_soft = 0
+    if binning == "theta":
+        if user_edges2 is not None:
+            raise RadiusConfigError(
+                "bin_edges2 is only valid with binning='rp_pi'"
+            )
+        if mode not in ("hard", "gaussian", "softmax"):
+            raise RadiusConfigError(f"unknown mode {mode!r}")
         if ells is not None:
             raise NotImplementedError(
                 "binning='theta' is isotropic; multipoles need binning='s'"
@@ -931,12 +1019,35 @@ def radius_softmax_histogram(
             _check_theta_positions_eager(pos_query, "pos_query")
             if pos_source is not None:
                 _check_theta_positions_eager(pos_source, "pos_source")
+        if theta_edges.size - 1 > _SOFT_AXIS_MAX_BINS:
+            raise RadiusConfigError(
+                f"soft theta supports at most {_SOFT_AXIS_MAX_BINS} bins"
+            )
+        if soft_pad:
+            # Padding is a 1-D continuation of the separation grid; the angular
+            # axis has its own window and a fixed [0, 180] domain.
+            raise NotImplementedError(
+                "soft_pad does not apply to binning='theta'"
+            )
         # theta -> chord: r = 2 sin(theta/2), monotone on [0, pi].
-        bin_edges = 2.0 * np.sin(0.5 * np.radians(theta_edges))
-        r_max = float(bin_edges[-1])
+        theta_rad = np.radians(theta_edges)
+        chord = 2.0 * np.sin(0.5 * theta_rad)
+        r_max = float(chord[-1])
         boxsize = None
         periodic = False
         soft_pad = 0.0
+        soft_axes_code = 1
+        theta_soft = 0 if mode == "hard" else 1
+        if mode == "softmax":
+            # Softmax needs centres on the *angular* axis (radians, the
+            # kernel's unit) while the traversal still uses chord centres.
+            theta_mid = 0.5 * (theta_rad[:-1] + theta_rad[1:])
+            bin_centers = 2.0 * np.sin(0.5 * theta_mid)
+            bin_edges = None
+            bin_edges2 = theta_mid
+        else:
+            bin_edges = chord
+            bin_edges2 = theta_rad if mode == "gaussian" else None
 
     pad = float(soft_pad)
     n_low = 0
@@ -973,7 +1084,7 @@ def radius_softmax_histogram(
         else:
             n_low = 0
 
-    if binning != "rp_pi" and bin_edges2 is not None:
+    if binning not in ("rp_pi", "theta") and user_edges2 is not None:
         raise RadiusConfigError(
             "bin_edges2 is only valid with binning='rp_pi'"
         )
@@ -1000,6 +1111,9 @@ def radius_softmax_histogram(
         periodic=periodic,
         ells=ells,
         los=los,
+        binning=binning,
+        soft_axes=soft_axes_code,
+        theta_soft=theta_soft,
     )
     if n_bins_requested is not None:
         result = result[n_low:n_low + n_bins_requested]
@@ -1008,7 +1122,7 @@ def radius_softmax_histogram(
 
 @partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(5, 23)),
+    nondiff_argnums=tuple(range(5, 25)),
 )
 def _hist_core(
     pos_q,
@@ -1034,12 +1148,14 @@ def _hist_core(
     ells=(0,),
     los=6,
     edges2=None,
+    soft_axes=1,
+    theta_soft=0,
 ):
     return _hist_core_fwd(
         pos_q, pos_s, wq, ws, centers, self_query, pair_convention, temperature,
         soft_alpha, boxsize, r_max, leaf_size, mode, max_work_items, has_wq,
         has_ws, fold_ws_into_wq, fold_wq_into_ws, plane_num_totals,
-        unique_cross, ells, los, edges2,
+        unique_cross, ells, los, edges2, soft_axes, theta_soft,
     )[0]
 
 
@@ -1067,6 +1183,8 @@ def _hist_core_fwd(
     ells=(0,),
     los=6,
     edges2=None,
+    soft_axes=1,
+    theta_soft=0,
 ):
     traced = _is_tracer(pos_q) or _is_tracer(pos_s)
     centers_j, r_max, config_ok = _resolve_centers_and_rmax(
@@ -1274,10 +1392,11 @@ def _hist_core_fwd(
     n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
     n_ells = len(ells)
     ell_max = int(max(ells))
-    rp_pi = edges2 is not None
+    rp_pi = edges2 is not None and not theta_soft
     if rp_pi:
         edges2 = jnp.asarray(edges2, dtype=pos_q.dtype)
-        n_bins2 = int(edges2.shape[0]) - 1
+        # Edges for hard/gaussian, centres for softmax (see `_impl`).
+        n_bins2 = int(edges2.shape[0]) - (0 if mode == "softmax" else 1)
     else:
         n_bins2 = 0
     params = ffi.build_params(
@@ -1302,6 +1421,8 @@ def _hist_core_fwd(
         los=int(los),
         n_bins2=n_bins2,
         rp_pi=int(rp_pi),
+        soft_axes=int(soft_axes),
+        soft_theta=int(theta_soft),
     )
 
     # `perm_q`/`perm_s` orient unordered pairs by *input* index: the plain
@@ -1365,6 +1486,8 @@ def _hist_core_bwd(
     ells,
     los,
     edges2,
+    soft_axes,
+    theta_soft,
     res,
     g,
 ):
@@ -1374,9 +1497,9 @@ def _hist_core_bwd(
     ) = res
     g = jnp.asarray(g, dtype=q_sorted.dtype)
     n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
-    rp_pi_b = edges2 is not None
+    rp_pi_b = edges2 is not None and not theta_soft
     if rp_pi_b:
-        n_bins2 = int(edges2.shape[0]) - 1
+        n_bins2 = int(edges2.shape[0]) - (0 if mode == "softmax" else 1)
         g = g.reshape(n_bins * n_bins2)
     else:
         n_bins2 = 0

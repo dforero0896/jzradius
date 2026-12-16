@@ -140,6 +140,8 @@ def build_params(
     los: int = 6,
     n_bins2: int = 0,
     rp_pi: int = 0,
+    soft_axes: int = 1,
+    soft_theta: int = 0,
 ) -> Dict[str, object]:
     """Build the attribute dictionary for the typed FFI calls.
 
@@ -169,6 +171,11 @@ def build_params(
         "los": int(los),
         "n_bins2": int(n_bins2),
         "rp_pi": int(rp_pi),
+        # bit0 = first axis (s / theta / rp) is soft, bit1 = the pi axis is
+        # soft; only meaningful with binning="rp_pi".  `soft_theta` switches
+        # the angular axis to its soft window (binning="theta").
+        "soft_axes": int(soft_axes),
+        "soft_theta": int(soft_theta),
     }
 
 
@@ -190,6 +197,8 @@ def _attrs(params: Dict[str, object]) -> Dict[str, object]:
         "los": np.int32(params.get("los", 6)),
         "n_bins2": np.int32(params.get("n_bins2", 0)),
         "rp_pi": np.int32(params.get("rp_pi", 0)),
+        "soft_axes": np.int32(params.get("soft_axes", 1)),
+        "soft_theta": np.int32(params.get("soft_theta", 0)),
     }
 
 
@@ -277,10 +286,13 @@ def forward(
         edges2 = jnp.zeros((n_bins2 + 1 if rp_pi else 1,), dtype=centers.dtype)
     else:
         edges2 = jnp.asarray(edges2, dtype=centers.dtype)
-    if rp_pi and edges2.shape != (n_bins2 + 1,):
+    # The second axis carries edges (hard/gaussian) or centres (softmax), the
+    # same convention as `centers` on the first axis.
+    n2_ok = (n_bins2, n_bins2 + 1) if params.get("mode") == 0 else (n_bins2 + 1,)
+    if rp_pi and edges2.shape[0] not in n2_ok:
         raise JzRadiusError(
-            f"edges2 must have shape ({n_bins2 + 1},) for rp_pi, "
-            f"got {edges2.shape}"
+            f"edges2 must have {n2_ok[0] if len(n2_ok) == 1 else ' or '.join(map(str, n2_ok))}"
+            f" entries for rp_pi, got {edges2.shape[0]}"
         )
     n_out = n_bins * (n_bins2 if rp_pi else n_ells)
     result = jax.ffi.ffi_call(
@@ -330,10 +342,13 @@ def backward(
         edges2 = jnp.zeros((n_bins2 + 1 if rp_pi else 1,), dtype=centers.dtype)
     else:
         edges2 = jnp.asarray(edges2, dtype=centers.dtype)
-    if rp_pi and edges2.shape != (n_bins2 + 1,):
+    # The second axis carries edges (hard/gaussian) or centres (softmax), the
+    # same convention as `centers` on the first axis.
+    n2_ok = (n_bins2, n_bins2 + 1) if params.get("mode") == 0 else (n_bins2 + 1,)
+    if rp_pi and edges2.shape[0] not in n2_ok:
         raise JzRadiusError(
-            f"edges2 must have shape ({n_bins2 + 1},) for rp_pi, "
-            f"got {edges2.shape}"
+            f"edges2 must have {n2_ok[0] if len(n2_ok) == 1 else ' or '.join(map(str, n2_ok))}"
+            f" entries for rp_pi, got {edges2.shape[0]}"
         )
     result = jax.ffi.ffi_call(
         _TARGETS["backward"],

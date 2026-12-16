@@ -596,10 +596,8 @@ The numeric comparisons in `scripts/compare_anisotropic_oracles.py` and
   count stores `0.5` in each.  The documented doubling of an autocorrelation
   then reproduces cucount's ordered counts bin by bin (including `pi ~ 0`,
   where both halves hit the same bin).
-* **Hard only.** `mode="hard"` is implemented; soft `(rp, pi)` (and soft
-  `theta`) is M7 and raises `NotImplementedError` rather than silently using a
-  different estimator.  `ells` and `binning="theta"` are likewise rejected on
-  this axis.
+* **Soft is separable.** `mode="gaussian"` and `mode="softmax"` are supported
+  on `rp` and `pi` (see D030).  `ells` is rejected on this axis.
 * **No coordinate gradients.** The hard 2-D bin assignment is piecewise
   constant in the positions, so position cotangents are exactly zero; the
   weight cotangents are the exact derivative of the count.
@@ -628,3 +626,34 @@ roles from the *tree* order instead: the pair weight was `wq[i]*ws[j]` with
   benchmark or oracle table changed; only the asymmetric-weight forward and the
   self-query weight gradient changed (both are now correct and match finite
   differences to ~1e-10).
+
+
+## D030 — Soft angular `theta` and projected `(rp, pi)`
+
+* **No external oracle.**  cucount's anisotropic frontend is hard-only and
+  pyfcfc's soft kernel is softmax-normalised with its own temperature
+  convention, so these kernels are validated against an independent
+  ordered-pair NumPy reference and central finite differences
+  (`tests/test_soft_anisotropic.py`), not against cucount/pyfcfc.
+* **Width-scaled per axis.**  Gaussian soft weights use
+  `sigma_b = soft_alpha * (e_{b+1} - e_b)` on each soft axis (theta in
+  degrees; the kernel converts to radians), taps `w >= 1e-13`, truncated to
+  the bin range.  `soft_alpha = 0.5` is the default.  For `(rp, pi)` the
+  Gaussian weight is the product of the two per-axis quadratics; the
+  traversal window is `hypot(rp_max, |pi|_max)`.
+* **Softmax needs centre grids.**  `mode="softmax"` takes `bin_centers` and
+  bin widths from the centres; for `(rp, pi)` both axes must be softmax and
+  the second axis is passed as `bin_edges2` (centres).  Softmax normalises
+  the weights per soft axis (matching pyfcfc's separable softmax product).
+  `soft_axes` (`"rp"`/`"pi"`/`"both"`) selects which Gaussian axes are soft;
+  softmax with `soft_axes != "both"` raises `NotImplementedError`.
+* **128-bin cap per soft axis.**  A soft axis may have at most 128 bins
+  (hard axes are unbounded); beyond that the tap windows are too wide and
+  the request raises `RadiusConfigError` instead of silently truncating.
+* **No soft padding.**  `soft_pad` is rejected for `theta` and `(rp, pi)`;
+  the cucount continuation padding applies to the isotropic `s` axis only.
+* **Position gradients.**  The soft theta and `(rp, pi)` kernels return
+  analytic position cotangents (chord reduction `dr/dtheta` for theta; product
+  rule through `drp/dr` and `dpi` for projections), checked by finite
+  differences.  Self-correlations are symmetrised with weight `0.5` per
+  orientation, matching D028.

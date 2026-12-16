@@ -413,11 +413,6 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
         raise RadiusConfigError("battrs is required")
     theta_axis = getattr(battrs, "theta", None) is not None
     rp_pi_axis = getattr(battrs, "axis", "s") == "rp_pi"
-    if theta_axis and mode != "hard":
-        raise NotImplementedError(
-            "angular binning supports mode='hard' only; the soft theta kernel "
-            "lands in M7"
-        )
     if not theta_axis and not rp_pi_axis and mattrs is None:
         raise RadiusConfigError("mattrs is required (with boxsize)")
     if len(particles) == 1:
@@ -437,6 +432,7 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
         r_max = float(2.0 * np.sin(0.5 * np.radians(edges[-1])))
         binning = "theta"
         soft_pad = 0.0
+        soft_axes = "both"
     elif rp_pi_axis:
         edges = battrs.rp
         edges2 = battrs.pi
@@ -446,6 +442,8 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
         binning = "rp_pi"
         los = battrs.los
         soft_pad = 0.0
+        # The projected soft kernel is separable; cucount softens both axes.
+        soft_axes = "both"
     else:
         edges = battrs.s
         edges2 = None
@@ -453,6 +451,7 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
         periodic = mattrs.periodic
         r_max = float(edges[-1])
         binning = "s"
+        soft_axes = "both"
     raw = radius_softmax_histogram(
         q,
         s if not self_query else None,
@@ -471,6 +470,7 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
         los=los,
         soft_pad=soft_pad,
         binning=binning,
+        soft_axes=soft_axes,
     )
     # cucount reports an autocorrelation as ordered pairs (2x the unique
     # enumeration) and a cross count as each (query, source) pair once, which
@@ -526,6 +526,15 @@ def _resolve_soft_alpha(battrs, soft_sigma, soft_alpha):
             raise ValueError("pass soft_alpha or soft_sigma, not both")
         return float(soft_alpha)
     edges = battrs.s
+    if edges is None:
+        edges = getattr(battrs, "theta", None)
+    if edges is None:
+        rp = getattr(battrs, "rp", None)
+        edges = None if rp is None else rp[0]
+    if edges is None:
+        raise RadiusConfigError(
+            "soft_sigma needs an axis with bin edges (s, theta or rp)"
+        )
     ds = np.diff(edges)
     if soft_sigma is None:
         # cucount's None is half a bin; the fraction is the same on a
@@ -607,11 +616,6 @@ def count2_soft(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
         raise NotImplementedError(f"unknown backend {backend!r}")
     particles = _prepare(particles)
     ells, los = _pole_of(battrs)
-    if getattr(battrs, "theta", None) is not None:
-        raise NotImplementedError(
-            "soft angular binning is not implemented yet (M7); use "
-            "BinAttrs(s=edges), or hard count2(BinAttrs(theta=edges))"
-        )
     alpha = _resolve_soft_alpha(battrs, soft_sigma, soft_alpha)
     counts, norm_value, attrs = _counts_and_norm(
         particles, battrs, mattrs, mode="gaussian", soft_alpha=alpha, norm=norm,

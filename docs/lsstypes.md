@@ -111,6 +111,7 @@ c.values("counts").shape   # (n_rp, n_pi)
 | `soft_sigma=<array>` | accepted when `sigma_b / ds_b` is the same for every bin; otherwise `NotImplementedError` (jzradius's width is a fixed fraction of the bin). |
 | `soft_alpha=<float>` | direct control, the native jzradius parameter. |
 | `soft_cutoff`, `soft_norm`, `soft_pad` | jzradius's kernel has fixed taps at `1e-13`; `soft_norm='gaussian'` only.  `soft_pad` defaults to `2.0` (buffer bins, trimmed) and `0` disables it; other values change the estimator's support, so only non-negative numbers are accepted (softmax mode raises). |
+| `soft_axes` | `theta`/`(rp, pi)` Gaussian kernel: `"both"` (default), `"rp"` or `"pi"` (softmax needs `"both"`).  Soft axes are capped at 128 bins. |
 | `soft_mu_*` | the mu quadrature is fixed at cucount's defaults: 40 cells over `[-1, 1]`, `sigma_mu` = half a cell; other values raise. |
 
 ## Limits
@@ -118,8 +119,8 @@ c.values("counts").shape   # (n_rp, n_pi)
 The shim is deliberately narrow, and every unsupported request raises instead
 of being ignored:
 
-* `mu` as a *binning* axis and `k` raise; `theta` and hard `(rp, pi)` are
-  served (soft `theta`/`rp, pi` are M7 and raise);
+* `mu` as a *binning* axis and `k` raise; `theta` and `(rp, pi)` (hard and
+  Gaussian; softmax for `theta`/`rp, pi` too) are served;
 * an anisotropic `boxsize` (unequal components) raises, and `periodic=False`
   is served (with the `r_max <= L/2` rule dropped); an angular mesh is not;
 * no jackknife splits (`spattrs` with `nsplits`), selections (`sattrs`),

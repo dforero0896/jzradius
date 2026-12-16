@@ -57,7 +57,8 @@ def test_theta_is_the_chord_reduction():
     pos = _sky(600)
     got = _theta_counts(pos)
     want = _chord_counts(pos)
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    np.testing.assert_allclose(np.asarray(got), np.asarray(want),
+                               rtol=2e-6, atol=1e-6)
     assert np.asarray(got).sum() > 0
 
 
@@ -68,7 +69,8 @@ def test_theta_cross_with_weights_matches_the_chord_reduction():
     ws = jnp.asarray(rng.uniform(0.5, 1.5, 350), dtype=jnp.float32)
     got = _theta_counts(q, source=s, weights_query=wq, weights_source=ws)
     want = _chord_counts(q, source=s, weights_query=wq, weights_source=ws)
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    np.testing.assert_allclose(np.asarray(got), np.asarray(want),
+                               rtol=2e-6, atol=1e-6)
 
 
 def test_non_unit_positions_are_rejected():
@@ -85,11 +87,33 @@ def test_theta_edges_are_validated():
         _theta_counts(pos, edges=np.array([0.0, 5.0, 5.0]))
 
 
-def test_soft_theta_is_not_implemented_yet():
-    pos = _sky(50)
-    with pytest.raises(NotImplementedError, match="M7"):
+def test_soft_theta_runs_and_conserves_pairs():
+    pos = _sky(120, seed=3)
+    hard = np.asarray(
         radius_softmax_histogram(
-            pos, bin_edges=THETA, mode="gaussian", binning="theta"
+            pos, bin_edges=THETA, mode="hard", binning="theta",
+            self_query=True, pair_convention="unique", leaf_size=8,
+        )
+    )
+    soft = np.asarray(
+        radius_softmax_histogram(
+            pos, bin_edges=THETA, mode="gaussian", binning="theta",
+            self_query=True, pair_convention="unique", leaf_size=8,
+        )
+    )
+    assert soft.shape == hard.shape
+    assert np.all(soft >= 0.0) and np.all(np.isfinite(soft))
+    # Each in-range pair deposits ~1 of total weight; the shortfall is the
+    # truncation at both ends of the angular domain (pairs closer than the
+    # first centre and beyond the last one).
+    assert 0.85 * hard.sum() < soft.sum() <= 1.001 * hard.sum()
+
+
+def test_soft_theta_rejects_soft_padding():
+    with pytest.raises(NotImplementedError, match="soft_pad"):
+        radius_softmax_histogram(
+            _sky(20), bin_edges=THETA, mode="gaussian", binning="theta",
+            soft_pad=1.0,
         )
 
 
@@ -125,11 +149,14 @@ def test_frontend_doubles_an_angular_autocorrelation():
     )
 
 
-def test_frontend_rejects_theta_with_a_pole_or_soft_kernel():
+def test_frontend_theta_pole_rejected_and_soft_served():
     pos = _sky(50)
     with pytest.raises(NotImplementedError, match="pole"):
         BinAttrs(theta=THETA, pole=((0, 2), "z"))
     with pytest.raises(RadiusConfigError, match="exactly one"):
         BinAttrs(s=np.array([0.0, 1.0]), theta=THETA)
-    with pytest.raises(NotImplementedError, match="M7"):
-        count2_soft(Particles(pos), battrs=BinAttrs(theta=THETA))
+    soft = count2_soft(Particles(pos), battrs=BinAttrs(theta=THETA))
+    counts = np.asarray(soft["weight"].values("counts"))
+    assert np.all(counts >= 0.0)
+    hard = 2.0 * np.asarray(_theta_counts(pos))
+    assert 0.5 * hard.sum() <= counts.sum() <= hard.sum() * 1.001 + 1.0

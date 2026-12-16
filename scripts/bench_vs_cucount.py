@@ -31,8 +31,10 @@ if CUCOUNT_ROOT:
         f for f in sys.meta_path
         if "ScikitBuildRedirectingFinder" not in type(f).__name__
     ]
+    # `.devlib` (the freshly built extensions) must precede the editable
+    # install in site-packages, which may be older than the source tree.
+    sys.path.insert(0, os.path.join(CUCOUNT_ROOT, "cucount"))
     sys.path.insert(0, os.path.join(CUCOUNT_ROOT, ".devlib"))
-    sys.path.insert(0, CUCOUNT_ROOT)
 
 # cucount's hard kernel requires double precision, so the whole benchmark runs
 # in float64 (jzradius accepts either dtype).  Set before importing jax.
