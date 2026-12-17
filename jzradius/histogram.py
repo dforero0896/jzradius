@@ -527,7 +527,11 @@ def _sharded_hist_core(
         ws_ext = ws
         plane_num_totals = (int(nq_pad), int(s.shape[0]) * int(ndev))
 
-    def _per_device(q_, s_, wq_, ws_, c_, c2_):
+    # `centers2` must stay a *concrete* NumPy constant: `_hist_core` takes it
+    # in a `custom_vjp` nondiff slot, and a `shard_map` operand is a tracer
+    # inside the mapped function (JAX rejects tracers there).  It is a static
+    # grid anyway, so it travels in the closure.
+    def _per_device(q_, s_, wq_, ws_, c_):
         if self_query:
             k = jax.lax.axis_index(axis)
             s_ = jax.lax.dynamic_slice_in_dim(s_, k * shard_len, nq_pad, axis=0)
@@ -547,25 +551,17 @@ def _sharded_hist_core(
             ells, los,
             # `_hist_core` decides `rp_pi` from this array being present, so a
             # placeholder zeros(0) operand must never reach it.
-            None if centers2 is None else c2_,
+            centers2,
             int(soft_axes), int(theta_soft),
         )
         return jax.lax.psum(counts, axis)
 
-    # `shard_map` operands are pytree leaves: `None` would desynchronise
-    # `in_specs` from the argument list, so a missing second grid travels as an
-    # empty array and is turned back into `None` inside the mapped function.
-    c2 = (
-        jnp.zeros((0,), dtype=q.dtype)
-        if centers2 is None
-        else jnp.asarray(centers2, dtype=q.dtype)
-    )
     return shard_map(
         _per_device,
         mesh=mesh,
-        in_specs=(P(axis), P(None), P(axis), P(None), P(None), P(None)),
+        in_specs=(P(axis), P(None), P(axis), P(None), P(None)),
         out_specs=P(None),
-    )(sharded_q, s_ext, sharded_wq, ws_ext, centers, c2)
+    )(sharded_q, s_ext, sharded_wq, ws_ext, centers)
 
 
 def _radius_softmax_histogram_impl(

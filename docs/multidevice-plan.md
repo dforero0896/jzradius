@@ -124,6 +124,22 @@ refused under sharding, and the traversal is a cross walk with
 `self_query=False, unique_pairs=True` (the two flags are decoupled in
 `build_params`).
 
+**Anisotropic axes on the sharded walk.**  The same cross walk carries the
+anisotropic binning families (multipoles, `theta`, `(s_perp, pi)`, hard and
+soft): the per-device output is one flat histogram of whatever length the bin
+specification implies, and `ells`/`los`/`soft_axes` travel unchanged.  Two
+points need care.  First, the kernels' self-pair symmetrisation (averaging
+both orientations, which makes odd multipoles and the `(rp, pi)` orientation
+split agree with the doubled ordered counts) used to be gated on
+`self_query && unique_pairs`; on the sharded walk `self_query` is false, so it
+is now gated on `unique_pairs` alone -- identical on the unsharded paths,
+correct on the sharded one.  Second, the second grid (angular axis or `pi`
+edges) is a static closure variable, not a `shard_map` operand: `_hist_core`
+holds it in a `custom_vjp` nondiff slot, and a mapped operand is a tracer
+there.  The `theta`/`(rp, pi)` and multipole counts therefore reproduce the
+single-device values exactly for unit-weight hard counts and to round-off
+otherwise.
+
 **Measured scaling** (LRG, 7.18M, 20 log bins to 40 Mpc/h, leaf 128, 3x L40S,
 median of 3; re-measured after the single-image kernel):
 `cross` 1.052 / 0.715 / 0.626 s for `D=1/2/3` (1.68x at 56%

@@ -76,6 +76,18 @@ one node's GPUs (Phases 1-2 of `docs/multidevice-plan.md`, validated exactly at
 the work stays at `N^2/2`; its memory cost is one replicated copy of the source
 per device, which is the limit for catalogue sizes.
 
+The anisotropic axes ride the same walk: multipoles (any `ells` <= 8, global
+and local lines of sight), `binning="theta"` and `binning="rp_pi"`, in hard
+mode and in the soft modes (Gaussian and softmax).  The second grid (the
+angular axis or the `pi` edges) is taken from the closure rather than a
+`shard_map` operand because `_hist_core` receives it in a `custom_vjp`
+nondiff slot, where a traced operand is rejected; every unordered pair is
+still visited on exactly one device, and the self-pair symmetrisation
+(odd multipoles, `(rp, pi)` orientation split) follows the same rule as the
+unsharded self walk, so the anisotropic counts match the single-device result
+up to summation order (exactly for unit-weight hard counts).  `mode="softmax"`
+with `soft_axes!="both"` is still refused, as on the single-device path.
+
 Not implemented yet: multi-node meshes and `exchange=True` (Phase 5),
 `pair_convention="directed_half"` under sharding, and the CPU backend under
 `shard_map` (the host mirror is eager-only). Those raise with a pointer to the
