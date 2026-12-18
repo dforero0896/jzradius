@@ -1,12 +1,14 @@
 # Plan: anisotropic pair counts — multipoles, theta and (s_perp, pi)
 
-Status: **implemented through M7** (M7 is the final milestone).  M1/M2 (hard
-multipoles, all LOS), M3 (soft multipoles, `gaussian` and `softmax`), M4
-(pole frontend, oracle harness, docs), M5 (hard `theta`, plus cucount-style
-soft padding), M6 (hard `(s_perp, pi)`, signed `pi`, all LOS) and M7 (soft
-`theta`/`(s_perp, pi)`, Gaussian + softmax) are implemented; M1-M5 are
-validated on the GPU against cucount/pyfcfc, M6 against cucount, and M7
-(which has no oracle) against a NumPy reference and finite differences.
+Status: **implemented through M8** (core scope: M1-M7, plus the M8 frontend
+completion).  M1/M2 (hard multipoles, all LOS), M3 (soft multipoles,
+`gaussian` and `softmax`), M4 (pole frontend, oracle harness, docs), M5 (hard
+`theta`, plus cucount-style soft padding), M6 (hard `(s_perp, pi)`, signed
+`pi`, all LOS), M7 (soft `theta`/`(s_perp, pi)`, Gaussian + softmax) and M8
+(`(s, mu)` axis, pair selections, sky-table `Particles`) are implemented.
+M1-M6 are validated on the GPU against cucount/pyfcfc, M7 against a NumPy
+reference and finite differences, and M8 against cucount (hard `(s, mu)` and
+selections), the raw kernels and finite differences.
 
 ## 1. Where things stand
 
@@ -17,10 +19,12 @@ pole axis and `(n_bins, n_ells)` with one.  `binning="theta"` takes degree
 edges on unit-vector positions, and `binning="rp_pi"` takes `bin_edges` (rp)
 plus `bin_edges2` (signed pi) and returns `(n_rp, n_pi)`.  The cucount-style
 frontend (`jzradius/types.py`) serves `BinAttrs(s=edges, pole=(ells, los))`
-as a `Count2Poles`, `BinAttrs(theta=edges)` and
-`BinAttrs(rp=(edges, los), pi=(edges, los))` as `Count2`; only `mu` as a
-binning axis and `k` remain rejected, and soft `theta`/`rp`-`pi` raise
-(``M7``).
+as a `Count2Poles`, `BinAttrs(theta=edges)`,
+`BinAttrs(rp=(edges, los), pi=(edges, los))` and
+`BinAttrs(s=edges, mu=(mu_edges, los))` as `Count2`; `SelectionAttrs(s=...,
+theta=...)` filters pairs and `Particles(positions_type="rdd"/"rd")` converts
+sky tables.  Only `k` remains rejected; soft `(s, mu)` and anisotropic
+combinations such as `pole`+`mu` raise `NotImplementedError`.
 (`PLAN.md`'s "multipole" exclusion refers to fast multipole *expansions*, not
 redshift-space multipoles, and is unrelated.)
 
@@ -672,7 +676,8 @@ and theta (via `compute_wtheta`); publish the table in `docs/benchmarks.md`.  A 
 | M4 | `jzradius.types` poles, the cucount/pyfcfc oracle comparison script, docs, benchmark table, D-note for any deliberate differences | `types.py`, `scripts/compare_anisotropic_oracles.py`, `docs/*`, `benchmarks/*` | 3 d (done) |
 | M5 | hard `theta` via the chord reduction (`binning="theta"`, unit-vector check, `Count2` theta frontend), oracle (`compute_wtheta`) + tests; cucount-style soft padding in the Python frontend | `histogram.py`, `types.py`, `scripts/compare_anisotropic_oracles.py`, `tests/*`, `docs/*` | 3-4 d (done) |
 | M6 | `(rp, pi)` hard forward + backward, signed `pi`, LOS/jacobian, cucount + pyfcfc tests | same | 3 d (done) |
-| M7 | soft `theta` and soft `rp`/`pi` (width-scaled Gaussian and softmax), tap caps, pyfcfc-softmax tests where applicable (otherwise unoracled), benchmarks | same | 4 d | (done)
+| M7 | soft `theta` and soft `rp`/`pi` (width-scaled Gaussian and softmax), tap caps, pyfcfc-softmax tests where applicable (otherwise unoracled), benchmarks | same | 4 d (done) |
+| M8 | frontend completion: `(s, mu)` hard axis, `SelectionAttrs`, sky-table `Particles` | `types.py`, `histogram.py`, `ffi.py`, kernels, tests, docs | 3 d (done) |
 
 Total ~3.5 weeks of focused work; M1+M2 give usable hard multipoles and
 M5+M6 the hard `theta`/`(s_perp, pi)` counts, which cover the standard
@@ -730,12 +735,47 @@ clustering analyses before any soft extension.
 
 ## 10. Explicitly out of scope
 
-* RA/Dec/redshift → Cartesian conversion (feed Cartesian positions; use
-  `pyfcfc.sky` or astropy); for `theta` feed unit vectors;
-* `mu` and `k` as *binning* axes (the `pole` projection and `rp`/`pi` cover
-  the anisotropy; `mu` binning would be an easy follow-up on the same
-  two-axis machinery);
-* `pole` combined with `theta` or `(rp, pi)`; angular triplets (`count3`);
-* selections, jackknife, spin/bitwise weights in any anisotropic binning;
+* `k` as a *binning* axis;
+* `pole` combined with `theta`, `(rp, pi)` or `mu`; angular triplets
+  (`count3`);
+* jackknife and spin/bitwise weights; soft `(s, mu)`;
+* RA/Dec/redshift conversion in the core histogram API (the `Particles`
+  wrapper's `positions_type="rdd"/"rd"` is a convenience; the histogram stays
+  Cartesian and differentiable through the conversion);
 * FMM/multipole expansions (still excluded by `PLAN.md`);
 * per-pair adaptive mu (the mu grid is static, as in cucount).
+
+## 11. M8 — frontend completion
+
+Conventions and validation for the remaining cucount-style requests, without
+touching the core estimator:
+
+* **`(s, mu)` axis.**  `BinAttrs(s=edges, mu=(mu_edges, los))` maps to
+  `binning="s_mu"` / `radius_softmax_histogram(bin_edges=s, bin_edges2=mu,
+  binning="s_mu", los=..., mode="hard")`.  `mu = (s_sep . u) / s` uses the
+  same `los` codes as multipoles; `mu_edges` must lie in `[-1, 1]`, the axis
+  shares the `s` LOS, and `r_max = s_edges[-1]` (the traversal is radial).
+  Output is `(n_s, n_mu)` with slot `i_s * n_mu + i_mu`; self pairs store half
+  per orientation as in `(s_perp, pi)`.  `mu` is hard-only, refuses `ells`,
+  `soft_pad` and soft modes, and raises `NotImplementedError` for combos.
+* **Selections.**  `SelectionAttrs(s=(s_min, s_max), theta=(t_min, t_max))`
+  (degrees, inclusive both ends, 0 <= min <= max; theta <= 180) is applied to
+  every pair as `s` / `cos(theta) = (q_hat . s_hat)`; with the local-LOS
+  convention the stored positions define the angle regardless of periodicity
+  (no wrapped image).  Both predicates are piecewise constant in the
+  positions, so position gradients stay zero and weight gradients are exact.
+  `sattrs` is a bitmask (`1` = s, `2` = cos theta) plus the four bounds, all
+  static kernel attrs; sharding, exchange, etc. support is unchanged.
+* **Sky tables.**  `Particles(positions_type="rdd")` converts
+  `(RA, Dec, distance)` in degrees; `"rd"` gives unit vectors; `"pos"`,
+  `"xyz"` and `None` pass Cartesian positions through.  Unknown strings raise
+  `RadiusConfigError`.  Conversion runs once in NumPy/JAX before the call, so
+  gradients with respect to sky coordinates still work; the core histogram
+  itself stays Cartesian.
+* **Tests.**  `tests/test_frontend_complete.py` checks `(s, mu)` against the
+  hard s/multipole kernels and cucount-style ordered sums (all LOS, cross,
+  gradients, validation, `Count2` shape/coords), `s`/`theta` selections
+  against cucount (periodic and non-periodic, both bounds, combined AND),
+  sky conversions (`ra/dec` unit vectors, distance scaling, all position
+  types), and the combinations that must raise.  `benchmarks/anisotropic.json`
+  is unaffected (no estimator change; `(s, mu)` reuses the hard-s traversal).

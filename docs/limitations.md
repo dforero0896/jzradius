@@ -232,12 +232,16 @@ is pending `docs/validation-plan.md` V2.
 ## `jzradius.types`: what the frontend does not serve
 
 The cucount-style frontend (`docs/lsstypes.md`) serves `BinAttrs(s=...)` with
-an optional `pole=(ells, los)` axis, `BinAttrs(theta=...)` on unit-vector
-positions and `BinAttrs(rp=(edges, los), pi=(edges, los))`, always with plain
-weights.  `mu` as a *binning* axis, `k`, jackknife splits, selections,
-spin/bitwise weights and `count3` are not implemented; the wrappers raise
-`NotImplementedError` instead of silently counting something else.  An
-anisotropic `boxsize` also raises: the kernels currently assume a cubic box.
+an optional `pole=(ells, los)` axis or a `mu=(edges, los)` second axis,
+`BinAttrs(theta=...)` on unit-vector positions and
+`BinAttrs(rp=(edges, los), pi=(edges, los))`, with `SelectionAttrs(s=..., theta=...)`
+and sky-table `Particles` (`positions_type="rdd"/"rd"`), always with plain
+weights.  `k`, jackknife splits, spin/bitwise weights and `count3` are not
+implemented; the wrappers raise `NotImplementedError` instead of silently
+counting something else.  An anisotropic `boxsize` also raises: the kernels
+currently assume a cubic box.  `theta` selections are on stored *unit* vectors
+(use `positions_type="rd"`/`"rdd"`), and `mu`-axis counts are hard-only (soft
+soft kernels work on `s`, `theta` and `(rp, pi)`).
 
 Soft `theta` and soft `(rp, pi)` (width-scaled Gaussian and softmax) are served
 (M7).  There is no cucount or pyfcfc oracle for them — cucount's anisotropic

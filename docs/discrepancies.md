@@ -657,3 +657,30 @@ roles from the *tree* order instead: the pair weight was `wq[i]*ws[j]` with
   rule through `drp/dr` and `dpi` for projections), checked by finite
   differences.  Self-correlations are symmetrised with weight `0.5` per
   orientation, matching D028.
+
+
+## D031 — `(s, mu)` binning, pair selections and sky positions
+
+* **`mu` axis.**  `BinAttrs(s=edges, mu=(mu_edges, los))` bins `s` and
+  `mu = (s_sep . u) / s` on the same `los`; the `mu` edges must lie inside
+  `[-1, 1]` and the result is a `Count2(coords=['s', 'mu'])`.  `mu` is hard
+  only (soft kernels cover `s`, `theta`, `(rp, pi)`), and it cannot be combined
+  with a `pole`, `theta` or `(rp, pi)`.  As with all hard axes the bin
+  assignment is piecewise constant in the positions, so position gradients are
+  zero and the weight gradients are exact; an autocorrelation stores half in
+  each orientation (D028).  The same orientation convention is used by the
+  multipoles (`mu = (s - q) . u / |s - q|`), so odd `ell` cross-correlations
+  match cucount's sign as well as even ones.
+* **Selections.**  `SelectionAttrs(s=(smin, smax), theta=(tmin, tmax))` is
+  inclusive on both bounds and combines with AND.  `s` is the wrapped pair
+  separation; `theta` is the opening angle in *degrees* between the stored
+  position vectors (like the local-LOS convention, no periodic image), so it
+  is meant for unit-vector/sky catalogues.  Selections are applied per pair
+  inside the kernels, which keeps their cost on the traversal path and leaves
+  the adjoint exact (the selection predicate is piecewise constant in the
+  positions); they do not alter the normalisation or the doubling convention.
+* **Sky tables.**  `Particles(positions_type=...)` accepts `rdd`
+  `(RA, Dec, distance)` in degrees and `rd` `(RA, Dec)`, converting to
+  Cartesian once at construction.  This is a convenience wrapper only: the
+  histogram stays in Cartesian coordinates and remains differentiable through
+  the conversion.  Unknown `positions_type` values raise.

@@ -50,10 +50,62 @@ from .errors import RadiusConfigError
 from .histogram import radius_softmax_histogram
 
 
+def _sky_to_cartesian(ra, dec, dist=None):
+    """RA, Dec (degrees) and distance -> Cartesian columns (cucount)."""
+    ra = jnp.asarray(ra)
+    dec = jnp.asarray(dec)
+    conv = np.pi / 180.0
+    if dist is None:
+        dist = jnp.ones_like(ra)
+    dist = jnp.asarray(dist)
+    cos_dec = jnp.cos(dec * conv)
+    return (
+        dist * cos_dec * jnp.cos(ra * conv),
+        dist * cos_dec * jnp.sin(ra * conv),
+        dist * jnp.sin(dec * conv),
+    )
+
+
+def _format_positions(positions, positions_type="pos"):
+    """Convert ``positions`` to an ``(N, 3)`` Cartesian array.
+
+    ``positions_type`` follows cucount's :func:`cucount.numpy._format_positions`:
+    ``'pos'``/``'xyz'`` are Cartesian; ``'rdd'`` is ``(RA, Dec, distance)``
+    (RA/Dec in degrees) and ``'rd'`` is ``(RA, Dec)`` on the unit sphere.
+    """
+    if positions_type in ("pos", "xyz"):
+        pos = jnp.asarray(positions)
+        # cucount's 'xyz' is a sequence of three coordinate columns (each of
+        # length N), passed to column_stack unconditionally.
+        return jnp.column_stack(pos) if positions_type == "xyz" else pos
+    if positions_type in ("rdd", "rd"):
+        try:
+            if positions_type == "rdd":
+                ra, dec, dist = positions
+            else:
+                ra, dec = positions
+                dist = None
+        except (TypeError, ValueError) as exc:
+            shape = "3" if positions_type == "rdd" else "2"
+            raise RadiusConfigError(
+                f"positions_type={positions_type!r} expects {shape} columns "
+                "(RA, Dec[, distance])"
+            ) from exc
+        return jnp.column_stack(_sky_to_cartesian(ra, dec, dist))
+    raise RadiusConfigError(
+        f"unknown positions_type {positions_type!r}; expected 'pos', 'xyz', "
+        "'rdd' or 'rd'"
+    )
+
+
 class Particles:
     """Positions and optional weights, with cucount's constructor shape.
 
-    ``spin_values``, ``splits``, ``bitwise`` and ``exchange`` are accepted so
+    ``positions_type`` is one of ``'pos'`` (Cartesian, the default), ``'xyz'``,
+    ``'rdd'`` (RA, Dec in degrees, distance; shape ``(3, N)`` or three arrays)
+    or ``'rd'`` (RA, Dec on the unit sphere); sky positions are converted to
+    Cartesian columns.  ``spin_values``,
+    ``splits``, ``bitwise``, ``index_value`` and ``exchange`` are accepted so
     existing calls parse, but any non-empty value raises: jzradius counts
     scalar-weighted particles only.
     """
@@ -77,11 +129,7 @@ class Particles:
             raise NotImplementedError(
                 "jzradius does not support index_value/exchange/sharding_mesh"
             )
-        if positions_type not in ("pos",):
-            raise NotImplementedError(
-                f"positions_type={positions_type!r} is not supported"
-            )
-        pos = jnp.asarray(positions)
+        pos = _format_positions(positions, positions_type)
         if pos.ndim != 2 or pos.shape[1] != 3:
             raise RadiusConfigError(f"positions must be (N, 3), got {pos.shape}")
         if weights is not None:
@@ -108,6 +156,9 @@ class BinAttrs:
     ``theta=edges`` (degrees, unit-vector sky positions) or
     ``rp=(edges, los), pi=(edges, los)`` (Cartesian projections).  The ``los``
     of the two projection axes must agree.
+    ``BinAttrs(s=edges, mu=(mu_edges, los))`` adds cucount's signed ``mu``
+    second axis (edges in ``[-1, 1]``; hard counts only), returning a ``Count2``
+    with ``coords=['s', 'mu']``.
     ``BinAttrs(s=edges, pole=(ells, los))`` adds cucount's pole axis: ``ells``
     must be strictly increasing orders in ``[0, 8]`` and ``los`` one of
     ``'x'``, ``'y'``, ``'z'``, ``'midpoint'``, ``'firstpoint'``, ``'endpoint'``.
@@ -117,23 +168,25 @@ class BinAttrs:
 
     def __init__(self, s=None, mu=None, pole=None, theta=None, rp=None, pi=None,
                  k=None, **kwargs):
-        unsupported = {
-            name: value
-            for name, value in (("mu", mu), ("k", k))
-            if value is not None
-        }
-        if unsupported:
+        if k is not None:
             raise NotImplementedError(
-                "jzradius serves the s/theta/rp-pi axes and the pole axis only, "
-                f"got {sorted(unsupported)}"
+                "k-space binning (BinAttrs(k=...)) is not implemented; see "
+                "PLAN_MULTIPOLES.md for the remaining frontend gaps"
             )
         if kwargs:
             raise NotImplementedError(
                 f"unsupported BinAttrs arguments: {sorted(kwargs)}"
             )
+        if mu is not None and s is None:
+            raise RadiusConfigError(
+                "mu is the second axis of the s binning: pass "
+                "BinAttrs(s=edges, mu=(mu_edges, los))"
+            )
         has_rp = rp is not None or pi is not None
         if has_rp and (rp is None or pi is None):
             raise RadiusConfigError("rp and pi must be given together")
+        if mu is not None and (theta is not None or has_rp):
+            raise RadiusConfigError("mu cannot be combined with theta or (rp, pi)")
         n_axes = int(s is not None) + int(theta is not None) + int(has_rp)
         if n_axes != 1:
             raise RadiusConfigError(
@@ -144,9 +197,20 @@ class BinAttrs:
         self.theta = None
         self.rp = None
         self.pi = None
+        self.mu = None
         self.los = None
         if s is not None:
             self.s = self._edges_array(s, "s")
+            if mu is not None:
+                mu_edges, mu_los = self._projection_axis(mu, "mu")
+                if mu_edges[0] < -1.0 or mu_edges[-1] > 1.0:
+                    raise RadiusConfigError("mu edges must lie in [-1, 1]")
+                if pole is not None:
+                    raise NotImplementedError(
+                        "a pole axis cannot yet be combined with the mu axis"
+                    )
+                self.mu = mu_edges
+                self.los = validate_los(mu_los)
         elif theta is not None:
             edges = self._edges_array(theta, "theta")
             if edges[0] < 0.0 or edges[-1] > 180.0:
@@ -207,20 +271,31 @@ class BinAttrs:
     @property
     def axis(self) -> str:
         if self.s is not None:
-            return "s"
+            return "s_mu" if self.mu is not None else "s"
         return "theta" if self.theta is not None else "rp_pi"
 
     @property
     def _edges(self):
         if self.axis == "rp_pi":
             return (self.rp, self.pi)
+        if self.axis == "s_mu":
+            return (self.s, self.mu)
         return self.s if self.s is not None else self.theta
 
-    def edges(self, name=None):
+    def _two_axis(self):
         if self.axis == "rp_pi":
+            return ("rp", self.rp, "pi", self.pi)
+        if self.axis == "s_mu":
+            return ("s", self.s, "mu", self.mu)
+        return None
+
+    def edges(self, name=None):
+        two = self._two_axis()
+        if two is not None:
+            n1, e1, n2, e2 = two
             pairs = {
-                "rp": np.stack([self.rp[:-1], self.rp[1:]], axis=-1),
-                "pi": np.stack([self.pi[:-1], self.pi[1:]], axis=-1),
+                n1: np.stack([e1[:-1], e1[1:]], axis=-1),
+                n2: np.stack([e2[:-1], e2[1:]], axis=-1),
             }
             if name is None:
                 return pairs
@@ -235,10 +310,12 @@ class BinAttrs:
         return np.stack([edges[:-1], edges[1:]], axis=-1)
 
     def coords(self, names=None):
-        if self.axis == "rp_pi":
+        two = self._two_axis()
+        if two is not None:
+            n1, e1, n2, e2 = two
             centres = {
-                "rp": 0.5 * (self.rp[:-1] + self.rp[1:]),
-                "pi": 0.5 * (self.pi[:-1] + self.pi[1:]),
+                n1: 0.5 * (e1[:-1] + e1[1:]),
+                n2: 0.5 * (e2[:-1] + e2[1:]),
             }
             if names is None:
                 return centres
@@ -261,8 +338,71 @@ class BinAttrs:
 
     @property
     def n_bins2(self) -> int:
-        """Second-axis bins for ``rp_pi`` (0 for one-dimensional axes)."""
-        return int(self.pi.size - 1) if self.axis == "rp_pi" else 0
+        """Second-axis bins for ``rp_pi``/``s_mu`` (0 for 1-D axes)."""
+        if self.axis == "rp_pi":
+            return int(self.pi.size - 1)
+        if self.axis == "s_mu":
+            return int(self.mu.size - 1)
+        return 0
+
+
+class SelectionAttrs:
+    """Pair selection, mirroring cucount's ``SelectionAttrs``.
+
+    Supported cuts (inclusive, both optional and combined with AND):
+
+    * ``theta=(min, max)`` -- opening angle between the two *stored* unit
+      direction vectors (degrees; bounds in ``[0, 180]``).
+    * ``s=(min, max)`` -- wrapped pair separation.
+
+    An empty ``SelectionAttrs()`` selects everything.  Any other variable name
+    raises ``NotImplementedError`` rather than being ignored.
+    """
+
+    def __init__(self, theta=None, s=None, **kwargs):
+        if kwargs:
+            raise NotImplementedError(
+                f"unsupported SelectionAttrs arguments: {sorted(kwargs)}; "
+                "jzradius serves theta and s"
+            )
+        self.theta = None if theta is None else self._range(theta, "theta")
+        self.s = None if s is None else self._range(s, "s")
+
+    @staticmethod
+    def _range(value, name):
+        try:
+            lo, hi = (float(v) for v in value)
+        except (TypeError, ValueError) as exc:
+            raise RadiusConfigError(
+                f"SelectionAttrs.{name} must be (min, max), got {value!r}"
+            ) from exc
+        if not (np.isfinite(lo) and np.isfinite(hi) and 0.0 <= lo <= hi):
+            raise RadiusConfigError(
+                f"SelectionAttrs.{name} must satisfy 0 <= min <= max, got "
+                f"{value!r}"
+            )
+        if name == "theta" and hi > 180.0:
+            raise RadiusConfigError(
+                f"SelectionAttrs.theta must lie in [0, 180] degrees, got {value!r}"
+            )
+        return (lo, hi)
+
+
+def _selection_kwargs(sattrs):
+    """Turn a SelectionAttrs into ``radius_softmax_histogram`` kwargs."""
+    if sattrs is None:
+        return {}
+    if not isinstance(sattrs, SelectionAttrs):
+        raise TypeError(
+            "sattrs must be a jzradius.types.SelectionAttrs, got "
+            f"{type(sattrs).__name__}"
+        )
+    kw = {}
+    if sattrs.theta is not None:
+        kw["selection_theta"] = sattrs.theta
+    if sattrs.s is not None:
+        kw["selection_s"] = sattrs.s
+    return kw
 
 
 class MeshAttrs:
@@ -366,6 +506,19 @@ def _to_count2(*, counts, norm, battrs, attrs, ells=None):
             coords=["rp", "pi"],
             attrs=attrs,
         )
+    if axis == "s_mu":
+        s_c = 0.5 * (battrs.s[:-1] + battrs.s[1:])
+        mu_c = 0.5 * (battrs.mu[:-1] + battrs.mu[1:])
+        return types.Count2(
+            counts=counts,
+            norm=norm,
+            s=s_c,
+            mu=mu_c,
+            s_edges=np.stack([battrs.s[:-1], battrs.s[1:]], axis=-1),
+            mu_edges=np.stack([battrs.mu[:-1], battrs.mu[1:]], axis=-1),
+            coords=["s", "mu"],
+            attrs=attrs,
+        )
     edges = battrs._edges
     centres = 0.5 * (edges[:-1] + edges[1:])
     edge_pairs = np.stack([edges[:-1], edges[1:]], axis=-1)
@@ -408,11 +561,13 @@ def _pole_of(battrs):
 
 
 def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
-                     ells=None, los="z", soft_pad=0.0):
+                     ells=None, los="z", soft_pad=0.0, selection=None):
     if battrs is None:
         raise RadiusConfigError("battrs is required")
     theta_axis = getattr(battrs, "theta", None) is not None
-    rp_pi_axis = getattr(battrs, "axis", "s") == "rp_pi"
+    axis = getattr(battrs, "axis", "s")
+    rp_pi_axis = axis == "rp_pi"
+    s_mu_axis = axis == "s_mu"
     if not theta_axis and not rp_pi_axis and mattrs is None:
         raise RadiusConfigError("mattrs is required (with boxsize)")
     if len(particles) == 1:
@@ -431,6 +586,16 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
         periodic = False
         r_max = float(2.0 * np.sin(0.5 * np.radians(edges[-1])))
         binning = "theta"
+        soft_pad = 0.0
+        soft_axes = "both"
+    elif s_mu_axis:
+        edges = battrs.s
+        edges2 = battrs.mu
+        boxsize = None if mattrs is None else mattrs.boxsize
+        periodic = False if mattrs is None else mattrs.periodic
+        r_max = float(edges[-1])
+        binning = "s_mu"
+        los = battrs.los
         soft_pad = 0.0
         soft_axes = "both"
     elif rp_pi_axis:
@@ -471,6 +636,7 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
         soft_pad=soft_pad,
         binning=binning,
         soft_axes=soft_axes,
+        **(selection or {}),
     )
     # cucount reports an autocorrelation as ordered pairs (2x the unique
     # enumeration) and a cross count as each (query, source) pair once, which
@@ -492,17 +658,20 @@ def count2(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
     ``BinAttrs(theta=edges)`` instead bins the angular separation between
     unit-vector sky positions (degrees, hard only) and returns a ``Count2``
     with ``coords=['theta']``; ``mattrs`` is then optional and ignored.
+    ``BinAttrs(s=edges, mu=(mu_edges, los))`` adds a signed ``mu`` second axis
+    and returns a ``Count2`` with ``coords=['s', 'mu']`` (hard only).
+    ``sattrs=SelectionAttrs(theta=(min, max), s=(min, max))`` selects pairs
+    before binning (both modes).
     ``BinAttrs(rp=(edges, los), pi=(edges, los))`` bins the Cartesian
     projections with signed ``pi`` and returns a ``Count2`` with
     ``coords=['rp', 'pi']``; ``mattrs`` may be omitted for a non-periodic box.
-    ``wattrs``/``sattrs``/``spattrs``/``backend`` are accepted for signature
+    ``wattrs``/``spattrs``/``backend`` are accepted for signature
     compatibility; non-default values raise ``NotImplementedError``.
     """
     _check_kwargs(kwargs, ())
     if wattrs is not None:
         raise NotImplementedError("jzradius supports plain weights only")
-    if sattrs is not None:
-        raise NotImplementedError("jzradius does not implement selections")
+    selection = _selection_kwargs(sattrs)
     if spattrs is not None and getattr(spattrs, "nsplits", 0):
         raise NotImplementedError("jzradius does not implement jackknife splits")
     if backend not in (None, "cuda", "gpu", "cpu"):
@@ -511,7 +680,7 @@ def count2(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
     ells, los = _pole_of(battrs)
     counts, norm_value, attrs = _counts_and_norm(
         particles, battrs, mattrs, mode="hard", soft_alpha=0.5, norm=norm,
-        ells=ells, los=los,
+        ells=ells, los=los, selection=selection,
     )
     if ells is not None:
         attrs = dict(attrs, ells=list(ells), los=los)
@@ -588,8 +757,7 @@ def count2_soft(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
     _check_kwargs(kwargs, ())
     if wattrs is not None:
         raise NotImplementedError("jzradius supports plain weights only")
-    if sattrs is not None:
-        raise NotImplementedError("jzradius does not implement selections")
+    selection = _selection_kwargs(sattrs)
     if spattrs is not None and getattr(spattrs, "nsplits", 0):
         raise NotImplementedError("jzradius does not implement jackknife splits")
     if soft_norm != "gaussian":
@@ -619,7 +787,7 @@ def count2_soft(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
     alpha = _resolve_soft_alpha(battrs, soft_sigma, soft_alpha)
     counts, norm_value, attrs = _counts_and_norm(
         particles, battrs, mattrs, mode="gaussian", soft_alpha=alpha, norm=norm,
-        ells=ells, los=los, soft_pad=pad,
+        ells=ells, los=los, soft_pad=pad, selection=selection,
     )
     attrs = dict(attrs, soft_alpha=alpha, soft_sigma=(
         None if soft_sigma is None else np.asarray(soft_sigma).tolist()

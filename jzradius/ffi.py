@@ -142,6 +142,12 @@ def build_params(
     rp_pi: int = 0,
     soft_axes: int = 1,
     soft_theta: int = 0,
+    s_mu: int = 0,
+    sattrs: int = 0,
+    sel_s_min: float = 0.0,
+    sel_s_max: float = 0.0,
+    sel_cos_lo: float = -1.0,
+    sel_cos_hi: float = 1.0,
 ) -> Dict[str, object]:
     """Build the attribute dictionary for the typed FFI calls.
 
@@ -176,6 +182,15 @@ def build_params(
         # the angular axis to its soft window (binning="theta").
         "soft_axes": int(soft_axes),
         "soft_theta": int(soft_theta),
+        # (s, mu) second axis: `s_mu=1` makes `edges2` the signed mu edges.
+        "s_mu": int(s_mu),
+        # Pair selection (cucount's SelectionAttrs): bit 0 = s range,
+        # bit 1 = cos(theta) range between the two stored position vectors.
+        "sattrs": int(sattrs),
+        "sel_s_min": float(sel_s_min),
+        "sel_s_max": float(sel_s_max),
+        "sel_cos_lo": float(sel_cos_lo),
+        "sel_cos_hi": float(sel_cos_hi),
     }
 
 
@@ -199,6 +214,12 @@ def _attrs(params: Dict[str, object]) -> Dict[str, object]:
         "rp_pi": np.int32(params.get("rp_pi", 0)),
         "soft_axes": np.int32(params.get("soft_axes", 1)),
         "soft_theta": np.int32(params.get("soft_theta", 0)),
+        "s_mu": np.int32(params.get("s_mu", 0)),
+        "sattrs": np.int32(params.get("sattrs", 0)),
+        "sel_s_min": np.float64(params.get("sel_s_min", 0.0)),
+        "sel_s_max": np.float64(params.get("sel_s_max", 0.0)),
+        "sel_cos_lo": np.float64(params.get("sel_cos_lo", -1.0)),
+        "sel_cos_hi": np.float64(params.get("sel_cos_hi", 1.0)),
     }
 
 
@@ -282,8 +303,10 @@ def forward(
         )
     n_bins2 = int(params.get("n_bins2", 0))
     rp_pi = bool(params.get("rp_pi", 0))
+    s_mu = bool(params.get("s_mu", 0))
     if edges2 is None:
-        edges2 = jnp.zeros((n_bins2 + 1 if rp_pi else 1,), dtype=centers.dtype)
+        edges2 = jnp.zeros((n_bins2 + 1 if (rp_pi or s_mu) else 1,),
+                           dtype=centers.dtype)
     else:
         edges2 = jnp.asarray(edges2, dtype=centers.dtype)
     # The second axis carries edges (hard/gaussian) or centres (softmax), the
@@ -294,7 +317,12 @@ def forward(
             f"edges2 must have {n2_ok[0] if len(n2_ok) == 1 else ' or '.join(map(str, n2_ok))}"
             f" entries for rp_pi, got {edges2.shape[0]}"
         )
-    n_out = n_bins * (n_bins2 if rp_pi else n_ells)
+    if s_mu and edges2.shape[0] != n_bins2 + 1:
+        raise JzRadiusError(
+            f"edges2 must have {n_bins2 + 1} mu edges for s_mu, "
+            f"got {edges2.shape[0]}"
+        )
+    n_out = n_bins * (n_bins2 if (rp_pi or s_mu) else n_ells)
     result = jax.ffi.ffi_call(
         _TARGETS["forward"],
         jax.ShapeDtypeStruct((n_out,), qpos.dtype),
@@ -338,8 +366,10 @@ def backward(
         )
     n_bins2 = int(params.get("n_bins2", 0))
     rp_pi = bool(params.get("rp_pi", 0))
+    s_mu = bool(params.get("s_mu", 0))
     if edges2 is None:
-        edges2 = jnp.zeros((n_bins2 + 1 if rp_pi else 1,), dtype=centers.dtype)
+        edges2 = jnp.zeros((n_bins2 + 1 if (rp_pi or s_mu) else 1,),
+                           dtype=centers.dtype)
     else:
         edges2 = jnp.asarray(edges2, dtype=centers.dtype)
     # The second axis carries edges (hard/gaussian) or centres (softmax), the
@@ -349,6 +379,11 @@ def backward(
         raise JzRadiusError(
             f"edges2 must have {n2_ok[0] if len(n2_ok) == 1 else ' or '.join(map(str, n2_ok))}"
             f" entries for rp_pi, got {edges2.shape[0]}"
+        )
+    if s_mu and edges2.shape[0] != n_bins2 + 1:
+        raise JzRadiusError(
+            f"edges2 must have {n_bins2 + 1} mu edges for s_mu, "
+            f"got {edges2.shape[0]}"
         )
     result = jax.ffi.ffi_call(
         _TARGETS["backward"],

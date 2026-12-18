@@ -102,6 +102,54 @@ c = count2(p, battrs=b, mattrs=MeshAttrs(boxsize=1000.0))["weight"]
 c.values("counts").shape   # (n_rp, n_pi)
 ```
 
+## Redshift-space `(s, mu)`
+
+`BinAttrs(s=edges, mu=(mu_edges, los))` (hard counts only) bins the wrapped
+separation `s` together with `mu = (s_sep . u) / s` on the same `los` names.
+`mu_edges` must lie inside `[-1, 1]`.  The result is a `Count2` with
+`coords=['s', 'mu']`, shaped `(n_s, n_mu)`.  Anisotropy is not imposed by the
+binning: `mu` is measured along `los`, exactly as in cucount, so a cross count
+with two different LOS keywords raises.
+
+```python
+b = BinAttrs(s=edges, mu=(np.linspace(-1.0, 1.0, 11), "midpoint"))
+c = count2(p, battrs=b, mattrs=MeshAttrs(boxsize=1000.0))["weight"]
+c.values("counts").shape   # (n_s, 10)
+```
+
+## Selections and sky positions
+
+`SelectionAttrs(s=(s_min, s_max), theta=(theta_min, theta_max))` restricts the
+pairs contributed to a count.  Bounds are inclusive; `theta` is the opening
+angle in degrees between the two *stored* position vectors (so run it on
+unit-vector positions, not on RA/Dec).  Pass it as `sattrs=` to `count2` /
+`count2_soft` (or `attrs=` on the array API):
+
+```python
+from jzradius.types import SelectionAttrs
+
+sel = SelectionAttrs(theta=(0.5, 5.0), s=(0.0, 100.0))
+c = count2(p, battrs=BinAttrs(s=edges), mattrs=MeshAttrs(boxsize=1000.0),
+           sattrs=sel)["weight"]
+```
+
+`Particles` also accepts a sky table:
+
+```python
+rr, dd, r = np.ravel(ra_deg), np.ravel(dec_deg), np.ravel(distance)
+p = Particles(positions=(rr, dd, r), positions_type="rdd")  # or np.stack([rr, dd, r])
+u = Particles(positions=(rr, dd), positions_type="rd")     # unit sphere
+```
+
+`positions_type="rdd"` expects the RA, Dec (degrees) and distance as shape
+`(3, N)` or three separate arrays and converts to Cartesian with the usual
+`cos(dec)` factor; `"rd"` takes (RA, Dec) and puts unit vectors on the sky;
+`"pos"` is an `(N, 3)` Cartesian table and `"xyz"` takes three Cartesian
+coordinate arrays and stacks them into columns.  Unknown types raise rather
+than silently blending frames.  This is only a coordinate
+conversion — the core histogram itself still takes Cartesian positions, which
+keeps it differentiable through the conversion.
+
 ## Soft options
 
 | argument | behaviour |
@@ -119,12 +167,12 @@ c.values("counts").shape   # (n_rp, n_pi)
 The shim is deliberately narrow, and every unsupported request raises instead
 of being ignored:
 
-* `mu` as a *binning* axis and `k` raise; `theta` and `(rp, pi)` (hard and
-  Gaussian; softmax for `theta`/`rp, pi` too) are served;
+* `k` as a binning axis raises; `s`, `theta`, `(rp, pi)` and `(s, mu)` are
+  served;
 * an anisotropic `boxsize` (unequal components) raises, and `periodic=False`
   is served (with the `r_max <= L/2` rule dropped); an angular mesh is not;
-* no jackknife splits (`spattrs` with `nsplits`), selections (`sattrs`),
-  spin/bitwise weights (`wattrs`), `exchange`, or sharding;
+* no jackknife splits (`spattrs` with `nsplits`), spin/bitwise weights
+  (`wattrs`), `exchange`, or sharding;
 * no `count3`;
 * `lsstypes` containers are not pytrees, so a function that returns one cannot
   be `jax.jit`-ed.  Under `jit` use the array API

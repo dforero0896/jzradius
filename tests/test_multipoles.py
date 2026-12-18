@@ -81,6 +81,17 @@ def test_self_multipoles_match_cucount(los, ells):
     np.testing.assert_allclose(2.0 * got, ref, rtol=1e-12, atol=1e-9)
 
 
+@pytest.mark.parametrize("los", ["z", "midpoint", "firstpoint", "endpoint"])
+def test_cross_odd_poles_match_cucount(los):
+    boxsize = 90.0
+    pos, pos_s, edges, w, w_s = _setup(90, boxsize, 9, cross=True)
+    ells = (0, 1, 2, 3)
+    got = _ours(pos, pos_s, edges, w, w_s, ells, los, boxsize,
+                self_query=False)
+    ref = _cucount_poles(pos, pos_s, edges, w, w_s, ells, los, boxsize, True)
+    np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-9)
+
+
 @pytest.mark.parametrize("los", ["z", "midpoint", "endpoint"])
 def test_cross_multipoles_match_cucount(los):
     boxsize = 80.0

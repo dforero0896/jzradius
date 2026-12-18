@@ -28,7 +28,10 @@ inline jzradius::Params decode_params(
     double temperature, double soft_alpha, double eps, double r_safe,
     double pair_scale, int32_t n_ells = 1, int32_t ell_max = 0,
     int32_t los = jzradius::kLosZ, int32_t n_bins2 = 0,
-    int32_t rp_pi = 0, int32_t soft_axes = 1, int32_t soft_theta = 0) {
+    int32_t rp_pi = 0, int32_t soft_axes = 1, int32_t soft_theta = 0,
+    int32_t s_mu = 0, int32_t sattrs = 0, double sel_s_min = 0.0,
+    double sel_s_max = 0.0, double sel_cos_lo = -1.0,
+    double sel_cos_hi = 1.0) {
   jzradius::Params p;
   p.n_q = n_q;
   p.n_s = n_s;
@@ -52,7 +55,26 @@ inline jzradius::Params decode_params(
   p.rp_pi = rp_pi;
   p.soft_axes = soft_axes;
   p.soft_theta = soft_theta;
+  p.s_mu = s_mu;
+  p.sattrs = sattrs;
+  p.sel_s_min = sel_s_min;
+  p.sel_s_max = sel_s_max;
+  p.sel_cos_lo = sel_cos_lo;
+  p.sel_cos_hi = sel_cos_hi;
   return p;
+}
+
+template <typename T>
+inline bool pair_selected_cpu(const jzradius::Params& p, double r2,
+                              const T* q, const T* s) {
+  if (p.sattrs == 0) return true;
+  const double qraw[3] = {static_cast<double>(q[0]),
+                          static_cast<double>(q[1]),
+                          static_cast<double>(q[2])};
+  const double sraw[3] = {static_cast<double>(s[0]),
+                          static_cast<double>(s[1]),
+                          static_cast<double>(s[2])};
+  return jzradius::pair_selected(p, std::sqrt(r2), qraw, sraw);
 }
 
 template <typename T>
@@ -71,6 +93,7 @@ inline bool pair_distance(const T* q, const T* s, const jzradius::Params& p,
   if (r2 > p.r_max * p.r_max) return false;
   const double dist = std::sqrt(r2 + p.eps);
   if (dist < p.r_safe) return false;
+  if (!pair_selected_cpu(p, r2, q, s)) return false;
   *r = dist;
   return true;
 }
@@ -136,6 +159,7 @@ inline bool pair_distance_shifted(const T* q, const T* s, const double* shift,
   if (r2 > p.r_max * p.r_max) return false;
   const double dist = std::sqrt(r2 + p.eps);
   if (dist < p.r_safe) return false;
+  if (!pair_selected_cpu(p, r2, q, s)) return false;
   *r = dist;
   return true;
 }
@@ -202,6 +226,10 @@ void forward_cpu(const T* qpos, const T* spos, const C* centers,
                 r, dd, qv, sv, centers, p.n_bins, edges2, p.n_bins2,
                 p.los, a, p.pair_scale, hist,
                 p.unique_pairs);
+          } else if (p.s_mu) {
+            jzradius::accumulate_pair_forward_s_mu<T, C>(
+                r, dd, qv, sv, centers, p.n_bins, edges2, p.n_bins2,
+                p.los, a, p.pair_scale, hist, p.unique_pairs);
           } else if (p.ell_max == 0 && p.n_ells <= 1) {
             const int b = jzradius::hard_bin(r, centers, p.n_bins);
             if (b >= 0) hist[b] += static_cast<T>(a * p.pair_scale);
@@ -291,6 +319,16 @@ void backward_cpu(const T* qpos, const T* spos, const C* centers,
               r, d, qv, sv, centers, p.n_bins, edges2,
               p.n_bins2, p.los, wq_sel, ws_sel, p.pair_scale, g, gwq + wi,
               gws + wj, p.unique_pairs);
+        } else if (p.mode == jzradius::kModeHard && p.s_mu) {
+          double qv[3], sv[3];
+          for (int c = 0; c < 3; ++c) {
+            qv[c] = static_cast<double>(qpos[3 * wi + c]);
+            sv[c] = static_cast<double>(spos[3 * wj + c]);
+          }
+          jzradius::accumulate_pair_backward_s_mu<T, C>(
+              r, d, qv, sv, centers, p.n_bins, edges2, p.n_bins2, p.los,
+              wq_sel, ws_sel, p.pair_scale, g, gwq + wi, gws + wj,
+              p.unique_pairs);
         } else if (p.mode != jzradius::kModeHard && p.rp_pi) {
           double qv[3], sv[3];
           for (int c = 0; c < 3; ++c) {
@@ -381,7 +419,10 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
                              int32_t max_leaf_size, int32_t n_ells,
                              int32_t ell_max, int32_t los, int32_t n_bins2,
                              int32_t rp_pi, int32_t soft_axes,
-                             int32_t soft_theta,
+                             int32_t soft_theta, int32_t s_mu,
+                             int32_t sattrs, double sel_s_min,
+                             double sel_s_max, double sel_cos_lo,
+                             double sel_cos_hi,
                              ffi::Result<ffi::AnyBuffer> hist) {
   (void)max_leaf_size;  // the CPU mirror uses global memory only
   const int32_t n_bins =
@@ -392,7 +433,8 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
       mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
-      n_ells, ell_max, los, n_bins2, rp_pi, soft_axes, soft_theta);
+      n_ells, ell_max, los, n_bins2, rp_pi, soft_axes, soft_theta,
+      s_mu, sattrs, sel_s_min, sel_s_max, sel_cos_lo, sel_cos_hi);
   if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
@@ -403,6 +445,8 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
       (p.rp_pi && edges2.element_count() !=
                       static_cast<int64_t>(p.n_bins2) +
                           (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
+      (p.s_mu && edges2.element_count() !=
+                     static_cast<int64_t>(p.n_bins2) + 1) ||
       (p.soft_theta && edges2.element_count() !=
                       static_cast<int64_t>(p.n_bins) +
                           (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
@@ -478,6 +522,12 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("rp_pi")
         .Attr<int32_t>("soft_axes")
         .Attr<int32_t>("soft_theta")
+        .Attr<int32_t>("s_mu")
+        .Attr<int32_t>("sattrs")
+        .Attr<double>("sel_s_min")
+        .Attr<double>("sel_s_max")
+        .Attr<double>("sel_cos_lo")
+        .Attr<double>("sel_cos_hi")
         .Ret<ffi::AnyBuffer>());
 
 static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
@@ -494,7 +544,10 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
                               int32_t max_leaf_size, int32_t n_ells,
                               int32_t ell_max, int32_t los, int32_t n_bins2,
                               int32_t rp_pi, int32_t soft_axes,
-                              int32_t soft_theta,
+                              int32_t soft_theta, int32_t s_mu,
+                              int32_t sattrs, double sel_s_min,
+                              double sel_s_max, double sel_cos_lo,
+                              double sel_cos_hi,
                               ffi::Result<ffi::AnyBuffer> gpos_q,
                               ffi::Result<ffi::AnyBuffer> gpos_s,
                               ffi::Result<ffi::AnyBuffer> gwq,
@@ -511,7 +564,8 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
       mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
-      n_ells, ell_max, los, n_bins2, rp_pi, soft_axes, soft_theta);
+      n_ells, ell_max, los, n_bins2, rp_pi, soft_axes, soft_theta,
+      s_mu, sattrs, sel_s_min, sel_s_max, sel_cos_lo, sel_cos_hi);
   if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
@@ -522,6 +576,8 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
       (p.rp_pi && edges2.element_count() !=
                       static_cast<int64_t>(p.n_bins2) +
                           (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
+      (p.s_mu && edges2.element_count() !=
+                     static_cast<int64_t>(p.n_bins2) + 1) ||
       (p.soft_theta && edges2.element_count() !=
                       static_cast<int64_t>(p.n_bins) +
                           (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
@@ -607,6 +663,12 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("rp_pi")
         .Attr<int32_t>("soft_axes")
         .Attr<int32_t>("soft_theta")
+        .Attr<int32_t>("s_mu")
+        .Attr<int32_t>("sattrs")
+        .Attr<double>("sel_s_min")
+        .Attr<double>("sel_s_max")
+        .Attr<double>("sel_cos_lo")
+        .Attr<double>("sel_cos_hi")
         .Ret<ffi::AnyBuffer>()  // gpos_q
         .Ret<ffi::AnyBuffer>()  // gpos_s
         .Ret<ffi::AnyBuffer>()  // gwq

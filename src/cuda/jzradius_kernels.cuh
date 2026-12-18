@@ -82,11 +82,18 @@ struct Params {
   // 1: the first soft axis is *theta*, in radians, and `edges2` holds its grid
   // (edges for gaussian, centres for softmax) instead of the pi edges.
   int32_t soft_theta;
+  int32_t s_mu;      // 1: bin by (s, mu) instead of s; edges2 holds mu edges
+  int32_t sattrs;    // pair-selection bitmask: 1 = s range, 2 = cos(theta)
+  double sel_s_min;
+  double sel_s_max;
+  double sel_cos_lo;
+  double sel_cos_hi;
 };
 
 // Cells in one per-block/flat histogram.
 JZ_HD inline int32_t hist_cells(const Params& p) {
-  return p.rp_pi ? p.n_bins * p.n_bins2 : p.n_bins * p.n_ells;
+  if (p.rp_pi || p.s_mu) return p.n_bins * p.n_bins2;
+  return p.n_bins * p.n_ells;
 }
 
 JZ_HD inline double clamp_unit(double x) {
@@ -213,13 +220,25 @@ JZ_HD inline void los_unit(const double d[3], const double q[3],
   }
 }
 
+// Cosine of the line-of-sight angle under cucount's orientation convention:
+// ``d`` is the jzradius separation ``q - s``, while cucount measures
+// ``mu = (s - q) . u / |q - s|`` (the same sign flip as ``pi`` below).  When
+// ``grad`` is non-null it receives the derivatives of ``d . u`` multiplied by
+// -1 too, so the caller's ``dmu/dx = grad / r -/+ mu d / r^2`` formulas stay
+// valid for the negated ``mu``.
 JZ_HD inline double pair_mu(const double d[3], const double q[3],
                             const double s[3], int32_t los, double r,
                             LosGrad* grad) {
   double u[3];
   los_unit(d, q, s, los, u, grad);
   const double sp = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
-  return r > 0.0 ? sp / r : 0.0;
+  if (grad != nullptr) {
+    for (int c = 0; c < 3; ++c) {
+      grad->gq[c] = -grad->gq[c];
+      grad->gs[c] = -grad->gs[c];
+    }
+  }
+  return r > 0.0 ? -sp / r : 0.0;
 }
 
 // Signed (s_perp, pi) of one pair.  ``d`` is the jzradius separation
@@ -235,6 +254,34 @@ JZ_HD inline void pair_rp_pi(double r, const double d[3], const double q[3],
   const double perp2 = r * r - par * par;
   *pi = -par;  // cucount's orientation: (s - q) . u
   *rp = perp2 > 0.0 ? sqrt(perp2) : 0.0;
+}
+
+// Pair selection (cucount's SelectionAttrs).  ``sattrs`` bit 0 restricts the
+// separation to [sel_s_min, sel_s_max] (inclusive, compared as r^2 like
+// cucount); bit 1 restricts the opening angle between the two *stored*
+// position vectors to cos(theta) in [sel_cos_lo, sel_cos_hi] (inclusive).
+// Bounds behind an unset bit are dormant, so no default rejects a pair.
+JZ_HD inline bool pair_selected(const Params& p, double r, const double q[3],
+                                const double s[3]) {
+  if (p.sattrs & 1) {
+    const double r2 = r * r;
+    if (r2 < p.sel_s_min * p.sel_s_min ||
+        r2 > p.sel_s_max * p.sel_s_max) {
+      return false;
+    }
+  }
+  if (p.sattrs & 2) {
+    const double q2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
+    const double s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+    double c = -2.0;
+    if (q2 > 0.0 && s2 > 0.0) {
+      c = (q[0] * s[0] + q[1] * s[1] + q[2] * s[2]) /
+          sqrt(q2 * s2);
+      c = clamp_unit(c);
+    }
+    if (c < p.sel_cos_lo || c > p.sel_cos_hi) return false;
+  }
+  return true;
 }
 
 JZ_HD inline double mic_component(double d, double boxsize) {
@@ -706,6 +753,72 @@ JZ_HD inline void accumulate_pair_backward_rp_pi(
   } else {
     const int k = rp_pi_slot<T, TC>(r, d, q, s, rp_edges, n_rp, pi_edges,
                                     n_pi, los);
+    if (k < 0) return;
+    gk = static_cast<double>(g[k]);
+  }
+  atomic_add<T>(gwq, static_cast<T>(pair_scale * ws * gk));
+  atomic_add<T>(gws, static_cast<T>(pair_scale * wq * gk));
+}
+
+// --- (s, mu) ---------------------------------------------------------------
+//
+// Hard 2-D binning on the separation and the signed cosine of the line-of-
+// sight angle (cucount's `BinAttrs(s=..., mu=...)`).  Like `(rp, pi)` the bin
+// assignment is piecewise constant, so only the weight cotangents are non-zero
+// and an unordered self pair stores half in each orientation's mu bin (mu is
+// odd under swapping the pair).
+template <typename T, typename TC>
+JZ_HD inline int s_mu_slot(double r, const double d[3], const double q[3],
+                           const double s[3], const TC* s_edges, int n_s,
+                           const TC* mu_edges, int n_mu, int32_t los) {
+  const int i1 = hard_bin(r, s_edges, n_s);
+  if (i1 < 0) return -1;
+  const double mu =
+      clamp_unit(pair_mu(d, q, s, los, r, nullptr));
+  const int i2 = hard_bin(mu, mu_edges, n_mu);
+  if (i2 < 0) return -1;
+  return i1 * n_mu + i2;
+}
+
+template <typename T, typename TC, typename TG>
+JZ_HD inline void accumulate_pair_forward_s_mu(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* s_edges, int n_s, const TC* mu_edges, int n_mu, int32_t los,
+    double pair_weight, double pair_scale, TG* hist, bool symmetrise) {
+  const double scale = pair_weight * pair_scale;
+  if (symmetrise) {
+    const int k0 = s_mu_slot<T, TC>(r, d, q, s, s_edges, n_s, mu_edges, n_mu,
+                                    los);
+    if (k0 >= 0) atomic_add<TG>(hist + k0, static_cast<TG>(0.5 * scale));
+    const double dd[3] = {-d[0], -d[1], -d[2]};
+    const int k1 = s_mu_slot<T, TC>(r, dd, s, q, s_edges, n_s, mu_edges, n_mu,
+                                    los);
+    if (k1 >= 0) atomic_add<TG>(hist + k1, static_cast<TG>(0.5 * scale));
+    return;
+  }
+  const int k = s_mu_slot<T, TC>(r, d, q, s, s_edges, n_s, mu_edges, n_mu,
+                                 los);
+  if (k >= 0) atomic_add<TG>(hist + k, static_cast<TG>(scale));
+}
+
+template <typename T, typename TC, typename TG>
+JZ_HD inline void accumulate_pair_backward_s_mu(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* s_edges, int n_s, const TC* mu_edges, int n_mu, int32_t los,
+    double wq, double ws, double pair_scale, const TG* g, T* gwq, T* gws,
+    bool symmetrise) {
+  double gk = 0.0;
+  if (symmetrise) {
+    const int k0 = s_mu_slot<T, TC>(r, d, q, s, s_edges, n_s, mu_edges, n_mu,
+                                    los);
+    const double dd[3] = {-d[0], -d[1], -d[2]};
+    const int k1 = s_mu_slot<T, TC>(r, dd, s, q, s_edges, n_s, mu_edges, n_mu,
+                                    los);
+    if (k0 >= 0) gk += 0.5 * static_cast<double>(g[k0]);
+    if (k1 >= 0) gk += 0.5 * static_cast<double>(g[k1]);
+  } else {
+    const int k = s_mu_slot<T, TC>(r, d, q, s, s_edges, n_s, mu_edges, n_mu,
+                                   los);
     if (k < 0) return;
     gk = static_cast<double>(g[k]);
   }
