@@ -50,37 +50,56 @@ class RadiusHistogramConfig:
         validate_config(self)
 
 
-def normalize_boxsize(
+def normalize_boxsize_lengths(
     boxsize: float | tuple[float, float, float] | None, periodic: bool = True
-) -> float:
-    """Return the scalar box side used by the kernels.
+) -> np.ndarray:
+    """Return the three box sides as a ``(3,)`` float64 array.
 
-    The v1 kernels assume a cubic box, so a 3-vector is accepted only when all
-    three sides are equal.  ``periodic=False`` disables the wrap and yields
-    ``0.0``, which the kernels already read as "no minimum image".
+    A scalar is expanded to a cube.  ``periodic=False`` disables the wrap and
+    yields three zeros, which the kernels already read as "no minimum image".
+    This is the geometry primitive used by the rectangular-box kernels; the
+    legacy :func:`normalize_boxsize` keeps returning a scalar for callers that
+    still assume a cubic box.
     """
     if boxsize is None:
         if periodic:
             raise RadiusConfigError("boxsize is required when periodic=True")
-        return 0.0
+        return np.zeros(3, dtype=np.float64)
     arr = np.asarray(boxsize, dtype=np.float64)
     if arr.ndim == 0:
-        side = float(arr)
+        sides = np.full(3, float(arr), dtype=np.float64)
     elif arr.shape == (3,):
-        if not (arr[0] == arr[1] == arr[2]):
-            raise RadiusConfigError(
-                "anisotropic boxsize is not supported yet; the kernels assume "
-                f"a cubic box, got {tuple(arr.tolist())}"
-            )
-        side = float(arr[0])
+        sides = arr.copy()
     else:
         raise RadiusConfigError(
             f"boxsize must be a scalar or a length-3 sequence, got shape {arr.shape}"
         )
     if not periodic:
+        return np.zeros(3, dtype=np.float64)
+    for axis, side in enumerate(sides):
+        _require_positive_finite(f"boxsize[{axis}]", side)
+    return sides
+
+
+def normalize_boxsize(
+    boxsize: float | tuple[float, float, float] | None, periodic: bool = True
+) -> float:
+    """Return the scalar box side used by the cubic kernels.
+
+    The v1 kernels assume a cubic box, so a 3-vector is accepted only when all
+    three sides are equal.  ``periodic=False`` disables the wrap and yields
+    ``0.0``, which the kernels already read as "no minimum image".  Use
+    :func:`normalize_boxsize_lengths` when the rectangular geometry is needed.
+    """
+    sides = normalize_boxsize_lengths(boxsize, periodic)
+    if not periodic:
         return 0.0
-    _require_positive_finite("boxsize", side)
-    return side
+    if not (sides[0] == sides[1] == sides[2]):
+        raise RadiusConfigError(
+            "anisotropic boxsize is not supported yet by the cubic kernels; "
+            f"got {tuple(sides.tolist())}"
+        )
+    return float(sides[0])
 
 
 def validate_ells(ells) -> tuple[int, ...]:
@@ -109,7 +128,7 @@ def validate_los(los: str) -> str:
 
 def validate_config(cfg: RadiusHistogramConfig) -> None:
     """Raise :class:`RadiusConfigError` on an invalid configuration."""
-    side = normalize_boxsize(cfg.boxsize, cfg.periodic)
+    sides = normalize_boxsize_lengths(cfg.boxsize, cfg.periodic)
     if cfg.mode not in _MODES:
         raise RadiusConfigError(f"mode must be one of {_MODES}, got {cfg.mode!r}")
     if cfg.pair_convention not in _PAIR_CONVENTIONS:
@@ -132,7 +151,7 @@ def validate_config(cfg: RadiusHistogramConfig) -> None:
     validate_ells(cfg.ells)
     validate_los(cfg.los)
     if cfg.r_max is not None:
-        validate_r_max(cfg.r_max, side, cfg.periodic)
+        validate_r_max(cfg.r_max, sides, cfg.periodic)
 
 
 def validate_soft_alpha(soft_alpha: float) -> None:
@@ -149,11 +168,28 @@ def validate_temperature(temperature: float) -> None:
         )
 
 
-def validate_r_max(r_max: float, boxsize: float, periodic: bool = True) -> None:
+def validate_r_max(
+    r_max: float,
+    boxsize: float | tuple[float, float, float] | np.ndarray,
+    periodic: bool = True,
+) -> None:
     _require_positive_finite("r_max", r_max)
-    if periodic and boxsize > 0.0 and r_max >= boxsize / 2:
+    if not periodic:
+        return
+    sides = np.asarray(boxsize, dtype=np.float64)
+    if sides.ndim == 0:
+        sides = np.full(3, float(sides), dtype=np.float64)
+    elif sides.shape != (3,):
         raise RadiusConfigError(
-            f"r_max={r_max} must be < boxsize/2={boxsize / 2}; "
+            f"boxsize must be a scalar or a length-3 sequence, got shape {sides.shape}"
+        )
+    positive = sides[sides > 0.0]
+    if positive.size == 0:
+        return
+    limit = 0.5 * float(np.min(positive))
+    if r_max >= limit:
+        raise RadiusConfigError(
+            f"r_max={r_max} must be < min(boxsize)/2={limit}; "
             "v1 assumes the single-image regime"
         )
 
@@ -207,11 +243,22 @@ def default_r_max(
     return float(centers.max() + max(6.0 * temperature, 0.1 * spacing))
 
 
-def r_safe(boxsize: float, dtype: str = "float64") -> float:
-    """PLAN.md 6.6: minimum separation below which the pair is skipped."""
+def r_safe(boxsize: float | tuple[float, float, float] | np.ndarray,
+           dtype: str = "float64") -> float:
+    """PLAN.md 6.6: minimum separation below which the pair is skipped.
+
+    For a rectangular box the smallest positive side sets the scale (the guard
+    is only a numerical floor, so using the smallest side is conservative).
+    """
+    sides = np.asarray(boxsize, dtype=np.float64)
+    if sides.ndim == 0:
+        scale = float(sides)
+    else:
+        positive = sides[sides > 0.0]
+        scale = float(np.min(positive)) if positive.size else 0.0
     if dtype == "float32":
-        return max(1e-12 * boxsize, 1e-30)
-    return max(1e-12 * boxsize, 1e-60)
+        return max(1e-12 * scale, 1e-30)
+    return max(1e-12 * scale, 1e-60)
 
 
 def _require_positive_finite(name: str, value: float) -> None:

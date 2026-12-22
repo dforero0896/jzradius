@@ -42,7 +42,7 @@ struct TravParams {
   int32_t work_cap;
   double r_max;
   double prune_tol;
-  double boxsize;
+  double boxsize[3];  // per-axis box length; <= 0 disables the wrap on that axis
 };
 
 // Number of nodes on plane p.  An empty plane stores no split entries at all,

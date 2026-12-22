@@ -500,3 +500,110 @@ def test_cuda_traverse_source_has_no_host_syncs():
     assert "cudaMemcpyDeviceToHost" not in text
     assert "cudaStreamSynchronize" not in text
     assert "kCmdBufferCompatible" not in text
+
+
+def _rect_mic(delta, box):
+    box = np.asarray(box, dtype=np.float64)
+    d = np.asarray(delta, dtype=np.float64)
+    out = d.copy()
+    for k in range(3):
+        if box[k] > 0.0:
+            out[..., k] = d[..., k] - box[k] * np.round(d[..., k] / box[k])
+    return out
+
+
+def _rect_covered_pairs(work, counts):
+    n_work = int(np.asarray(counts)[0])
+    rects = np.asarray(work)[:n_work]
+    n_max = 0
+    for q0, q1, s0, s1 in rects:
+        n_max = max(n_max, int(q1), int(s1))
+    covered = np.zeros((n_max, n_max), dtype=bool)
+    for q0, q1, s0, s1 in rects:
+        covered[int(q0):int(q1), int(s0):int(s1)] = True
+    return covered
+
+
+def test_traverse_rectangular_box_prunes_per_axis():
+    """Rectangular periodic lower bounds must wrap each axis independently."""
+    box = np.array([1.0, 0.7, 0.4], dtype=np.float64)
+    r_max = 0.06
+    # 16 leaves of 4 particles.  Leaf 0 and leaf 15 are across the periodic
+    # boundary in x and z, so a kernel using one scalar side misses them.
+    centers = []
+    for ix in range(4):
+        for iy in range(2):
+            for iz in range(2):
+                centers.append(
+                    np.array([
+                        (ix + 0.5) / 4.0 * box[0],
+                        (iy + 0.5) / 2.0 * box[1],
+                        (iz + 0.5) / 2.0 * box[2],
+                    ])
+                )
+    centers[0] = np.array([0.01, 0.01, 0.01])
+    centers[-1] = np.array([0.99, 0.01, 0.39])
+    rng = np.random.default_rng(23)
+    pos_np = np.concatenate(
+        [c + rng.normal(scale=0.003, size=(4, 3)) for c in centers], axis=0
+    ) % box
+    n = pos_np.shape[0]
+    planes = grouped_planes(n, leaf_size=4, fanout=4)
+    prune_tol = 16.0 * np.finfo(np.float64).eps * float(np.max(box))
+    work, counts = ffi.traverse(
+        planes["n2n"],
+        planes["n2n_ispl"],
+        planes["n2l"],
+        planes["n2l_ispl"],
+        jnp.asarray(pos_np),
+        work_cap=max(4096, 32 * planes["n_nodes"]),
+        self_query=True,
+        unique_pairs=True,
+        r_max=r_max,
+        prune_tol=prune_tol,
+        boxsize=box,
+    )
+    counts_np = np.asarray(counts)
+    assert int(counts_np[1]) == 0  # no overflow
+    covered = _rect_covered_pairs(work, counts)
+    assert covered.shape == (n, n)
+    # The boundary pair is wrapped in both x and z by a short distance.
+    d = _rect_mic(pos_np[0] - pos_np[-1], box)
+    assert np.linalg.norm(d) < r_max
+    assert covered[0, n - 1] or covered[n - 1, 0]
+    # Every pair whose per-axis minimum-image distance is within r_max must
+    # be inside at least one emitted leaf rectangle.
+    for i in range(n):
+        for j in range(i + 1, n):
+            dij = np.linalg.norm(_rect_mic(pos_np[i] - pos_np[j], box))
+            if dij < r_max:
+                assert covered[i, j] or covered[j, i], (i, j, dij)
+
+
+def test_traverse_rectangular_box_accepts_aperiodic_axis():
+    box = np.array([1.0, 0.7, 0.0], dtype=np.float64)  # z is not periodic
+    n = 32
+    pos_np = np.random.default_rng(29).uniform(0.0, [1.0, 0.7, 0.0], size=(n, 3))
+    pos_np[:, 2] = np.linspace(0.0, 0.9, n)
+    r_max = 0.12
+    planes = grouped_planes(n, leaf_size=4, fanout=4)
+    work, counts = ffi.traverse(
+        planes["n2n"],
+        planes["n2n_ispl"],
+        planes["n2l"],
+        planes["n2l_ispl"],
+        jnp.asarray(pos_np),
+        work_cap=4096,
+        self_query=True,
+        unique_pairs=True,
+        r_max=r_max,
+        prune_tol=1e-12,
+        boxsize=box,
+    )
+    assert int(np.asarray(counts)[1]) == 0
+    covered = _rect_covered_pairs(work, counts)
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = _rect_mic(pos_np[i] - pos_np[j], box)
+            if np.linalg.norm(d) < r_max:
+                assert covered[i, j] or covered[j, i], (i, j)

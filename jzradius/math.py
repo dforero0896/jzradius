@@ -269,4 +269,11 @@ def legendre_all(mu, ell_max):
 
 def pair_r_safe(boxsize, dtype) -> float:
     """PLAN.md 6.6 guardrail: pairs with ``r < r_safe`` are skipped in reverse mode."""
-    return max(1e-12 * float(boxsize), r_epsilon(dtype))
+    sides = jnp.asarray(boxsize, dtype=jnp.float64)
+    if sides.ndim == 0:
+        scale = float(sides)
+    else:
+        scale = float(jnp.min(jnp.where(sides > 0.0, sides, jnp.inf)))
+        if not np.isfinite(scale):
+            scale = 0.0
+    return max(1e-12 * scale, r_epsilon(dtype))

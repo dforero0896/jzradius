@@ -731,9 +731,9 @@ static ffi::Error WorkItemsCpu(
     ffi::AnyBuffer sstart, ffi::AnyBuffer scount, ffi::AnyBuffer sleft,
     ffi::AnyBuffer sright, ffi::AnyBuffer slo, ffi::AnyBuffer shi,
     ffi::AnyBuffer frontier, int32_t self_query, int32_t unique_pairs,
-    double r_max, double prune_tol, double boxsize,
-    ffi::Result<ffi::AnyBuffer> next_out, ffi::Result<ffi::AnyBuffer> work_out,
-    ffi::Result<ffi::AnyBuffer> counts) {
+    double r_max, double prune_tol, double boxsize_x, double boxsize_y,
+    double boxsize_z, ffi::Result<ffi::AnyBuffer> next_out,
+    ffi::Result<ffi::AnyBuffer> work_out, ffi::Result<ffi::AnyBuffer> counts) {
   const int64_t n_q = qstart.element_count();
   const int64_t n_s = sstart.element_count();
   const int64_t n_in = frontier.element_count() / 2;
@@ -799,8 +799,9 @@ static ffi::Error WorkItemsCpu(
       return ffi::Error::InvalidArgument(
           "jzradius: frontier node id out of range");
     }
+    const double box[3] = {boxsize_x, boxsize_y, boxsize_z};
     const jzradius::PairPlan p =
-        jzradius::plan_pair(q, s, nq, ns, r_max, prune_tol, boxsize, self_query);
+        jzradius::plan_pair(q, s, nq, ns, r_max, prune_tol, box, self_query);
     if (p.action == jzradius::kPairEmit) {
       if (n_work < work_cap) {
         int32_t* w = wrk + 4 * n_work;
@@ -877,7 +878,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("unique_pairs")
         .Attr<double>("r_max")
         .Attr<double>("prune_tol")
-        .Attr<double>("boxsize")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
         .Ret<ffi::AnyBuffer>()  // next frontier (cap, 2)
         .Ret<ffi::AnyBuffer>()  // work items (cap, 4)
         .Ret<ffi::AnyBuffer>()  // counts (3,)

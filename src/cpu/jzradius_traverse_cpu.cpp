@@ -25,7 +25,8 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
                        ffi::AnyBuffer pos, ffi::Result<ffi::AnyBuffer> work,
                        ffi::Result<ffi::AnyBuffer> counts, int32_t self_query,
                        int32_t unique_pairs, double r_max, double prune_tol,
-                       double boxsize, int32_t frontier_cap) {
+                       double boxsize_x, double boxsize_y, double boxsize_z,
+                       int32_t frontier_cap) {
   // The mirror keeps its frontier in std::vector and grows it freely, so the
   // device frontier capacity is not a resource limit here.  It is still part of
   // the shared attribute set, and a caller-provided cap is honoured as a hard
@@ -130,7 +131,9 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
   tp.unique_pairs = unique_pairs;
   tp.r_max = r_max;
   tp.prune_tol = prune_tol;
-  tp.boxsize = boxsize;
+  tp.boxsize[0] = boxsize_x;
+  tp.boxsize[1] = boxsize_y;
+  tp.boxsize[2] = boxsize_z;
   const int32_t work_cap = int32_t(work->dimensions()[0]);
   tp.work_cap = work_cap;
   int32_t* work_p = static_cast<int32_t*>(work->untyped_data());
@@ -316,5 +319,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("unique_pairs")
         .Attr<double>("r_max")
         .Attr<double>("prune_tol")
-        .Attr<double>("boxsize")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
         .Attr<int32_t>("frontier_cap"));

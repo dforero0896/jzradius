@@ -1200,7 +1200,8 @@ __global__ void work_items_kernel(jzradius::NodeArrays q, jzradius::NodeArrays s
                                   int32_t n_in, int32_t next_cap,
                                   int32_t work_cap, int32_t self_query,
                                   int32_t unique_pairs, double r_max,
-                                  double prune_tol, double boxsize,
+                                  double prune_tol, double boxsize_x,
+                                  double boxsize_y, double boxsize_z,
                                   int32_t* __restrict__ next_out,
                                   int32_t* __restrict__ work_out,
                                   int32_t* __restrict__ counts) {
@@ -1208,8 +1209,9 @@ __global__ void work_items_kernel(jzradius::NodeArrays q, jzradius::NodeArrays s
   for (int32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_in; i += stride) {
     const int32_t nq = frontier[2 * i];
     const int32_t ns = frontier[2 * i + 1];
+    const double box[3] = {boxsize_x, boxsize_y, boxsize_z};
     const jzradius::PairPlan p = jzradius::plan_pair(
-        q, s, nq, ns, r_max, prune_tol, boxsize, self_query);
+        q, s, nq, ns, r_max, prune_tol, box, self_query);
     if (p.action == jzradius::kPairEmit) {
       const int32_t idx = atomicAdd(&counts[1], 1);
       if (idx < work_cap) {
@@ -1268,7 +1270,8 @@ static ffi::Error WorkItemsImpl(
     ffi::AnyBuffer qhi, ffi::AnyBuffer sstart, ffi::AnyBuffer scount,
     ffi::AnyBuffer sleft, ffi::AnyBuffer sright, ffi::AnyBuffer slo,
     ffi::AnyBuffer shi, ffi::AnyBuffer frontier, int32_t self_query,
-    int32_t unique_pairs, double r_max, double prune_tol, double boxsize,
+    int32_t unique_pairs, double r_max, double prune_tol, double boxsize_x,
+    double boxsize_y, double boxsize_z,
     ffi::Result<ffi::AnyBuffer> next_out, ffi::Result<ffi::AnyBuffer> work_out,
     ffi::Result<ffi::AnyBuffer> counts) {
   const int64_t n_q = qstart.element_count();
@@ -1330,7 +1333,8 @@ static ffi::Error WorkItemsImpl(
       q, s, static_cast<const int32_t*>(frontier.untyped_data()),
       static_cast<int32_t>(n_in), static_cast<int32_t>(next_cap),
       static_cast<int32_t>(work_cap), self_query, unique_pairs, r_max,
-      prune_tol, boxsize, static_cast<int32_t*>(next_out->untyped_data()),
+      prune_tol, boxsize_x, boxsize_y, boxsize_z,
+      static_cast<int32_t*>(next_out->untyped_data()),
       static_cast<int32_t*>(work_out->untyped_data()),
       static_cast<int32_t*>(counts->untyped_data()));
   return ffi::Error::Success();
@@ -1357,7 +1361,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("unique_pairs")
         .Attr<double>("r_max")
         .Attr<double>("prune_tol")
-        .Attr<double>("boxsize")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
         .Ret<ffi::AnyBuffer>()  // next frontier (cap, 2)
         .Ret<ffi::AnyBuffer>()  // work items (cap, 4)
         .Ret<ffi::AnyBuffer>()  // counts (3,)

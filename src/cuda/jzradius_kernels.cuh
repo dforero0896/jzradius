@@ -1359,9 +1359,10 @@ JZ_HD inline void accumulate_pair_backward_soft_rp_pi(
   }
 }
 
-// Periodic lower bound between two axis-aligned boxes (PLAN.md 10.3).
-JZ_HD inline double interval_gap(double a0, double a1, double b0, double b1,
-                                 double boxsize) {
+// Periodic lower bound between two 1-D intervals (PLAN.md 10.3).  One axis
+// at a time, so a rectangular box wraps each axis with its own period.
+JZ_HD inline double interval_gap_axis(double a0, double a1, double b0,
+                                      double b1, double boxsize) {
   if (boxsize <= 0.0) {
     if (a1 < b0) return b0 - a1;
     if (b1 < a0) return a0 - b1;
@@ -1381,15 +1382,28 @@ JZ_HD inline double interval_gap(double a0, double a1, double b0, double b1,
   return best > 0.0 ? best : 0.0;
 }
 
-JZ_HD inline double box_lower_bound(const double* qlo, const double* qhi,
-                                    const double* slo, const double* shi,
-                                    double boxsize) {
+JZ_HD inline double interval_gap(double a0, double a1, double b0, double b1,
+                                 double boxsize) {
+  return interval_gap_axis(a0, a1, b0, b1, boxsize);
+}
+
+JZ_HD inline double box_lower_bound_axes(const double* qlo, const double* qhi,
+                                         const double* slo, const double* shi,
+                                         const double* boxsize) {
   double r2 = 0.0;
   for (int k = 0; k < 3; ++k) {
-    const double g = interval_gap(qlo[k], qhi[k], slo[k], shi[k], boxsize);
+    const double g = interval_gap_axis(qlo[k], qhi[k], slo[k], shi[k],
+                                       boxsize[k]);
     r2 += g * g;
   }
   return sqrt(r2);
+}
+
+JZ_HD inline double box_lower_bound(const double* qlo, const double* qhi,
+                                    const double* slo, const double* shi,
+                                    double boxsize) {
+  const double b[3] = {boxsize, boxsize, boxsize};
+  return box_lower_bound_axes(qlo, qhi, slo, shi, b);
 }
 
 // ---------------------------------------------------------------------------
@@ -1432,12 +1446,12 @@ JZ_HD inline bool node_is_leaf(const NodeArrays& n, int32_t i) {
 
 JZ_HD inline PairPlan plan_pair(const NodeArrays& q, const NodeArrays& s,
                                 int32_t nq, int32_t ns, double r_max,
-                                double prune_tol, double boxsize,
+                                double prune_tol, const double* boxsize,
                                 int32_t self_query) {
   PairPlan p{kPairPrune, 0, 0};
   const double lb =
-      box_lower_bound(q.lo + 3 * nq, q.hi + 3 * nq, s.lo + 3 * ns,
-                      s.hi + 3 * ns, boxsize);
+      box_lower_bound_axes(q.lo + 3 * nq, q.hi + 3 * nq, s.lo + 3 * ns,
+                           s.hi + 3 * ns, boxsize);
   if (lb > r_max + prune_tol) return p;
   const bool lq = node_is_leaf(q, nq);
   const bool ls = node_is_leaf(s, ns);
@@ -1463,6 +1477,15 @@ JZ_HD inline PairPlan plan_pair(const NodeArrays& q, const NodeArrays& s,
     p.c1 = s.right[ns];
   }
   return p;
+}
+
+// Scalar cubic convenience overload (existing callers).
+JZ_HD inline PairPlan plan_pair(const NodeArrays& q, const NodeArrays& s,
+                                int32_t nq, int32_t ns, double r_max,
+                                double prune_tol, double boxsize,
+                                int32_t self_query) {
+  const double b[3] = {boxsize, boxsize, boxsize};
+  return plan_pair(q, s, nq, ns, r_max, prune_tol, b, self_query);
 }
 
 }  // namespace jzradius

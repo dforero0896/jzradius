@@ -399,6 +399,19 @@ def backward(
     return tuple(result)
 
 
+
+
+def _box_triplet(boxsize) -> Tuple[float, float, float]:
+    """Normalise a scalar or length-3 box size to three per-axis lengths."""
+    arr = np.asarray(boxsize, dtype=np.float64)
+    if arr.ndim == 0:
+        value = float(arr)
+        return (value, value, value)
+    if arr.shape != (3,):
+        raise JzRadiusError(
+            f"boxsize must be a scalar or length-3 sequence, got shape {arr.shape}"
+        )
+    return (float(arr[0]), float(arr[1]), float(arr[2]))
 def node_bounds(
     qlo, qhi, slo, shi, boxsize: float, *, platform: str | None = None
 ):
@@ -445,6 +458,7 @@ def work_items(
     """
     platform = platform or active_platform()
     _load(platform)
+    bx, by, bz = _box_triplet(boxsize)
     result = jax.ffi.ffi_call(
         _TARGETS["work_items"],
         (
@@ -471,7 +485,9 @@ def work_items(
         unique_pairs=np.int32(1 if unique_pairs else 0),
         r_max=np.float64(r_max),
         prune_tol=np.float64(prune_tol),
-        boxsize=np.float64(boxsize),
+        boxsize_x=np.float64(bx),
+        boxsize_y=np.float64(by),
+        boxsize_z=np.float64(bz),
     )
     return tuple(result)
 
@@ -512,6 +528,7 @@ def traverse(
         raise JzRadiusError("n2l planes must be int32")
     if work_cap <= 0:
         raise JzRadiusError("work_cap must be positive")
+    bx, by, bz = _box_triplet(boxsize)
     result = jax.ffi.ffi_call(
         _TARGETS["traverse"],
         (
@@ -529,7 +546,9 @@ def traverse(
         unique_pairs=np.int32(1 if unique_pairs else 0),
         r_max=np.float64(r_max),
         prune_tol=np.float64(prune_tol),
-        boxsize=np.float64(boxsize),
+        boxsize_x=np.float64(bx),
+        boxsize_y=np.float64(by),
+        boxsize_z=np.float64(bz),
         frontier_cap=np.int32(int(frontier_cap)),
     )
     work, counts = result
@@ -574,6 +593,7 @@ def traverse_cross(
         raise JzRadiusError("query/source positions must share a dtype")
     if work_cap <= 0:
         raise JzRadiusError("work_cap must be positive")
+    bx, by, bz = _box_triplet(boxsize)
     result = jax.ffi.ffi_call(
         _TARGETS["traverse_cross"],
         (
@@ -595,7 +615,9 @@ def traverse_cross(
         unique_pairs=np.int32(1 if unique_pairs else 0),
         r_max=np.float64(r_max),
         prune_tol=np.float64(prune_tol),
-        boxsize=np.float64(boxsize),
+        boxsize_x=np.float64(bx),
+        boxsize_y=np.float64(by),
+        boxsize_z=np.float64(bz),
         frontier_cap=np.int32(int(frontier_cap)),
     )
     work, counts = result

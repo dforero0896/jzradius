@@ -548,8 +548,8 @@ ffi::Error traverse_typed(cudaStream_t stream, trav::PlaneView pv,
                           int64_t n2l_len,
                           const T* pos, int32_t n_particles, int32_t self_query,
                           int32_t unique_pairs, double r_max, double prune_tol,
-                          double boxsize, int32_t work_cap,
-                          int32_t frontier_cap, int32_t* work,
+                          double boxsize_x, double boxsize_y, double boxsize_z,
+                          int32_t work_cap, int32_t frontier_cap, int32_t* work,
                           int32_t* counts) {
   const int32_t nlevels = pv.nlevels;
   const int32_t bound = n_nodes_bound > 0 ? n_nodes_bound : 1;
@@ -573,7 +573,9 @@ ffi::Error traverse_typed(cudaStream_t stream, trav::PlaneView pv,
   tp.unique_pairs = unique_pairs;
   tp.r_max = r_max;
   tp.prune_tol = prune_tol;
-  tp.boxsize = boxsize;
+  tp.boxsize[0] = boxsize_x;
+  tp.boxsize[1] = boxsize_y;
+  tp.boxsize[2] = boxsize_z;
   tp.work_cap = work_cap;
 
   // Sizes are derived from the static packed-buffer lengths.  The actual
@@ -674,7 +676,8 @@ ffi::Error traverse_cross_typed(cudaStream_t stream, trav::PlaneView qpv,
                                 int64_t s_n2l_len, const T* qpos,
                                 const T* spos, int32_t n_q, int32_t n_s,
                                 int32_t unique_pairs, double r_max,
-                                double prune_tol, double boxsize,
+                                double prune_tol, double boxsize_x,
+                                double boxsize_y, double boxsize_z,
                                 int32_t work_cap, int32_t frontier_cap,
                                 int32_t* work,
                                 int32_t* counts) {
@@ -711,7 +714,9 @@ ffi::Error traverse_cross_typed(cudaStream_t stream, trav::PlaneView qpv,
   tp.unique_pairs = unique_pairs;
   tp.r_max = r_max;
   tp.prune_tol = prune_tol;
-  tp.boxsize = boxsize;
+  tp.boxsize[0] = boxsize_x;
+  tp.boxsize[1] = boxsize_y;
+  tp.boxsize[2] = boxsize_z;
   tp.work_cap = work_cap;
 
   const int32_t max_nodes = qb > sb ? qb : sb;
@@ -868,7 +873,8 @@ ffi::Error TraverseImpl(cudaStream_t stream, ffi::AnyBuffer n2n,
                         ffi::Result<ffi::AnyBuffer> work,
                         ffi::Result<ffi::AnyBuffer> counts, int32_t self_query,
                         int32_t unique_pairs, double r_max, double prune_tol,
-                        double boxsize, int32_t frontier_cap) {
+                        double boxsize_x, double boxsize_y, double boxsize_z,
+                        int32_t frontier_cap) {
   if (n2n.element_type() != ffi::DataType::S32 ||
       n2n_ispl.element_type() != ffi::DataType::S32 ||
       n2l.element_type() != ffi::DataType::S32 ||
@@ -903,14 +909,14 @@ ffi::Error TraverseImpl(cudaStream_t stream, ffi::AnyBuffer n2n,
     return traverse_typed<double>(
         stream, pd.pv, pd.n_nodes_bound, pd.n2n_len, pd.n2l_len,
         static_cast<const double*>(pos.untyped_data()), int32_t(n_part),
-        self_query, unique_pairs, r_max, prune_tol, boxsize, work_cap,
-        frontier_cap, work_ptr, counts_ptr);
+        self_query, unique_pairs, r_max, prune_tol, boxsize_x, boxsize_y,
+        boxsize_z, work_cap, frontier_cap, work_ptr, counts_ptr);
   }
   return traverse_typed<float>(
       stream, pd.pv, pd.n_nodes_bound, pd.n2n_len, pd.n2l_len,
       static_cast<const float*>(pos.untyped_data()), int32_t(n_part),
-      self_query, unique_pairs, r_max, prune_tol, boxsize, work_cap,
-      frontier_cap, work_ptr, counts_ptr);
+      self_query, unique_pairs, r_max, prune_tol, boxsize_x, boxsize_y,
+      boxsize_z, work_cap, frontier_cap, work_ptr, counts_ptr);
 }
 
 }  // namespace
@@ -921,8 +927,8 @@ ffi::Error TraverseCrossImpl(
     ffi::AnyBuffer s_n2n, ffi::AnyBuffer s_n2n_ispl, ffi::AnyBuffer s_n2l,
     ffi::AnyBuffer s_n2l_ispl, ffi::AnyBuffer spos,
     ffi::Result<ffi::AnyBuffer> work, ffi::Result<ffi::AnyBuffer> counts,
-    int32_t unique_pairs, double r_max, double prune_tol, double boxsize,
-    int32_t frontier_cap) {
+    int32_t unique_pairs, double r_max, double prune_tol, double boxsize_x,
+    double boxsize_y, double boxsize_z, int32_t frontier_cap) {
   if (counts->element_type() != ffi::DataType::S32 ||
       counts->dimensions().size() != 1 || counts->dimensions()[0] != 3) {
     return ffi::Error::InvalidArgument(
@@ -962,15 +968,16 @@ ffi::Error TraverseCrossImpl(
         sp.n_nodes_bound, sp.n2n_len, sp.n2l_len,
         static_cast<const double*>(qpos.untyped_data()),
         static_cast<const double*>(spos.untyped_data()), n_q, n_s,
-        unique_pairs, r_max, prune_tol, boxsize, work_cap, frontier_cap,
-        work_ptr, counts_ptr);
+        unique_pairs, r_max, prune_tol, boxsize_x, boxsize_y, boxsize_z,
+        work_cap, frontier_cap, work_ptr, counts_ptr);
   }
   return traverse_cross_typed<float>(
       stream, qp.pv, qp.n_nodes_bound, qp.n2n_len, qp.n2l_len, sp.pv,
       sp.n_nodes_bound, sp.n2n_len, sp.n2l_len,
       static_cast<const float*>(qpos.untyped_data()),
       static_cast<const float*>(spos.untyped_data()), n_q, n_s, unique_pairs,
-      r_max, prune_tol, boxsize, work_cap, frontier_cap, work_ptr, counts_ptr);
+      r_max, prune_tol, boxsize_x, boxsize_y, boxsize_z, work_cap,
+      frontier_cap, work_ptr, counts_ptr);
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
@@ -992,7 +999,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("unique_pairs")
         .Attr<double>("r_max")
         .Attr<double>("prune_tol")
-        .Attr<double>("boxsize")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
         .Attr<int32_t>("frontier_cap"));
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
@@ -1010,5 +1019,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("unique_pairs")
         .Attr<double>("r_max")
         .Attr<double>("prune_tol")
-        .Attr<double>("boxsize")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
         .Attr<int32_t>("frontier_cap"));

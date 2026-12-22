@@ -1,9 +1,12 @@
 # Next steps after M8 (frontend completion)
 
-State: M8 is implemented, built (CPU + CUDA sm_89) and tested.  The M8 edits
-are on disk, **uncommitted**, on top of `main` = `c29f290`.
+State: M8 is implemented, built (CPU + CUDA sm_89), tested, committed and
+pushed (`main` = `e31d139`).  M9 is in progress: M9.0 (plan hygiene), M9.1
+(rectangular geometry helpers in `config.py`/`math.py`) and M9.2 (per-axis
+rectangular pruning/traversal) are implemented on disk and GPU-tested; M9.3
+(rectangular pair kernels) is next.
 
-Verification already done:
+Verification already done for M8:
 
 - CPU mirror and CUDA artifact rebuilt with `scripts/build_ext.py --force`.
 - CPU: 131 passed (`test_frontend_complete`, `test_projected`, `test_types`,
@@ -16,13 +19,13 @@ Verification already done:
 
 ## 1. Immediate
 
-1. Commit M8 (code, tests, docs, `PLAN_MULTIPOLES.md`, this file).
-2. Spot-check the oracle harness (not needed for correctness since tests
-   passed): `scripts/compare_anisotropic_oracles.py --binning rp_pi`, and a
-   `--binning s` hard count (must stay bit-identical; `s_mu=0, sattrs=0`
-   takes the old path).
-3. Update `docs/benchmarks.md` only if a benchmark number changes (hard s is
-   unchanged; no new benchmark was run for M8).
+1. Done: commit M8 (code, tests, docs, `PLAN_MULTIPOLES.md`, this file).
+2. Done: spot-check the oracle harness.
+3. Done: update `docs/benchmarks.md` only if a benchmark number changes.
+4. Done: M9.1 GPU tests (`tests/test_box_geometry.py` 11 passed) and M9.2
+   GPU tests (`tests/test_traverse_planes.py tests/test_box_geometry.py
+   tests/test_periodic.py` all passed on `gn01`; both artifacts rebuilt).
+   Next: M9.3 (rectangular pair kernels).
 
 ## 2. Open work / follow-ups (in rough priority)
 
