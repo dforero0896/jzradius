@@ -11,6 +11,8 @@ jzradius/_libs/*.so
 PLAN.md
 PLAN_ADDENDUM.md
 PLAN_ADDENDUM_REV4.md
+PLAN_MULTIPOLES.md
+PLAN_NEXT_STEPS.md
 STATUS.md
 budget.json
 budget_ledger.jsonl
