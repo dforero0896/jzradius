@@ -49,15 +49,17 @@ def test_normalize_boxsize_keeps_the_cubic_contract():
         normalize_boxsize((10.0, 20.0), periodic=True)
 
 
-def test_validate_r_max_uses_the_smallest_side_for_a_rectangular_box():
+def test_validate_r_max_has_no_upper_bound_in_a_periodic_box():
     validate_r_max(4.9, (10.0, 20.0, 30.0))
-    with pytest.raises(RadiusConfigError, match="min\\(boxsize\\)/2"):
-        validate_r_max(5.0, (10.0, 20.0, 30.0))
-    # Non-periodic boxes impose no upper bound.
-    validate_r_max(1000.0, (10.0, 20.0, 30.0), periodic=False)
+    validate_r_max(5.0, (10.0, 20.0, 30.0))
+    validate_r_max(1000.0, (10.0, 20.0, 30.0))
     validate_r_max(4.0, 10.0)
+    validate_r_max(5.0, 10.0)
+    for bad in (0.0, -1.0, np.nan, np.inf):
+        with pytest.raises(RadiusConfigError):
+            validate_r_max(bad, 10.0)
     with pytest.raises(RadiusConfigError):
-        validate_r_max(5.0, 10.0)
+        validate_r_max(1.0, (10.0, 20.0))
 
 
 def test_r_safe_uses_the_smallest_positive_side():

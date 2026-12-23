@@ -690,8 +690,9 @@ roles from the *tree* order instead: the pair weight was `wq[i]*ws[j]` with
 
 * **Per-axis minimum image.**  `boxsize` may be a positive scalar or three
   positive sides; distances use the componentwise minimum image.  The
-  traversal prunes with per-axis gaps, and `r_max` is validated against the
-  smallest side / 2.  `periodic=False` stores zero sides (no wrap) per axis.
+  traversal prunes with per-axis gaps.  The former `r_max < min(boxsize)/2`
+  gate was lifted in D033 after the cucount probe showed no such limit.
+  `periodic=False` stores zero sides (no wrap) per axis.
 * **Single-image fast path** remains available per leaf rectangle; its shift
   is chosen independently on each axis and a mixed periodic/aperiodic box
   simply shifts only the periodic axes.  Results are bit-identical to the
@@ -699,3 +700,24 @@ roles from the *tree* order instead: the pair weight was `wq[i]*ws[j]` with
 * **Anisotropic frontend.**  `MeshAttrs` accepts three unequal sides; the
   count2/count3 limits documented in `docs/lsstypes.md` are narrowed
   accordingly.
+
+## D033 — Periodic convention at and beyond `r_max >= L/2` (M9.4)
+
+Oracle probe (`cucount.jax.count2`, float64, N = 1..8, `L = 2` and
+rectangular boxes, `r_max` = 3.1 > L/2): cucount wraps each pair displacement
+once per axis (`d -= L * round(d / L)`) and bins that single minimum-image
+distance.  It does **not** enumerate additional images `k*L` even when they
+fall inside `r_max`; nonzero self-images `i == i + nL` are never counted.
+Self-correlations are ordered (`N^2` entries, so each distinct pair appears
+twice, and coincident/diagonal separation 0 contributes only if the first bin
+includes 0); jzradius's `pair_convention="unique"` remains half of that
+ordered count.  Non-periodic callers use the raw displacement.
+
+Decision: mirror cucount exactly and **lift the old `r_max < L/2`
+validation**.  The kernels already use the per-axis minimum-image arithmetic,
+so accepting `r_max >= L/2` admits minimum-image separations up to the box
+half-diagonal with no extra-image enumeration; bins beyond the half-diagonal
+simply stay empty.  Pinned by `tests/test_multi_image.py` (cubic and
+rectangular boxes, self/cross, multipoles, float32) and
+`tests/test_box_geometry.py`.
+Classification: ORACLE_CONVENTION / CORRECTNESS.

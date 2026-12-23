@@ -283,9 +283,9 @@ def _soft_continuation_edges_eager(edges, soft_pad, soft_alpha, boxsize):
         sides = np.asarray(boxsize, dtype=np.float64).reshape(-1)
         positive_sides = sides[sides > 0.0]
         if positive_sides.size:
-            # The minimum-image separation cannot exceed the smallest box
-            # side / 2 (the same conservative bound as validate_r_max), so a
-            # pad that crosses it would be unreachable; drop those buffer bins.
+            # cucount clamps the soft-pad extension below half the smallest
+            # box side even though hard minimum-image separations can reach
+            # the box half-diagonal (D033); drop buffer edges beyond it.
             limit = 0.5 * float(np.min(positive_sides))
             upper = [e for e in upper if e < limit]
 

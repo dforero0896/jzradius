@@ -12,7 +12,6 @@ import jax
 import jax.numpy as jnp
 
 from jzradius import radius_softmax_histogram
-from jzradius.config import RadiusConfigError
 from jzradius.types import BinAttrs, MeshAttrs, Particles, count2
 
 pytestmark = pytest.mark.unit
@@ -194,12 +193,14 @@ def test_float32_rectangular_parity():
 
 def test_rectangular_box_validation_and_frontend():
     pos, _ = _pos(40, BOX, 21)
-    with pytest.raises(RadiusConfigError, match="min\\(boxsize\\)/2"):
-        radius_softmax_histogram(
-            jnp.asarray(pos), bin_edges=np.array([0.5, 20.5]),
-            boxsize=BOX, mode="hard",
-        )
-    # non-periodic: no upper bound
+    # r_max >= min(boxsize)/2 is valid: cucount always uses the minimum-image
+    # separation per ordered pair and never enumerates extra lattice images.
+    h = radius_softmax_histogram(
+        jnp.asarray(pos), bin_edges=np.array([0.5, 20.5]),
+        boxsize=BOX, mode="hard",
+    )
+    assert np.asarray(h).shape == (1,)
+    # non-periodic: no wrap, also accepted
     h = radius_softmax_histogram(
         jnp.asarray(pos), bin_edges=np.array([0.5, 20.5]),
         boxsize=BOX, periodic=False, mode="hard",

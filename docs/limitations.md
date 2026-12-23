@@ -5,14 +5,17 @@ device, and the public call is `jax.jit`-able on a GPU. The live limitations are
 below; the ones that bind most in practice are performance evidence (item 11),
 the traced failure contract (item 12) and the CPU mirror (item 13).
 
-## 1. Minimum-image regime only (`r_max < L/2`)
+## 1. One minimum image per ordered pair (no multi-image enumeration)
 
 `periodic_delta` subtracts a single nearest image per axis:
-`d -= L * round(d / L)`. This is exact only when `r_max < L/2`, which is
-enforced by `validate_r_max` (`0 < r_max < boxsize/2`) and re-checked in
-`RadiusHistogramConfig`. No multiple-image sums are attempted; if a distance
-distribution needs contributions from several images, this library cannot
-represent it.
+`d -= L * round(d / L)`.  This matches cucount's convention exactly: each
+ordered pair contributes at most once, at its componentwise minimum-image
+separation, even when `r_max >= L/2` (the caller may bin minimum-image
+separations up to the box half-diagonal).  No extra lattice images
+`x_i + n L` and no nonzero self-images `i == i + nL` are enumerated; if a
+distance distribution needs contributions from several images, this library
+cannot represent it.  Non-periodic axes (`periodic=False`) use the raw pair
+displacement and have no upper `r_max` bound.
 
 ## 2. Discrete topology
 

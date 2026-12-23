@@ -174,24 +174,24 @@ def validate_r_max(
     boxsize: float | tuple[float, float, float] | np.ndarray,
     periodic: bool = True,
 ) -> None:
+    """Require a positive finite ``r_max``.
+
+    Periodic boxes do not impose an upper bound: cucount always uses the
+    minimum-image separation per ordered pair and never enumerates extra
+    lattice images, so ``r_max >= L/2`` is valid and simply admits the
+    minimum-image distances up to ``r_max`` (at most the box half-diagonal).
+    ``boxsize`` and ``periodic`` remain in the signature for callers and
+    validation sites that share the geometry contract.
+    """
     _require_positive_finite("r_max", r_max)
     if not periodic:
         return
     sides = np.asarray(boxsize, dtype=np.float64)
     if sides.ndim == 0:
-        sides = np.full(3, float(sides), dtype=np.float64)
-    elif sides.shape != (3,):
+        return
+    if sides.shape != (3,):
         raise RadiusConfigError(
             f"boxsize must be a scalar or a length-3 sequence, got shape {sides.shape}"
-        )
-    positive = sides[sides > 0.0]
-    if positive.size == 0:
-        return
-    limit = 0.5 * float(np.min(positive))
-    if r_max >= limit:
-        raise RadiusConfigError(
-            f"r_max={r_max} must be < min(boxsize)/2={limit}; "
-            "v1 assumes the single-image regime"
         )
 
 

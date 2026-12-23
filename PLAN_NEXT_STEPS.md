@@ -1,11 +1,22 @@
 # Next steps after M8 (frontend completion)
 
-State: M9.1-M9.3 (rectangular box geometry: helpers, per-axis pruning and
-traversal, pair kernels, selections, soft/anisotropic paths and the cucount
-frontend) are implemented, built for CPU + CUDA sm_89, tested on GPU and
-committed.  `main` includes M8 (`e31d139`) through M9.3.
+State: M9.1-M9.5 are implemented.  M9.1-M9.3 (rectangular box geometry:
+helpers, per-axis pruning and traversal, pair kernels, selections,
+soft/anisotropic paths and the cucount frontend) are committed and `main`
+includes M8 (`e31d139`) through M9.3 (`eaa9b99`).  M9.4-M9.5 (D033): the
+cucount probe established that periodic counts use exactly one minimum-image
+separation per ordered pair and never enumerate extra images, so the
+`r_max < min(boxsize)/2` validation gate was lifted and pinned by
+`tests/test_multi_image.py`; this is a Python-validation + test/doc change
+(no kernel or ABI rebuild needed).
 
-Verification already done for M8:
+Verification already done for M9.4-M9.5:
+
+- Inline CPU oracle probe against `cucount.jax.count2` for `r_max > L/2`
+  (cubic and rectangular, cross/self, multipoles): max relative error ~1e-15.
+- Full test-file / GPU verification pending after the initial M9.3 run below.
+
+Verification already done for M8-M9.3:
 
 - CPU mirror and CUDA artifact rebuilt with `scripts/build_ext.py --force`.
 - CPU: 131 passed (`test_frontend_complete`, `test_projected`, `test_types`,
@@ -24,7 +35,8 @@ Verification already done for M8:
 4. Done: M9.1 GPU tests (`tests/test_box_geometry.py`), M9.2 GPU tests and
    M9.3 rectangular-box tests (`tests/test_anisotropic_box.py` 14 passed,
    plus anomalous multipole/theta/rp_pi/frontend/soft/hygiene regression:
-   144 passed on `gn01`; both artifacts rebuilt).
+   144 passed on `gn01`; both artifacts rebuilt).  Done: M9.4 probe and M9.5
+   convention closure (`tests/test_multi_image.py`, D033; no rebuild needed).
    Next: M10 (frontend parity: `k`, splits, non-plain weights) or M11
    (performance), per the roadmap.
 

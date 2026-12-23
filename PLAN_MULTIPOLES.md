@@ -155,7 +155,9 @@ catalogue needs:
 1. *cubic periodic* (today): scalar `boxsize`, minimum image on each axis;
 2. *anisotropic periodic*: `boxsize=(Lx, Ly, Lz)`, minimum image per axis.
    `mic_component` is already componentwise, so this is mostly plumbing
-   (`Params`, validation, the `r_max < L/2` check per axis);
+   (`Params`, validation); there is no `r_max` upper bound: the M9.4 probe
+   (D033) showed cucount bins the single minimum-image separation per ordered
+   pair even when `r_max >= L/2`.
 3. *non-periodic / sky*: positions are Cartesian comoving Mpc as handed in,
    `periodic=False`, **no minimum image**, and the local LOS is
    midpoint/firstpoint/endpoint.  `boxsize` is then irrelevant and `r_max` is
