@@ -34,6 +34,7 @@ from .errors import JzRadiusError, RadiusConfigError
 from .traversal import build_work_items
 from .tree_adapter import (
     RadiusTree,
+    box_sides,
     build_naive_radius_tree,
     build_radius_tree_from_jztree,
 )
@@ -57,12 +58,14 @@ def tree_fallback_count() -> int:
 
 
 def median_spacing(
-    pos: np.ndarray, boxsize: float, max_samples: int = 256
+    pos: np.ndarray, boxsize, max_samples: int = 256
 ) -> float:
     """Median nearest-neighbour spacing, estimated on a deterministic subsample."""
     n = pos.shape[0]
+    sides = box_sides(boxsize)
+    fallback = float(sides.max()) if np.any(sides > 0.0) else 0.0
     if n < 2:
-        return float(boxsize)
+        return fallback
     rng = np.random.default_rng(0)
     idx = np.arange(n)
     if n > max_samples:
@@ -73,15 +76,16 @@ def median_spacing(
     for start in range(0, n, chunk):
         block = pos[start:start + chunk]
         d = sample[:, None, :] - block[None, :, :]
-        if boxsize and np.isfinite(boxsize) and boxsize > 0:
-            d = d - boxsize * np.round(d / boxsize)
+        if np.any(sides > 0.0):
+            safe = np.where(sides > 0.0, sides, 1.0)
+            d = np.where(sides > 0.0, d - sides * np.round(d / safe), d)
         r = np.sqrt(np.sum(d * d, axis=-1))
         if block.shape[0] == sample.shape[0] and start == 0:
             np.fill_diagonal(r, np.inf)
         best = np.minimum(best, r.min(axis=1))
     finite = best[np.isfinite(best)]
     if finite.size == 0:
-        return float(boxsize)
+        return fallback
     return float(np.median(finite))
 
 
@@ -89,7 +93,7 @@ def build_radius_trees(
     pos_query: np.ndarray,
     pos_source: Optional[np.ndarray],
     *,
-    boxsize: float,
+    boxsize,
     leaf_size: int,
     prefer_jztree: bool = True,
 ) -> Tuple[RadiusTree, RadiusTree, bool]:
@@ -179,7 +183,7 @@ def resolve_centers_and_rmax_eager(
     :func:`jzradius.histogram._resolve_centers_and_rmax` uses the static
     branch there and requires an explicit ``r_max``.
     """
-    boxsize = float(boxsize)
+    boxsize = box_sides(boxsize)
     out_dtype = pos.dtype if pos.dtype in (jnp.float32, jnp.float64) else jnp.float64
     # A decimal edge such as 0.05 rounds up when stored in float32; tolerate a
     # few ulps so a valid float32 request is not rejected on the host.
@@ -231,7 +235,7 @@ def host_work_items(
     *,
     self_query: bool,
     triangular: bool,
-    boxsize: float,
+    boxsize,
     r_max: float,
     leaf_size: int,
     max_work_items: int,
@@ -246,7 +250,7 @@ def host_work_items(
     q_np = np.asarray(pos_q, dtype=np.float64)
     s_np = q_np if self_query else np.asarray(pos_s, dtype=np.float64)
     tree_q, tree_s, derived_self = build_radius_trees(
-        q_np, None if self_query else s_np, boxsize=float(boxsize),
+        q_np, None if self_query else s_np, boxsize=boxsize,
         leaf_size=int(leaf_size),
     )
     if derived_self != bool(self_query):
@@ -255,7 +259,7 @@ def host_work_items(
         tree_q,
         tree_s,
         r_max=float(r_max),
-        boxsize=float(boxsize),
+        boxsize=box_sides(boxsize),
         max_work_items=int(max_work_items),
         unique_pairs=triangular,
     )

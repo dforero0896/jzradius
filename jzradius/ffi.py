@@ -160,12 +160,15 @@ def build_params(
         raise JzRadiusError(f"unknown weight mode {mode!r}")
     if self_query and n_q != n_s:
         raise JzRadiusError("self_query requires equally sized query/source arrays")
+    bx, by, bz = _box_triplet_eager(boxsize)
     return {
         "self_query": 1 if self_query else 0,
         "unique_pairs": 1 if ((self_query and triangular) or unique_cross) else 0,
         "mode": {"softmax": 0, "gaussian": 1, "hard": 2}[mode],
         "r_max": float(r_max),
-        "boxsize": float(boxsize),
+        "boxsize_x": bx,
+        "boxsize_y": by,
+        "boxsize_z": bz,
         "temperature": float(temperature),
         "soft_alpha": float(soft_alpha),
         "eps": float(eps),
@@ -200,7 +203,9 @@ def _attrs(params: Dict[str, object]) -> Dict[str, object]:
         "unique_pairs": np.int32(params["unique_pairs"]),
         "mode": np.int32(params["mode"]),
         "r_max": np.float64(params["r_max"]),
-        "boxsize": np.float64(params["boxsize"]),
+        "boxsize_x": np.float64(params["boxsize_x"]),
+        "boxsize_y": np.float64(params["boxsize_y"]),
+        "boxsize_z": np.float64(params["boxsize_z"]),
         "temperature": np.float64(params["temperature"]),
         "soft_alpha": np.float64(params["soft_alpha"]),
         "eps": np.float64(params["eps"]),
@@ -401,7 +406,7 @@ def backward(
 
 
 
-def _box_triplet(boxsize) -> Tuple[float, float, float]:
+def _box_triplet_eager(boxsize) -> Tuple[float, float, float]:
     """Normalise a scalar or length-3 box size to three per-axis lengths."""
     arr = np.asarray(boxsize, dtype=np.float64)
     if arr.ndim == 0:
@@ -412,17 +417,25 @@ def _box_triplet(boxsize) -> Tuple[float, float, float]:
             f"boxsize must be a scalar or length-3 sequence, got shape {arr.shape}"
         )
     return (float(arr[0]), float(arr[1]), float(arr[2]))
+
+
 def node_bounds(
-    qlo, qhi, slo, shi, boxsize: float, *, platform: str | None = None
+    qlo, qhi, slo, shi, boxsize, *, platform: str | None = None
 ):
     """Periodic node-node lower bounds (PLAN.md 10.3) evaluated on device."""
     platform = platform or active_platform()
     _load(platform)
+    bx, by, bz = _box_triplet_eager(boxsize)
     result = jax.ffi.ffi_call(
         _TARGETS["node_bounds"],
         jax.ShapeDtypeStruct((qlo.shape[0],), jnp.float64),
         vmap_method="sequential",
-    )(qlo, qhi, slo, shi, boxsize=np.float64(boxsize))
+    )(
+        qlo, qhi, slo, shi,
+        boxsize_x=np.float64(bx),
+        boxsize_y=np.float64(by),
+        boxsize_z=np.float64(bz),
+    )
     return result
 
 
@@ -458,7 +471,7 @@ def work_items(
     """
     platform = platform or active_platform()
     _load(platform)
-    bx, by, bz = _box_triplet(boxsize)
+    bx, by, bz = _box_triplet_eager(boxsize)
     result = jax.ffi.ffi_call(
         _TARGETS["work_items"],
         (
@@ -528,7 +541,7 @@ def traverse(
         raise JzRadiusError("n2l planes must be int32")
     if work_cap <= 0:
         raise JzRadiusError("work_cap must be positive")
-    bx, by, bz = _box_triplet(boxsize)
+    bx, by, bz = _box_triplet_eager(boxsize)
     result = jax.ffi.ffi_call(
         _TARGETS["traverse"],
         (
@@ -593,7 +606,7 @@ def traverse_cross(
         raise JzRadiusError("query/source positions must share a dtype")
     if work_cap <= 0:
         raise JzRadiusError("work_cap must be positive")
-    bx, by, bz = _box_triplet(boxsize)
+    bx, by, bz = _box_triplet_eager(boxsize)
     result = jax.ffi.ffi_call(
         _TARGETS["traverse_cross"],
         (

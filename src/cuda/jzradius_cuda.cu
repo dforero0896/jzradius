@@ -35,7 +35,8 @@ struct WorkItem {
 inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
                             int32_t n_work, int32_t self_query,
                             int32_t unique_pairs, int32_t mode, double r_max,
-                            double boxsize, double temperature,
+                            double boxsize_x, double boxsize_y,
+                            double boxsize_z, double temperature,
                             double soft_alpha, double eps,
                             double r_safe, double pair_scale,
                             int32_t max_leaf_size, int32_t n_ells,
@@ -54,7 +55,9 @@ inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
   p.unique_pairs = unique_pairs;
   p.mode = mode;
   p.r_max = r_max;
-  p.boxsize = boxsize;
+  p.boxsize[0] = boxsize_x;
+  p.boxsize[1] = boxsize_y;
+  p.boxsize[2] = boxsize_z;
   p.temperature = temperature;
   p.soft_alpha = soft_alpha;
   p.eps = eps;
@@ -83,7 +86,8 @@ __device__ inline bool pair_distance(const T* q, const T* s, const Params& p,
                                      double d[3], double* r) {
   double r2 = 0.0;
   for (int k = 0; k < 3; ++k) {
-    d[k] = jzradius::mic_component(static_cast<double>(q[k] - s[k]), p.boxsize);
+    d[k] = jzradius::mic_component(static_cast<double>(q[k] - s[k]),
+                                  p.boxsize[k]);
     r2 += d[k] * d[k];
   }
   if (r2 > p.r_max * p.r_max) return false;
@@ -187,14 +191,18 @@ __device__ inline void block_minmax6(double* lo, double* hi, double* scratch) {
 // or return false when no single image does.  `lo`/`hi` hold the query ranges
 // in [0,3) and the source ranges in [3,6), as produced by `block_minmax6`.
 __device__ inline bool leaf_image(double* shift, const double* lo,
-                                  const double* hi, double boxsize) {
-  const double inv_box = 1.0 / boxsize;
+                                  const double* hi, const double* boxsize) {
   for (int k = 0; k < 3; ++k) {
+    const double L = boxsize[k];
+    if (L <= 0.0) {
+      shift[k] = 0.0;
+      continue;
+    }
     const double dlo = lo[k] - hi[3 + k];
     const double dhi = hi[k] - lo[3 + k];
-    const double m = rint(0.5 * (dlo + dhi) * inv_box);
-    if (dlo < (m - 0.5) * boxsize || dhi >= (m + 0.5) * boxsize) return false;
-    shift[k] = m * boxsize;
+    const double m = rint(0.5 * (dlo + dhi) / L);
+    if (dlo < (m - 0.5) * L || dhi >= (m + 0.5) * L) return false;
+    shift[k] = m * L;
   }
   return true;
 }
@@ -221,7 +229,7 @@ __device__ __forceinline__ void forward_pairs(
     const int32_t* __restrict__ orig, const int32_t* __restrict__ orig_s,
     const int32_t* __restrict__ ells, const C* __restrict__ edges2,
     const SharedLeaf& sh, double* sh_hist,
-    int s_count, bool use_shared, const Params& p, double inv_box,
+    int s_count, bool use_shared, const Params& p, const double inv_box[3],
     double r_max2) {
   for (int64_t i = item.q0 + threadIdx.x; i < item.q1; i += blockDim.x) {
     const T* qi = qpos + 3 * i;
@@ -259,11 +267,11 @@ __device__ __forceinline__ void forward_pairs(
         d[2] = static_cast<double>(qi[2]) - sz;
       } else {
         d[0] = jzradius::mic_component_fast(static_cast<double>(qi[0]) - sx,
-                                            p.boxsize, inv_box);
+                                            p.boxsize[0], inv_box[0]);
         d[1] = jzradius::mic_component_fast(static_cast<double>(qi[1]) - sy,
-                                           p.boxsize, inv_box);
+                                           p.boxsize[1], inv_box[1]);
         d[2] = jzradius::mic_component_fast(static_cast<double>(qi[2]) - sz,
-                                           p.boxsize, inv_box);
+                                           p.boxsize[2], inv_box[2]);
       }
       const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
       if (r2 > r_max2) continue;
@@ -470,7 +478,7 @@ __global__ void forward_kernel_bins(const T* __restrict__ qpos,
       hi[2] = fmax(hi[2], qz);
     }
     block_minmax6(lo, hi, img_scratch);
-    if (p.boxsize <= 0.0 || leaf_image(shift, lo, hi, p.boxsize)) uniform = true;
+    uniform = leaf_image(shift, lo, hi, p.boxsize);
   }
   if (uniform) {
     // Fold the image into the staged leaf: one shared write per source
@@ -497,7 +505,10 @@ __global__ void forward_kernel_bins(const T* __restrict__ qpos,
   }
   __syncthreads();
 
-  const double inv_box = p.boxsize > 0.0 ? 1.0 / p.boxsize : 0.0;
+  const double inv_box[3] = {
+      p.boxsize[0] > 0.0 ? 1.0 / p.boxsize[0] : 0.0,
+      p.boxsize[1] > 0.0 ? 1.0 / p.boxsize[1] : 0.0,
+      p.boxsize[2] > 0.0 ? 1.0 / p.boxsize[2] : 0.0};
   const double r_max2 = p.r_max * p.r_max;
   if (uniform) {
     forward_pairs<T, C, true>(item, qpos, spos, centers, wq, ws, orig, orig_s,
@@ -527,7 +538,7 @@ __device__ __forceinline__ void backward_pairs(
     const int32_t* __restrict__ orig, const int32_t* __restrict__ orig_s,
     const int32_t* __restrict__ ells, const C* __restrict__ edges2,
     const SharedLeaf& sh, int s_count,
-    bool use_shared, const Params& p, double inv_box,
+    bool use_shared, const Params& p, const double inv_box[3],
     double r_max2, T* __restrict__ gpos_q,
     T* __restrict__ gpos_s, T* __restrict__ gwq, T* __restrict__ gws) {
   for (int64_t i = item.q0 + threadIdx.x; i < item.q1; i += blockDim.x) {
@@ -558,11 +569,11 @@ __device__ __forceinline__ void backward_pairs(
         // Per-pair minimum image: division-free and bit-identical to the
         // shifted form above (see `mic_component_fast`).
         d[0] = jzradius::mic_component_fast(static_cast<double>(qi[0]) - sx,
-                                            p.boxsize, inv_box);
+                                            p.boxsize[0], inv_box[0]);
         d[1] = jzradius::mic_component_fast(static_cast<double>(qi[1]) - sy,
-                                           p.boxsize, inv_box);
+                                           p.boxsize[1], inv_box[1]);
         d[2] = jzradius::mic_component_fast(static_cast<double>(qi[2]) - sz,
-                                           p.boxsize, inv_box);
+                                           p.boxsize[2], inv_box[2]);
       }
       const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
       if (r2 > r_max2) continue;
@@ -754,7 +765,7 @@ __global__ void backward_kernel(const T* __restrict__ qpos,
       hi[2] = fmax(hi[2], qz);
     }
     block_minmax6(lo, hi, img_scratch);
-    if (p.boxsize <= 0.0 || leaf_image(shift, lo, hi, p.boxsize)) uniform = true;
+    uniform = leaf_image(shift, lo, hi, p.boxsize);
   }
   if (uniform) {
     for (int t = threadIdx.x; t < s_count; t += blockDim.x) {
@@ -776,7 +787,10 @@ __global__ void backward_kernel(const T* __restrict__ qpos,
   }
   __syncthreads();
 
-  const double inv_box = p.boxsize > 0.0 ? 1.0 / p.boxsize : 0.0;
+  const double inv_box[3] = {
+      p.boxsize[0] > 0.0 ? 1.0 / p.boxsize[0] : 0.0,
+      p.boxsize[1] > 0.0 ? 1.0 / p.boxsize[1] : 0.0,
+      p.boxsize[2] > 0.0 ? 1.0 / p.boxsize[2] : 0.0};
   const double r_max2 = p.r_max * p.r_max;
   if (uniform) {
     backward_pairs<T, C, true>(item, qpos, spos, centers, wq, ws, orig, orig_s,
@@ -794,7 +808,8 @@ __global__ void node_bounds_kernel(const T* __restrict__ qlo,
                                    const T* __restrict__ qhi,
                                    const T* __restrict__ slo,
                                    const T* __restrict__ shi,
-                                   int64_t n_pairs, double boxsize,
+                                   int64_t n_pairs, double boxsize_x,
+                                   double boxsize_y, double boxsize_z,
                                    double* __restrict__ out) {
   const int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
   if (idx >= n_pairs) return;
@@ -805,7 +820,8 @@ __global__ void node_bounds_kernel(const T* __restrict__ qlo,
     s0[k] = static_cast<double>(slo[3 * idx + k]);
     s1[k] = static_cast<double>(shi[3 * idx + k]);
   }
-  out[idx] = jzradius::box_lower_bound(q0, q1, s0, s1, boxsize);
+  const double box[3] = {boxsize_x, boxsize_y, boxsize_z};
+  out[idx] = jzradius::box_lower_bound_axes(q0, q1, s0, s1, box);
 }
 
 struct Buffers {
@@ -867,7 +883,8 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                               ffi::AnyBuffer edges2,
                               int32_t self_query,
                               int32_t unique_pairs, int32_t mode, double r_max,
-                              double boxsize, double temperature,
+                              double boxsize_x, double boxsize_y,
+                              double boxsize_z, double temperature,
                               double soft_alpha, double eps,
                               double r_safe, double pair_scale,
                               int32_t max_leaf_size, int32_t n_ells,
@@ -885,10 +902,10 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
   const Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
-      max_leaf_size, n_ells, ell_max, los, n_bins2, rp_pi, soft_axes,
-      soft_theta, s_mu, sattrs, sel_s_min, sel_s_max, sel_cos_lo,
-      sel_cos_hi);
+      mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature, soft_alpha,
+      eps, r_safe, pair_scale, max_leaf_size, n_ells, ell_max, los, n_bins2,
+      rp_pi, soft_axes, soft_theta, s_mu, sattrs, sel_s_min, sel_s_max,
+      sel_cos_lo, sel_cos_hi);
   if (max_leaf_size <= 0 ||
       !check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
@@ -970,7 +987,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("unique_pairs")
         .Attr<int32_t>("mode")
         .Attr<double>("r_max")
-        .Attr<double>("boxsize")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
         .Attr<double>("temperature")
         .Attr<double>("soft_alpha")
         .Attr<double>("eps")
@@ -1001,7 +1020,8 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                                ffi::AnyBuffer orig_s, ffi::AnyBuffer ells,
                                ffi::AnyBuffer edges2, ffi::AnyBuffer g,
                                int32_t self_query, int32_t unique_pairs,
-                               int32_t mode, double r_max, double boxsize,
+                               int32_t mode, double r_max, double boxsize_x,
+                               double boxsize_y, double boxsize_z,
                                double temperature, double soft_alpha,
                                double eps, double r_safe, double pair_scale,
                                int32_t max_leaf_size, int32_t n_ells,
@@ -1025,10 +1045,10 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
   const Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
-      max_leaf_size, n_ells, ell_max, los, n_bins2, rp_pi, soft_axes,
-      soft_theta, s_mu, sattrs, sel_s_min, sel_s_max, sel_cos_lo,
-      sel_cos_hi);
+      mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature, soft_alpha,
+      eps, r_safe, pair_scale, max_leaf_size, n_ells, ell_max, los, n_bins2,
+      rp_pi, soft_axes, soft_theta, s_mu, sattrs, sel_s_min, sel_s_max,
+      sel_cos_lo, sel_cos_hi);
   if (max_leaf_size <= 0 ||
       !check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
@@ -1122,7 +1142,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("unique_pairs")
         .Attr<int32_t>("mode")
         .Attr<double>("r_max")
-        .Attr<double>("boxsize")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
         .Attr<double>("temperature")
         .Attr<double>("soft_alpha")
         .Attr<double>("eps")
@@ -1151,7 +1173,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 /* ------------------------------ node bounds ----------------------------- */
 static ffi::Error NodeBoundsImpl(cudaStream_t stream, ffi::AnyBuffer qlo,
                                  ffi::AnyBuffer qhi, ffi::AnyBuffer slo,
-                                 ffi::AnyBuffer shi, double boxsize,
+                                 ffi::AnyBuffer shi, double boxsize_x,
+                                 double boxsize_y, double boxsize_z,
                                  ffi::Result<ffi::AnyBuffer> out) {
   const int64_t n_pairs = qlo.element_count() / 3;
   if (qlo.element_count() != 3 * n_pairs || out->element_count() != n_pairs ||
@@ -1165,15 +1188,15 @@ static ffi::Error NodeBoundsImpl(cudaStream_t stream, ffi::AnyBuffer qlo,
         static_cast<const float*>(qlo.untyped_data()),
         static_cast<const float*>(qhi.untyped_data()),
         static_cast<const float*>(slo.untyped_data()),
-        static_cast<const float*>(shi.untyped_data()), n_pairs, boxsize,
-        static_cast<double*>(out->untyped_data()));
+        static_cast<const float*>(shi.untyped_data()), n_pairs, boxsize_x,
+        boxsize_y, boxsize_z, static_cast<double*>(out->untyped_data()));
   } else {
     node_bounds_kernel<double><<<blocks, threads, 0, stream>>>(
         static_cast<const double*>(qlo.untyped_data()),
         static_cast<const double*>(qhi.untyped_data()),
         static_cast<const double*>(slo.untyped_data()),
-        static_cast<const double*>(shi.untyped_data()), n_pairs, boxsize,
-        static_cast<double*>(out->untyped_data()));
+        static_cast<const double*>(shi.untyped_data()), n_pairs, boxsize_x,
+        boxsize_y, boxsize_z, static_cast<double*>(out->untyped_data()));
   }
   return ffi::Error::Success();
 }
@@ -1186,7 +1209,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // qhi
         .Arg<ffi::AnyBuffer>()  // slo
         .Arg<ffi::AnyBuffer>()  // shi
-        .Attr<double>("boxsize")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
         .Ret<ffi::AnyBuffer>(),
     {xla::ffi::Traits::kCmdBufferCompatible});
 

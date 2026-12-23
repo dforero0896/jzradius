@@ -57,9 +57,14 @@ def lower_bound_boxes(lo_a, hi_a, lo_b, hi_b, boxsize):
     )
     if lo_a.shape[-1] != 3:
         raise ValueError(f"expected (..., 3) bounds, got {lo_a.shape}")
+    sides = jnp.asarray(boxsize, dtype=dtype)
+    if sides.ndim == 0:
+        sides = jnp.broadcast_to(sides, (3,))
+    elif sides.shape != (3,):
+        raise ValueError(f"boxsize must be scalar or (3,), got {tuple(sides.shape)}")
     gaps = [
         periodic_interval_gap(
-            lo_a[..., k], hi_a[..., k], lo_b[..., k], hi_b[..., k], boxsize
+            lo_a[..., k], hi_a[..., k], lo_b[..., k], hi_b[..., k], sides[k]
         )
         for k in range(3)
     ]
@@ -75,9 +80,15 @@ def lower_bound_spheres(center_a, radius_a, center_b, radius_b, boxsize):
 
 
 def prune_tolerance(boxsize, dtype) -> float:
-    """PLAN.md 10.1: ``prune_tol = 8 * eps_dtype * L``."""
+    """PLAN.md 10.1: ``prune_tol = 8 * eps_dtype * L`` (largest box side)."""
     eps = float(jnp.finfo(dtype).eps)
-    return PRUNE_TOL_FACTOR * eps * float(boxsize)
+    sides = np.asarray(boxsize, dtype=np.float64)
+    if sides.ndim == 0:
+        scale = float(sides)
+    else:
+        positive = sides[sides > 0]
+        scale = float(np.max(positive)) if positive.size else 0.0
+    return PRUNE_TOL_FACTOR * eps * scale
 
 
 def boxes_from_particles(pos, dtype=None):

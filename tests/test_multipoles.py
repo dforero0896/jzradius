@@ -401,6 +401,6 @@ def test_multipole_validation():
         )
     with pytest.raises(RadiusConfigError):
         radius_softmax_histogram(
-            pos, bin_edges=edges, boxsize=(10.0, 11.0, 12.0), r_max=1.0,
+            pos, bin_edges=edges, boxsize=(10.0, -1.0, 12.0), r_max=1.0,
             self_query=True, mode="hard", ells=(2,),
         )

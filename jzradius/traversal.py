@@ -23,7 +23,7 @@ from .bounds import interval_gap_reference
 from .config import r_safe
 from .errors import RadiusConfigError
 from .math import GAUSSIAN_CUTOFF
-from .tree_adapter import RadiusTree
+from .tree_adapter import RadiusTree, box_sides
 
 __all__ = ["TraversalStats", "TraversalResult", "traverse_tree_pairs"]
 
@@ -75,24 +75,27 @@ def _weights(r: np.ndarray, centers: np.ndarray, temperature: float, mode: str,
     raise RadiusConfigError(f"unknown weight mode {mode!r}")
 
 
-def _periodic_distance(pos_i: np.ndarray, pos_j: np.ndarray, boxsize: float) -> np.ndarray:
+def _periodic_distance(pos_i: np.ndarray, pos_j: np.ndarray, boxsize) -> np.ndarray:
     d = pos_i - pos_j
-    if boxsize and np.isfinite(boxsize) and boxsize > 0:
-        d = d - boxsize * np.round(d / boxsize)
+    sides = box_sides(boxsize)
+    if np.any(sides > 0.0):
+        safe = np.where(sides > 0.0, sides, 1.0)
+        d = np.where(sides > 0.0, d - sides * np.round(d / safe), d)
     return d
 
 
 def _node_lower_bound(tree_q: RadiusTree, nq: int,
                       tree_s: RadiusTree, ns: int,
-                      boxsize: float) -> float:
+                      boxsize) -> float:
     """Lower bound on the minimum-image distance between two node boxes."""
     dim = tree_q.node_lo.shape[1]
+    sides = box_sides(boxsize)
     total = 0.0
     for ax in range(dim):
         gap = interval_gap_reference(
             tree_q.node_lo[nq, ax], tree_q.node_hi[nq, ax],
             tree_s.node_lo[ns, ax], tree_s.node_hi[ns, ax],
-            boxsize,
+            float(sides[ax]),
         )
         total += gap * gap
     return float(np.sqrt(total))
@@ -131,11 +134,12 @@ def traverse_tree_pairs(
     if tree_q.sorted_pos.shape[1] != tree_s.sorted_pos.shape[1]:
         raise RadiusConfigError("trees have different dimensions")
 
-    L = float(tree_q.boxsize if boxsize is None else boxsize)
-    periodic = np.isfinite(L) and L > 0
+    L = box_sides(tree_q.boxsize if boxsize is None else boxsize)
+    periodic = bool(np.any(L > 0.0))
     if eps is None:
         eps = 1e-60                      # PLAN.md 6.1 float64 under-sqrt epsilon
-    prune_tol = 8.0 * np.finfo(np.float64).eps * (L if periodic else 1.0)
+    Lscale = float(L.max()) if periodic else 1.0
+    prune_tol = 8.0 * np.finfo(np.float64).eps * Lscale
     r2_max = r_max * r_max
 
     centers = None
@@ -287,10 +291,11 @@ def build_work_items(
     self_query = tree_s is None or tree_s is tree_q
     tree_s = tree_q if tree_s is None else tree_s
 
-    L = float(tree_q.boxsize if boxsize is None else boxsize)
-    periodic = np.isfinite(L) and L > 0
+    L = box_sides(tree_q.boxsize if boxsize is None else boxsize)
+    periodic = bool(np.any(L > 0.0))
     if prune_tol is None:
-        prune_tol = 8.0 * np.finfo(np.float64).eps * (L if periodic else 1.0)
+        Lscale = float(L.max()) if periodic else 1.0
+        prune_tol = 8.0 * np.finfo(np.float64).eps * Lscale
 
     def _push(work: list, a: int, b: int) -> None:
         s0 = int(tree_q.node_start[a])

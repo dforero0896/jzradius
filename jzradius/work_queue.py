@@ -25,6 +25,7 @@ import numpy as np
 
 from . import ffi
 from .errors import RadiusConfigError, WorkQueueOverflow
+from .tree_adapter import box_sides
 
 _MAX_LEVELS = 4096
 _MAX_CAP = 1 << 26
@@ -64,10 +65,11 @@ def build_work_items_device(
     self_query = tree_s is None or tree_s is tree_q
     tree_s = tree_q if tree_s is None else tree_s
 
-    L = float(tree_q.boxsize if boxsize is None else boxsize)
-    periodic = bool(np.isfinite(L) and L > 0)
+    L = box_sides(tree_q.boxsize if boxsize is None else boxsize)
+    periodic = bool(np.any(L > 0.0))
     if prune_tol is None:
-        prune_tol = 8.0 * np.finfo(np.float64).eps * (L if periodic else 1.0)
+        prune_tol = 8.0 * np.finfo(np.float64).eps * (
+            float(L.max()) if periodic else 1.0)
 
     qa = _node_arrays(tree_q)
     sa = qa if self_query else _node_arrays(tree_s)

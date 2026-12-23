@@ -684,3 +684,18 @@ roles from the *tree* order instead: the pair weight was `wq[i]*ws[j]` with
   Cartesian once at construction.  This is a convenience wrapper only: the
   histogram stays in Cartesian coordinates and remains differentiable through
   the conversion.  Unknown `positions_type` values raise.
+
+
+## D032 — Rectangular periodic boxes
+
+* **Per-axis minimum image.**  `boxsize` may be a positive scalar or three
+  positive sides; distances use the componentwise minimum image.  The
+  traversal prunes with per-axis gaps, and `r_max` is validated against the
+  smallest side / 2.  `periodic=False` stores zero sides (no wrap) per axis.
+* **Single-image fast path** remains available per leaf rectangle; its shift
+  is chosen independently on each axis and a mixed periodic/aperiodic box
+  simply shifts only the periodic axes.  Results are bit-identical to the
+  per-pair minimum-image path.
+* **Anisotropic frontend.**  `MeshAttrs` accepts three unequal sides; the
+  count2/count3 limits documented in `docs/lsstypes.md` are narrowed
+  accordingly.

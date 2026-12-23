@@ -169,8 +169,8 @@ of being ignored:
 
 * `k` as a binning axis raises; `s`, `theta`, `(rp, pi)` and `(s, mu)` are
   served;
-* an anisotropic `boxsize` (unequal components) raises, and `periodic=False`
-  is served (with the `r_max <= L/2` rule dropped); an angular mesh is not;
+* rectangular `boxsize` (three sides) is served, including `periodic=False`
+  (with the `r_max < min(L)/2` rule dropped); an angular mesh is not;
 * no jackknife splits (`spattrs` with `nsplits`), spin/bitwise weights
   (`wattrs`), `exchange`, or sharding;
 * no `count3`;

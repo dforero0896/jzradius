@@ -12,8 +12,8 @@
 //   * Self-interaction work items skip i == j, and skip j <= i when
 //     `unique_pairs != 0` (pairs are then counted once in sorted-index space).
 //   * `pair_scale` is 1 for unique/cross, 0.5 for directed_half autocorrelation.
-//   * Distances use the componentwise minimum-image convention with a scalar
-//     cubic boxsize; `boxsize <= 0` disables the periodic wrap.
+//   * Distances use the componentwise minimum-image convention with per-axis
+//     box lengths; a non-positive `boxsize[k]` disables the wrap on axis k.
 //
 // No per-bin scratch arrays are used: softmax statistics (max, denominator,
 // A, B, C) are recomputed in streaming passes, so any bin count works.
@@ -63,7 +63,7 @@ struct Params {
   int32_t unique_pairs;  // 1: count each unordered pair once (skip j <= i)
   int32_t mode;          // kModeSoftmax / kModeGaussian
   double r_max;
-  double boxsize;        // 0 disables the wrap
+  double boxsize[3];     // per-axis lengths; <= 0 disables the wrap on that axis
   double temperature;
   double soft_alpha;     // gaussian: sigma_b = soft_alpha * (edges[b+1]-edges[b])
   double eps;

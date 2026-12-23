@@ -209,8 +209,10 @@ def test_pole_axis_is_validated():
         BinAttrs(s=np.linspace(1.0, 10.0, 5), pole=([2, 0], "z"))
     with pytest.raises(RadiusConfigError, match="los must be"):
         BinAttrs(s=np.linspace(1.0, 10.0, 5), pole=([0, 2], "nope"))
-    with pytest.raises(RadiusConfigError, match="anisotropic"):
-        MeshAttrs(boxsize=(100.0, 100.0, 50.0))
+    m_aniso = MeshAttrs(boxsize=(100.0, 100.0, 50.0))
+    assert tuple(m_aniso.boxsize) == (100.0, 100.0, 50.0)
+    with pytest.raises(RadiusConfigError, match="boxsize"):
+        MeshAttrs(boxsize=(100.0, -50.0, 50.0))
     b = BinAttrs(s=np.linspace(1.0, 10.0, 5), pole=([0, 2, 4], "midpoint"))
     assert b.pole == ((0, 2, 4), "midpoint")
 

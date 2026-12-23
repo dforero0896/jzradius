@@ -409,8 +409,8 @@ class MeshAttrs:
     """Box geometry.  jzradius needs ``boxsize``; ``cellsize`` is ignored.
 
     Accepts cucount's shape ``MeshAttrs(*particles, boxsize=..., battrs=...)``
-    as well as the shorter ``MeshAttrs(boxsize=...)``.  A 3-vector is accepted
-    when its components are equal (the kernels' current geometry limit);
+    as well as the shorter ``MeshAttrs(boxsize=...)``.  ``boxsize`` may be a
+    scalar or a length-3 vector (rectangular periodic box);
     ``periodic=False`` disables the wrap and drops the ``r_max <= L/2`` rule.
     """
 
@@ -435,20 +435,20 @@ class MeshAttrs:
         box = np.asarray(boxsize, dtype=np.float64)
         if box.ndim == 0:
             side = float(box)
+            if not np.isfinite(side) or side <= 0:
+                raise RadiusConfigError(f"boxsize must be positive, got {boxsize}")
+            stored = side
         elif box.shape == (3,):
-            if not np.allclose(box, box[0], rtol=0.0, atol=0.0):
+            if not np.all(np.isfinite(box)) or np.any(box <= 0):
                 raise RadiusConfigError(
-                    "anisotropic boxsize is not supported yet; the kernels "
-                    f"assume a cubic box, got {tuple(box)}"
+                    f"boxsize sides must be finite and positive, got {tuple(box)}"
                 )
-            side = float(box[0])
+            stored = tuple(float(v) for v in box)
         else:
             raise RadiusConfigError(
                 f"boxsize must be a scalar or a 3-vector, got {boxsize!r}"
             )
-        if not np.isfinite(side) or side <= 0:
-            raise RadiusConfigError(f"boxsize must be positive, got {boxsize}")
-        self.boxsize = side if periodic else 0.0
+        self.boxsize = stored if periodic else 0.0
         self.battrs = battrs
         self.periodic = bool(periodic)
         # Kept for signature compatibility; jzradius builds its own tree.

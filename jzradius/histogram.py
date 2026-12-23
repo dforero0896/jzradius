@@ -40,7 +40,7 @@ from .config import (
     LOS_BY_CODE,
     LOS_CODES,
     RadiusHistogramConfig,
-    normalize_boxsize,
+    normalize_boxsize_lengths,
     r_safe as _r_safe,
     validate_config,
     validate_ells,
@@ -280,11 +280,13 @@ def _soft_continuation_edges_eager(edges, soft_pad, soft_alpha, boxsize):
         upper = [edges[-1] + k * ds_hi for k in range(1, n_hi + 1)]
 
     if boxsize is not None:
-        side = float(np.asarray(boxsize, dtype=np.float64).reshape(-1)[0])
-        if side > 0.0:
-            # The minimum-image separation cannot exceed L/2, so a pad that
-            # crosses it would be unreachable; drop those buffer bins.
-            limit = 0.5 * side
+        sides = np.asarray(boxsize, dtype=np.float64).reshape(-1)
+        positive_sides = sides[sides > 0.0]
+        if positive_sides.size:
+            # The minimum-image separation cannot exceed the smallest box
+            # side / 2 (the same conservative bound as validate_r_max), so a
+            # pad that crosses it would be unreachable; drop those buffer bins.
+            limit = 0.5 * float(np.min(positive_sides))
             upper = [e for e in upper if e < limit]
 
     if not lower and not upper:
@@ -606,7 +608,7 @@ def _radius_softmax_histogram_impl(
         raise RadiusConfigError(f"mode must be one of {_MODES}, got {mode!r}")
     if pair_convention not in ("unique", "directed_half"):
         raise RadiusConfigError(f"unknown pair_convention {pair_convention!r}")
-    side = normalize_boxsize(boxsize, periodic)
+    boxsize = tuple(float(v) for v in normalize_boxsize_lengths(boxsize, periodic))
     ells_t = validate_ells(ells)
     los = validate_los(los)
     if binning not in ("s", "theta", "rp_pi", "s_mu"):
@@ -800,7 +802,7 @@ def _radius_softmax_histogram_impl(
             q, s, wq, ws, centers,
             self_query=self_query, pair_convention=pair_convention,
             temperature=float(temperature), soft_alpha=float(soft_alpha),
-            boxsize=side,
+            boxsize=boxsize,
             r_max=None if r_max is None else float(r_max),
             leaf_size=int(leaf_size), mode=mode,
             max_work_items=int(max_work_items), has_wq=has_wq, has_ws=has_ws,
@@ -821,7 +823,7 @@ def _radius_softmax_histogram_impl(
         pair_convention,
         float(temperature),
         float(soft_alpha),
-        side,
+        boxsize,
         None if r_max is None else float(r_max),
         int(leaf_size),
         mode,
@@ -1378,7 +1380,7 @@ def _hist_core_fwd(
     leaf_eff = max(1, min(int(leaf_size), n_min // 2))
 
     cfg = RadiusHistogramConfig(
-        boxsize=float(boxsize),
+        boxsize=boxsize,
         r_max=float(r_max),
         temperature=float(temperature),
         soft_alpha=float(soft_alpha),
@@ -1389,7 +1391,7 @@ def _hist_core_fwd(
         dtype=dtype_name,
         deterministic=False,
         max_work_items=int(max_work_items),
-        periodic=bool(boxsize > 0.0),
+        periodic=(boxsize[0] > 0.0 or boxsize[1] > 0.0 or boxsize[2] > 0.0),
         ells=tuple(ells),
         los=LOS_BY_CODE[los],
     )
@@ -1399,7 +1401,7 @@ def _hist_core_fwd(
     # ordered i != j pairs and halves the contribution (PLAN.md 6.5).
     triangular = pair_convention == "unique"
     eps = 1e-30 if dtype_name == "float32" else 1e-60
-    r_safe_val = _r_safe(float(boxsize), dtype_name)
+    r_safe_val = _r_safe(boxsize, dtype_name)
     pair_scale = 0.5 if pair_convention == "directed_half" else 1.0
 
     # Production path on the GPU: one device op walks the packed planes and
@@ -1429,8 +1431,9 @@ def _hist_core_fwd(
         n_nodes_s = (n_nodes_q if self_query
                      else int(planes_s[2].ispl_n2n.data.shape[0]))
         n_nodes_bound = n_nodes_q + (0 if self_query else n_nodes_s)
+        max_side = max(boxsize)
         prune_tol = (
-            8.0 * np.finfo(np.float64).eps * float(boxsize) if boxsize > 0 else 0.0
+            8.0 * np.finfo(np.float64).eps * max_side if max_side > 0.0 else 0.0
         )
 
         def _caps():
@@ -1481,7 +1484,7 @@ def _hist_core_fwd(
                     unique_pairs=triangular,
                     r_max=float(r_max),
                     prune_tol=prune_tol,
-                    boxsize=float(boxsize),
+                    boxsize=boxsize,
                 )
             perm_q = idz_q
             perm_s = idz_q
@@ -1507,7 +1510,7 @@ def _hist_core_fwd(
                     unique_pairs=False,
                     r_max=float(r_max),
                     prune_tol=prune_tol,
-                    boxsize=float(boxsize),
+                    boxsize=boxsize,
                 )
             perm_q = idz_q
             perm_s = idz_s
@@ -1551,7 +1554,7 @@ def _hist_core_fwd(
             ws,
             self_query=bool(self_query),
             triangular=triangular,
-            boxsize=float(boxsize),
+            boxsize=boxsize,
             r_max=float(r_max),
             leaf_size=leaf_eff,
             max_work_items=int(max_work_items),
@@ -1586,7 +1589,7 @@ def _hist_core_fwd(
         triangular=triangular,
         mode=mode,
         r_max=float(r_max),
-        boxsize=float(boxsize),
+        boxsize=boxsize,
         temperature=float(temperature),
         soft_alpha=float(soft_alpha),
         eps=eps,

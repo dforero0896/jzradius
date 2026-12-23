@@ -40,6 +40,33 @@ __all__ = [
 ]
 
 
+def box_sides(boxsize) -> np.ndarray:
+    """Per-axis periodic box lengths; negative lengths are rejected.
+
+    ``None`` and non-positive scalars mean an aperiodic box (all zeros).  A
+    length-3 sequence may mix positive periodic axes with zero aperiodic ones.
+    """
+    if boxsize is None:
+        return np.zeros(3, dtype=np.float64)
+    arr = np.asarray(boxsize, dtype=np.float64)
+    if arr.ndim == 0:
+        val = float(arr)
+        if not np.isfinite(val) or val < 0.0:
+            raise TreeAdapterUnavailable(
+                f"boxsize must be a finite non-negative scalar or length-3, got {boxsize!r}"
+            )
+        return np.full(3, val if val > 0.0 else 0.0, dtype=np.float64)
+    if arr.shape != (3,):
+        raise TreeAdapterUnavailable(
+            f"boxsize must be a scalar or length-3 sequence, got shape {arr.shape}"
+        )
+    if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+        raise TreeAdapterUnavailable(
+            f"boxsize sides must be finite and non-negative, got {tuple(arr.tolist())}"
+        )
+    return arr.copy()
+
+
 @dataclass
 class LevelData:
     """One tree plane, zero-padded to its true node count.
@@ -84,7 +111,7 @@ class RadiusTree:
     n_particles: int
     n_nodes: int
     leaf_size: int
-    boxsize: float = 0.0
+    boxsize: object = 0.0
     is_leaf: np.ndarray = field(default=None)  # (M,) bool convenience mask
 
     def __post_init__(self):
@@ -280,12 +307,11 @@ def build_radius_tree_from_levels(
     node_level[root] = int(np.max(node_level[:n_real])) + 1
     node_start[root] = 0
     node_count[root] = n_particles
-    if boxsize is None or not np.isfinite(boxsize) or boxsize <= 0:
-        node_lo[root] = pos.min(axis=0)
-        node_hi[root] = pos.max(axis=0)
-    else:
-        node_lo[root] = 0.0
-        node_hi[root] = float(boxsize)
+    sides = box_sides(boxsize)
+    pmin = pos.min(axis=0)
+    pmax = pos.max(axis=0)
+    node_lo[root] = np.where(sides > 0.0, 0.0, pmin)
+    node_hi[root] = np.where(sides > 0.0, sides, pmax)
     node_center[root] = 0.5 * (node_lo[root] + node_hi[root])
 
     tree = RadiusTree(
@@ -306,7 +332,7 @@ def build_radius_tree_from_levels(
         n_particles=int(n_particles),
         n_nodes=int(n_nodes),
         leaf_size=int(leaf_size),
-        boxsize=float(boxsize) if boxsize is not None else 0.0,
+        boxsize=tuple(float(v) for v in sides),
     )
     _fill_boxes(tree)
     check_tree_invariants(tree)
@@ -457,6 +483,7 @@ def build_naive_radius_tree(
         raise _tree_error("cannot build a tree for zero particles")
     if leaf_size < 1:
         raise _tree_error(f"invalid leaf_size {leaf_size}")
+    sides = box_sides(boxsize)
 
     dim = pos.shape[1]
     node_level: List[int] = []
@@ -528,12 +555,14 @@ def build_naive_radius_tree(
         n_particles=n,
         n_nodes=len(node_level),
         leaf_size=int(leaf_size),
-        boxsize=float(boxsize) if boxsize is not None else 0.0,
+        boxsize=tuple(float(v) for v in sides),
         is_leaf=np.asarray(is_leaf, dtype=bool),
     )
-    if tree.boxsize > 0:
-        tree.node_lo[root] = 0.0
-        tree.node_hi[root] = tree.boxsize
+    sides = box_sides(tree.boxsize)
+    pmin = pos.min(axis=0)
+    pmax = pos.max(axis=0)
+    tree.node_lo[root] = np.where(sides > 0.0, 0.0, pmin)
+    tree.node_hi[root] = np.where(sides > 0.0, sides, pmax)
     _fill_boxes(tree)
     check_tree_invariants(tree)
     return tree

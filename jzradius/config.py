@@ -84,19 +84,20 @@ def normalize_boxsize_lengths(
 def normalize_boxsize(
     boxsize: float | tuple[float, float, float] | None, periodic: bool = True
 ) -> float:
-    """Return the scalar box side used by the cubic kernels.
+    """Return the scalar box side for legacy scalar-box callers.
 
-    The v1 kernels assume a cubic box, so a 3-vector is accepted only when all
-    three sides are equal.  ``periodic=False`` disables the wrap and yields
-    ``0.0``, which the kernels already read as "no minimum image".  Use
-    :func:`normalize_boxsize_lengths` when the rectangular geometry is needed.
+    A 3-vector is accepted only when all three sides are equal; rectangular
+    boxes use :func:`normalize_boxsize_lengths`.  ``periodic=False`` disables
+    the wrap and yields ``0.0``.
     """
     sides = normalize_boxsize_lengths(boxsize, periodic)
     if not periodic:
         return 0.0
     if not (sides[0] == sides[1] == sides[2]):
         raise RadiusConfigError(
-            "anisotropic boxsize is not supported yet by the cubic kernels; "
+            "normalize_boxsize does not support anisotropic boxsize; it "
+            "requires a cubic box.  Use normalize_boxsize_lengths for "
+            "rectangular boxes; "
             f"got {tuple(sides.tolist())}"
         )
     return float(sides[0])

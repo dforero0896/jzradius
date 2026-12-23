@@ -24,8 +24,9 @@ struct WorkItem {
 
 inline jzradius::Params decode_params(
     int64_t n_q, int64_t n_s, int32_t n_bins, int32_t n_work, int32_t self_query,
-    int32_t unique_pairs, int32_t mode, double r_max, double boxsize,
-    double temperature, double soft_alpha, double eps, double r_safe,
+    int32_t unique_pairs, int32_t mode, double r_max, double boxsize_x,
+    double boxsize_y, double boxsize_z, double temperature, double soft_alpha,
+    double eps, double r_safe,
     double pair_scale, int32_t n_ells = 1, int32_t ell_max = 0,
     int32_t los = jzradius::kLosZ, int32_t n_bins2 = 0,
     int32_t rp_pi = 0, int32_t soft_axes = 1, int32_t soft_theta = 0,
@@ -41,7 +42,9 @@ inline jzradius::Params decode_params(
   p.unique_pairs = unique_pairs;
   p.mode = mode;
   p.r_max = r_max;
-  p.boxsize = boxsize;
+  p.boxsize[0] = boxsize_x;
+  p.boxsize[1] = boxsize_y;
+  p.boxsize[2] = boxsize_z;
   p.temperature = temperature;
   p.soft_alpha = soft_alpha;
   p.eps = eps;
@@ -82,12 +85,13 @@ inline bool pair_distance(const T* q, const T* s, const jzradius::Params& p,
                           double d[3], double* r) {
   // Same division-free minimum image as the CUDA kernels (bit-identical to
   // `mic_component`), so the CPU mirror exercises the arithmetic the GPU runs.
-  const double inv_box = p.boxsize > 0.0 ? 1.0 / p.boxsize : 0.0;
   double r2 = 0.0;
   for (int k = 0; k < 3; ++k) {
+    const double L = p.boxsize[k];
+    const double inv_box = L > 0.0 ? 1.0 / L : 0.0;
     d[k] = jzradius::mic_component_fast(static_cast<double>(q[k]) -
                                             static_cast<double>(s[k]),
-                                        p.boxsize, inv_box);
+                                        L, inv_box);
     r2 += d[k] * d[k];
   }
   if (r2 > p.r_max * p.r_max) return false;
@@ -108,7 +112,6 @@ template <typename T>
 inline bool leaf_image(double* shift, const T* qpos, const T* spos,
                        const WorkItem& item, const jzradius::Params& p) {
   shift[0] = shift[1] = shift[2] = 0.0;
-  if (p.boxsize <= 0.0) return true;  // aperiodic: the zero shift is exact
   double lo[6], hi[6];
   for (int k = 0; k < 3; ++k) {
     lo[k] = DBL_MAX;
@@ -132,14 +135,18 @@ inline bool leaf_image(double* shift, const T* qpos, const T* spos,
       hi[3 + k] = std::max(hi[3 + k], v);
     }
   }
-  const double inv_box = 1.0 / p.boxsize;
   for (int k = 0; k < 3; ++k) {
+    const double L = p.boxsize[k];
+    if (L <= 0.0) {
+      shift[k] = 0.0;
+      continue;
+    }
     const double dlo = lo[k] - hi[3 + k];
     const double dhi = hi[k] - lo[3 + k];
-    const double m = std::rint(0.5 * (dlo + dhi) * inv_box);
-    if (dlo < (m - 0.5) * p.boxsize || dhi >= (m + 0.5) * p.boxsize)
+    const double m = std::rint(0.5 * (dlo + dhi) / L);
+    if (dlo < (m - 0.5) * L || dhi >= (m + 0.5) * L)
       return false;
-    shift[k] = m * p.boxsize;
+    shift[k] = m * L;
   }
   return true;
 }
@@ -413,7 +420,8 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
                              ffi::AnyBuffer ells, ffi::AnyBuffer edges2,
                              int32_t self_query,
                              int32_t unique_pairs,
-                             int32_t mode, double r_max, double boxsize,
+                             int32_t mode, double r_max, double boxsize_x,
+                             double boxsize_y, double boxsize_z,
                              double temperature, double soft_alpha, double eps,
                              double r_safe, double pair_scale,
                              int32_t max_leaf_size, int32_t n_ells,
@@ -432,9 +440,10 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
   const jzradius::Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
-      n_ells, ell_max, los, n_bins2, rp_pi, soft_axes, soft_theta,
-      s_mu, sattrs, sel_s_min, sel_s_max, sel_cos_lo, sel_cos_hi);
+      mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature, soft_alpha,
+      eps, r_safe, pair_scale, n_ells, ell_max, los, n_bins2, rp_pi,
+      soft_axes, soft_theta, s_mu, sattrs, sel_s_min, sel_s_max, sel_cos_lo,
+      sel_cos_hi);
   if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
@@ -508,7 +517,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("unique_pairs")
         .Attr<int32_t>("mode")
         .Attr<double>("r_max")
-        .Attr<double>("boxsize")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
         .Attr<double>("temperature")
         .Attr<double>("soft_alpha")
         .Attr<double>("eps")
@@ -538,7 +549,8 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
                               ffi::AnyBuffer g,
                               int32_t self_query,
                               int32_t unique_pairs, int32_t mode, double r_max,
-                              double boxsize, double temperature,
+                              double boxsize_x, double boxsize_y,
+                              double boxsize_z, double temperature,
                               double soft_alpha, double eps, double r_safe,
                               double pair_scale,
                               int32_t max_leaf_size, int32_t n_ells,
@@ -563,9 +575,10 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
   const jzradius::Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize, temperature, soft_alpha, eps, r_safe, pair_scale,
-      n_ells, ell_max, los, n_bins2, rp_pi, soft_axes, soft_theta,
-      s_mu, sattrs, sel_s_min, sel_s_max, sel_cos_lo, sel_cos_hi);
+      mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature, soft_alpha,
+      eps, r_safe, pair_scale, n_ells, ell_max, los, n_bins2, rp_pi,
+      soft_axes, soft_theta, s_mu, sattrs, sel_s_min, sel_s_max, sel_cos_lo,
+      sel_cos_hi);
   if (!check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
@@ -649,7 +662,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("unique_pairs")
         .Attr<int32_t>("mode")
         .Attr<double>("r_max")
-        .Attr<double>("boxsize")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
         .Attr<double>("temperature")
         .Attr<double>("soft_alpha")
         .Attr<double>("eps")
@@ -676,7 +691,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 
 static ffi::Error NodeBoundsCpu(ffi::AnyBuffer qlo, ffi::AnyBuffer qhi,
                                 ffi::AnyBuffer slo, ffi::AnyBuffer shi,
-                                double boxsize,
+                                double boxsize_x, double boxsize_y,
+                                double boxsize_z,
                                 ffi::Result<ffi::AnyBuffer> out) {
   const int64_t n_pairs = qlo.element_count() / 3;
   if (qlo.element_count() != 3 * n_pairs || out->element_count() != n_pairs ||
@@ -699,8 +715,9 @@ static ffi::Error NodeBoundsCpu(ffi::AnyBuffer qlo, ffi::AnyBuffer qhi,
         s1[k] = static_cast<const float*>(shi.untyped_data())[3 * idx + k];
       }
     }
+    const double box[3] = {boxsize_x, boxsize_y, boxsize_z};
     static_cast<double*>(out->untyped_data())[idx] =
-        jzradius::box_lower_bound(q0, q1, s0, s1, boxsize);
+        jzradius::box_lower_bound_axes(q0, q1, s0, s1, box);
   }
   return ffi::Error::Success();
 }
@@ -712,7 +729,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // qhi
         .Arg<ffi::AnyBuffer>()  // slo
         .Arg<ffi::AnyBuffer>()  // shi
-        .Attr<double>("boxsize")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
         .Ret<ffi::AnyBuffer>());
 
 // ---------------------------------------------------------------------------

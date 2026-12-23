@@ -238,8 +238,8 @@ an optional `pole=(ells, los)` axis or a `mu=(edges, los)` second axis,
 and sky-table `Particles` (`positions_type="rdd"/"rd"`), always with plain
 weights.  `k`, jackknife splits, spin/bitwise weights and `count3` are not
 implemented; the wrappers raise `NotImplementedError` instead of silently
-counting something else.  An anisotropic `boxsize` also raises: the kernels
-currently assume a cubic box.  `theta` selections are on stored *unit* vectors
+counting something else.  Rectangular `boxsize` (three positive sides) is
+supported, including non-periodic axes via `periodic=False`; `theta` selections are on stored *unit* vectors
 (use `positions_type="rd"`/`"rdd"`), and `mu`-axis counts are hard-only (soft
 soft kernels work on `s`, `theta` and `(rp, pi)`).
 

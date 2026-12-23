@@ -15,6 +15,7 @@ from .config import (
     validate_bin_edges,
     validate_ells,
     validate_los,
+    validate_r_max,
 )
 from .errors import RadiusConfigError
 from .math import (
@@ -146,10 +147,8 @@ def reference_histogram(
         if r_max is None:
             r_max = default_r_max(centers, temperature)
     r_max = float(r_max)
-    if not (0.0 < r_max < float(boxsize) / 2.0):
-        raise RadiusConfigError(
-            f"r_max={r_max} must satisfy 0 < r_max < boxsize/2={float(boxsize) / 2.0}"
-        )
+    if np.any(np.asarray(boxsize, dtype=np.float64) > 0.0):
+        validate_r_max(r_max, boxsize, True)
 
     nq, ns = int(pos_q.shape[0]), int(pos_s.shape[0])
     if weights_query is not None:
@@ -233,10 +232,8 @@ def reference_multipoles(
     if r_max is None:
         r_max = float(edges[-1])
     r_max = float(r_max)
-    if boxsize > 0.0 and not (0.0 < r_max < float(boxsize) / 2.0):
-        raise RadiusConfigError(
-            f"r_max={r_max} must satisfy 0 < r_max < boxsize/2={float(boxsize) / 2.0}"
-        )
+    if np.any(np.asarray(boxsize, dtype=np.float64) > 0.0):
+        validate_r_max(r_max, boxsize, True)
 
     if weights_query is not None:
         weights_query = jnp.asarray(weights_query, dtype=pos_q.dtype)

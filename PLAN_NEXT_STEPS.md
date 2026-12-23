@@ -1,10 +1,9 @@
 # Next steps after M8 (frontend completion)
 
-State: M8 is implemented, built (CPU + CUDA sm_89), tested, committed and
-pushed (`main` = `e31d139`).  M9 is in progress: M9.0 (plan hygiene), M9.1
-(rectangular geometry helpers in `config.py`/`math.py`) and M9.2 (per-axis
-rectangular pruning/traversal) are implemented on disk and GPU-tested; M9.3
-(rectangular pair kernels) is next.
+State: M9.1-M9.3 (rectangular box geometry: helpers, per-axis pruning and
+traversal, pair kernels, selections, soft/anisotropic paths and the cucount
+frontend) are implemented, built for CPU + CUDA sm_89, tested on GPU and
+committed.  `main` includes M8 (`e31d139`) through M9.3.
 
 Verification already done for M8:
 
@@ -22,10 +21,12 @@ Verification already done for M8:
 1. Done: commit M8 (code, tests, docs, `PLAN_MULTIPOLES.md`, this file).
 2. Done: spot-check the oracle harness.
 3. Done: update `docs/benchmarks.md` only if a benchmark number changes.
-4. Done: M9.1 GPU tests (`tests/test_box_geometry.py` 11 passed) and M9.2
-   GPU tests (`tests/test_traverse_planes.py tests/test_box_geometry.py
-   tests/test_periodic.py` all passed on `gn01`; both artifacts rebuilt).
-   Next: M9.3 (rectangular pair kernels).
+4. Done: M9.1 GPU tests (`tests/test_box_geometry.py`), M9.2 GPU tests and
+   M9.3 rectangular-box tests (`tests/test_anisotropic_box.py` 14 passed,
+   plus anomalous multipole/theta/rp_pi/frontend/soft/hygiene regression:
+   144 passed on `gn01`; both artifacts rebuilt).
+   Next: M10 (frontend parity: `k`, splits, non-plain weights) or M11
+   (performance), per the roadmap.
 
 ## 2. Open work / follow-ups (in rough priority)
 
