@@ -194,7 +194,7 @@ def test_unsupported_requests_raise():
         BinAttrs(s=np.linspace(1.0, 10.0, 5), mu=[0.0, 1.0])
     with pytest.raises(RadiusConfigError, match="mu is the second axis"):
         BinAttrs(mu=([0.0, 1.0], "z"))
-    with pytest.raises(NotImplementedError, match="k-space"):
+    with pytest.raises(RadiusConfigError, match="k is the second axis"):
         BinAttrs(k=np.linspace(0.0, 1.0, 5))
     with pytest.raises(NotImplementedError, match="soft_norm"):
         count2_soft(p, battrs=b, mattrs=m, soft_norm="softmax")

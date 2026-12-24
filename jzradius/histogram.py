@@ -430,8 +430,8 @@ def _sharded_hist_core(
     soft_alpha, boxsize,
     r_max, leaf_size, mode, max_work_items, has_wq, has_ws, mesh, exchange,
     ells=(0,), los=6, centers2=None, soft_axes=1, theta_soft=0,
-    s_mu=0, sattrs=0, sel_s_min=0.0, sel_s_max=0.0, sel_cos_lo=-1.0,
-    sel_cos_hi=1.0,
+    s_mu=0, k_axis=0, sattrs=0, sel_s_min=0.0, sel_s_max=0.0,
+    sel_cos_lo=-1.0, sel_cos_hi=1.0,
 ):
     """Two-point counts over a device mesh (plan Phases 1-2).
 
@@ -557,8 +557,8 @@ def _sharded_hist_core(
             # placeholder zeros(0) operand must never reach it.
             centers2,
             int(soft_axes), int(theta_soft),
-            int(s_mu), int(sattrs), float(sel_s_min), float(sel_s_max),
-            float(sel_cos_lo), float(sel_cos_hi),
+            int(s_mu), int(k_axis), int(sattrs), float(sel_s_min),
+            float(sel_s_max), float(sel_cos_lo), float(sel_cos_hi),
         )
         return jax.lax.psum(counts, axis)
 
@@ -611,13 +611,15 @@ def _radius_softmax_histogram_impl(
     boxsize = tuple(float(v) for v in normalize_boxsize_lengths(boxsize, periodic))
     ells_t = validate_ells(ells)
     los = validate_los(los)
-    if binning not in ("s", "theta", "rp_pi", "s_mu"):
+    if binning not in ("s", "theta", "rp_pi", "s_mu", "s_k"):
         raise RadiusConfigError(f"unknown binning {binning!r}")
     # Theta's angular axis travels in `bin_edges2` too, so the two-axis flags
     # come from `binning` (set by the public entry point), not merely from an
     # array being present.
     s_mu = binning == "s_mu"
-    rp_pi = bin_edges2 is not None and not theta_soft and not s_mu
+    k_axis = binning == "s_k"
+    rp_pi = (bin_edges2 is not None and not theta_soft and not s_mu
+             and not k_axis)
     if rp_pi:
         if ells_t:
             raise NotImplementedError(
@@ -666,10 +668,6 @@ def _radius_softmax_histogram_impl(
                 "binning='s_mu' supports mode='hard' only; the soft kernel is "
                 "one-dimensional in the separation"
             )
-        if ells_t:
-            raise NotImplementedError(
-                "binning='s_mu' does not combine with ells yet"
-            )
         if bin_edges is None or bin_edges2 is None:
             raise RadiusConfigError(
                 "binning='s_mu' requires bin_edges (s) and bin_edges2 (mu)"
@@ -689,6 +687,35 @@ def _radius_softmax_histogram_impl(
             raise RadiusConfigError("mu edges must lie in [-1, 1]")
         bin_edges = s_e
         bin_edges2 = mu_e
+        if r_max is None:
+            r_max = float(s_e[-1])
+    if k_axis:
+        if mode != "hard":
+            raise NotImplementedError(
+                "binning='s_k' supports mode='hard' only"
+            )
+        if bin_edges is None or bin_edges2 is None:
+            raise RadiusConfigError(
+                "binning='s_k' requires bin_edges (s) and bin_edges2 (k values)"
+            )
+        s_e = _float_array_eager(bin_edges)
+        k_v = _float_array_eager(bin_edges2)
+        if (s_e.ndim != 1 or s_e.size < 2 or not np.all(np.isfinite(s_e))
+                or np.any(np.diff(s_e) <= 0)):
+            raise RadiusConfigError(
+                "s edges must be a finite, strictly increasing 1-D array"
+            )
+        if (k_v.ndim != 1 or k_v.size < 1 or not np.all(np.isfinite(k_v))
+                or np.any(np.diff(k_v) <= 0)):
+            raise RadiusConfigError(
+                "k values must be a finite, strictly increasing 1-D array"
+            )
+        if s_e[0] < 0.0:
+            raise RadiusConfigError("s edges must be non-negative")
+        if k_v[0] < 0.0:
+            raise RadiusConfigError("k values must be non-negative")
+        bin_edges = s_e
+        bin_edges2 = k_v
         if r_max is None:
             r_max = float(s_e[-1])
 
@@ -809,7 +836,8 @@ def _radius_softmax_histogram_impl(
             mesh=sharding_mesh, exchange=exchange,
             ells=ells_t or (0,), los=LOS_CODES[los], centers2=centers2,
             soft_axes=int(soft_axes), theta_soft=int(theta_soft),
-            s_mu=int(s_mu), sattrs=int(sattrs), sel_s_min=float(sel_s_min),
+            s_mu=int(s_mu), k_axis=int(k_axis), sattrs=int(sattrs),
+            sel_s_min=float(sel_s_min),
             sel_s_max=float(sel_s_max), sel_cos_lo=float(sel_cos_lo),
             sel_cos_hi=float(sel_cos_hi),
         )
@@ -840,6 +868,7 @@ def _radius_softmax_histogram_impl(
         int(soft_axes),
         int(theta_soft),
         int(s_mu),
+        int(k_axis),
         int(sattrs),
         float(sel_s_min),
         float(sel_s_max),
@@ -935,7 +964,10 @@ def radius_softmax_histogram(
     ``mu`` edges in ``[-1, 1]``; the result has shape ``(n_s, n_mu)`` with
     ``slot = i_s * n_mu + i_mu`` and ``r_max = bin_edges[-1]``.  For a
     self-correlation an unordered pair stores half in each orientation's
-    ``mu`` bin, exactly like ``rp_pi``'s ``pi`` split.
+    ``mu`` bin, exactly like ``rp_pi``'s ``pi`` split.  Supplying ``ells``
+    adds the hard pole axis and returns ``(n_s, n_mu, len(ells))`` (squeezed
+    to ``(n_s, n_mu)`` for one order), with each pair contributing
+    ``(2l+1) P_l(mu)``; only weight gradients are non-zero.
 
     ``selection_s=(min, max)`` and ``selection_theta=(min, max)`` (degrees)
     restrict which pairs are counted, before any binning and in every mode:
@@ -980,7 +1012,7 @@ def radius_softmax_histogram(
     call is traced, so ``r_max`` must be explicit, and ``max_work_items`` and
     the derived frontier ceiling describe **one device**.
     """
-    if binning not in ("s", "theta", "rp_pi", "s_mu"):
+    if binning not in ("s", "theta", "rp_pi", "s_mu", "s_k"):
         raise RadiusConfigError(f"unknown binning {binning!r}")
     sattrs_code = 0
     sel_s_min = sel_s_max = 0.0
@@ -1015,8 +1047,8 @@ def radius_softmax_histogram(
         sattrs_code |= 2
         sel_cos_lo = float(np.cos(np.radians(hi)))
         sel_cos_hi = 2.0 if lo <= 0.0 else float(np.cos(np.radians(lo)))
-    # The theta path derives its own angular axis below; only `rp_pi`/`s_mu`
-    # take a user-supplied second edge array.
+    # The theta path derives its own angular axis below; only `rp_pi`/`s_mu`/
+    # `s_k` take a user-supplied second axis array.
     user_edges2 = bin_edges2
     soft_axes_code = 1
     theta_soft = 0
@@ -1177,10 +1209,6 @@ def radius_softmax_histogram(
                 "binning='s_mu' supports mode='hard' only; the soft kernel is "
                 "one-dimensional in the separation"
             )
-        if ells is not None:
-            raise NotImplementedError(
-                "binning='s_mu' does not combine with ells yet"
-            )
         if bin_edges is None:
             raise RadiusConfigError("binning='s_mu' requires bin_edges (s edges)")
         if _is_tracer(bin_edges) or _is_tracer(bin_edges2):
@@ -1205,6 +1233,43 @@ def radius_softmax_histogram(
         r_max = float(s_e[-1])
         if soft_pad:
             raise NotImplementedError("soft_pad does not apply to s/mu binning")
+        soft_axes_code = 1
+        theta_soft = 0
+
+    if binning == "s_k":
+        if user_edges2 is None:
+            raise RadiusConfigError(
+                "binning='s_k' requires bin_edges2 (k values)"
+            )
+        if mode != "hard":
+            raise NotImplementedError("binning='s_k' supports mode='hard' only")
+        if bin_edges is None:
+            raise RadiusConfigError("binning='s_k' requires bin_edges (s edges)")
+        if _is_tracer(bin_edges) or _is_tracer(bin_edges2):
+            raise RadiusConfigError(
+                "binning='s_k' needs concrete edges for the r_max bound"
+            )
+        s_e = _float_array_eager(bin_edges)
+        k_v = _float_array_eager(bin_edges2)
+        if (s_e.ndim != 1 or s_e.size < 2 or not np.all(np.isfinite(s_e))
+                or np.any(np.diff(s_e) <= 0)):
+            raise RadiusConfigError(
+                "s edges must be a finite, strictly increasing 1-D array"
+            )
+        if (k_v.ndim != 1 or k_v.size < 1 or not np.all(np.isfinite(k_v))
+                or np.any(np.diff(k_v) <= 0)):
+            raise RadiusConfigError(
+                "k values must be a finite, strictly increasing 1-D array"
+            )
+        if s_e[0] < 0.0:
+            raise RadiusConfigError("s edges must be non-negative")
+        if k_v[0] < 0.0:
+            raise RadiusConfigError("k values must be non-negative")
+        bin_edges = s_e
+        bin_edges2 = k_v
+        r_max = float(s_e[-1])
+        if soft_pad:
+            raise NotImplementedError("soft_pad does not apply to s/k binning")
         soft_axes_code = 1
         theta_soft = 0
 
@@ -1243,9 +1308,9 @@ def radius_softmax_histogram(
         else:
             n_low = 0
 
-    if binning not in ("rp_pi", "theta", "s_mu") and user_edges2 is not None:
+    if binning not in ("rp_pi", "theta", "s_mu", "s_k") and user_edges2 is not None:
         raise RadiusConfigError(
-            "bin_edges2 is only valid with binning='rp_pi' or 's_mu'"
+            "bin_edges2 is only valid with binning='rp_pi', 's_mu' or 's_k'"
         )
     result = _radius_softmax_histogram_impl(
         pos_query,
@@ -1286,7 +1351,7 @@ def radius_softmax_histogram(
 
 @partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(5, 31)),
+    nondiff_argnums=tuple(range(5, 32)),
 )
 def _hist_core(
     pos_q,
@@ -1315,6 +1380,7 @@ def _hist_core(
     soft_axes=1,
     theta_soft=0,
     s_mu=0,
+    k_axis=0,
     sattrs=0,
     sel_s_min=0.0,
     sel_s_max=0.0,
@@ -1325,8 +1391,8 @@ def _hist_core(
         pos_q, pos_s, wq, ws, centers, self_query, pair_convention, temperature,
         soft_alpha, boxsize, r_max, leaf_size, mode, max_work_items, has_wq,
         has_ws, fold_ws_into_wq, fold_wq_into_ws, plane_num_totals,
-        unique_cross, ells, los, edges2, soft_axes, theta_soft, s_mu, sattrs,
-        sel_s_min, sel_s_max, sel_cos_lo, sel_cos_hi,
+        unique_cross, ells, los, edges2, soft_axes, theta_soft, s_mu, k_axis,
+        sattrs, sel_s_min, sel_s_max, sel_cos_lo, sel_cos_hi,
     )[0]
 
 
@@ -1357,6 +1423,7 @@ def _hist_core_fwd(
     soft_axes=1,
     theta_soft=0,
     s_mu=0,
+    k_axis=0,
     sattrs=0,
     sel_s_min=0.0,
     sel_s_max=0.0,
@@ -1571,13 +1638,19 @@ def _hist_core_fwd(
     n_ells = len(ells)
     ell_max = int(max(ells))
     s_mu_b = bool(s_mu)
-    rp_pi = edges2 is not None and not theta_soft and not s_mu_b
-    two_axis = rp_pi or s_mu_b
+    k_axis_b = bool(k_axis)
+    rp_pi = (edges2 is not None and not theta_soft and not s_mu_b
+             and not k_axis_b)
+    two_axis = rp_pi or s_mu_b or k_axis_b
     if two_axis:
         edges2 = jnp.asarray(edges2, dtype=pos_q.dtype)
-        # Edges for hard/gaussian, centres for softmax (see `_impl`).
-        n_bins2 = int(edges2.shape[0]) - (
-            0 if mode == "softmax" and rp_pi else 1)
+        # Edges for hard/gaussian, centres for softmax (see `_impl`).  The k
+        # axis carries explicit wavenumber values, so its length is n_bins2.
+        if k_axis_b:
+            n_bins2 = int(edges2.shape[0])
+        else:
+            n_bins2 = int(edges2.shape[0]) - (
+                0 if mode == "softmax" and rp_pi else 1)
     else:
         n_bins2 = 0
     params = ffi.build_params(
@@ -1605,6 +1678,7 @@ def _hist_core_fwd(
         soft_axes=int(soft_axes),
         soft_theta=int(theta_soft),
         s_mu=int(s_mu_b),
+        k_axis=int(k_axis_b),
         sattrs=int(sattrs),
         sel_s_min=float(sel_s_min),
         sel_s_max=float(sel_s_max),
@@ -1623,7 +1697,12 @@ def _hist_core_fwd(
         edges2=edges2,
     )
     if two_axis:
-        hist = hist.reshape(n_bins, n_bins2)
+        if (s_mu_b or k_axis_b) and (ell_max > 0 or n_ells > 1):
+            hist = hist.reshape(n_bins, n_bins2, n_ells)
+            if n_ells == 1:
+                hist = hist[:, :, 0]
+        else:
+            hist = hist.reshape(n_bins, n_bins2)
     else:
         hist = hist.reshape(n_bins, n_ells)
         if n_ells == 1:
@@ -1676,6 +1755,7 @@ def _hist_core_bwd(
     soft_axes,
     theta_soft,
     s_mu,
+    k_axis,
     sattrs,
     sel_s_min,
     sel_s_max,
@@ -1691,11 +1771,19 @@ def _hist_core_bwd(
     g = jnp.asarray(g, dtype=q_sorted.dtype)
     n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
     s_mu_b = bool(s_mu)
-    rp_pi_b = edges2 is not None and not theta_soft and not s_mu_b
-    if rp_pi_b or s_mu_b:
-        n_bins2 = int(edges2.shape[0]) - (
-            0 if mode == "softmax" and rp_pi_b else 1)
-        g = g.reshape(n_bins * n_bins2)
+    k_axis_b = bool(k_axis)
+    rp_pi_b = (edges2 is not None and not theta_soft and not s_mu_b
+               and not k_axis_b)
+    if rp_pi_b or s_mu_b or k_axis_b:
+        if k_axis_b:
+            n_bins2 = int(edges2.shape[0])
+        else:
+            n_bins2 = int(edges2.shape[0]) - (
+                0 if mode == "softmax" and rp_pi_b else 1)
+        ells_t = tuple(int(e) for e in ells)
+        multi = ((s_mu_b or k_axis_b)
+                 and (len(ells_t) > 1 or max(ells_t) > 0))
+        g = g.reshape(n_bins * n_bins2 * (len(ells_t) if multi else 1))
     else:
         n_bins2 = 0
         g = g.reshape(n_bins * len(ells))

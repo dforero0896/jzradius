@@ -43,8 +43,9 @@ inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
                             int32_t ell_max, int32_t los, int32_t n_bins2,
                             int32_t rp_pi, int32_t soft_axes = 1,
                             int32_t soft_theta = 0, int32_t s_mu = 0,
-                            int32_t sattrs = 0, double sel_s_min = 0.0,
-                            double sel_s_max = 0.0, double sel_cos_lo = -1.0,
+                            int32_t k_axis = 0, int32_t sattrs = 0,
+                            double sel_s_min = 0.0, double sel_s_max = 0.0,
+                            double sel_cos_lo = -1.0,
                             double sel_cos_hi = 1.0) {
   Params p;
   p.n_q = n_q;
@@ -72,6 +73,7 @@ inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
   p.soft_axes = soft_axes;
   p.soft_theta = soft_theta;
   p.s_mu = s_mu;
+  p.k_axis = k_axis;
   p.sattrs = sattrs;
   p.sel_s_min = sel_s_min;
   p.sel_s_max = sel_s_max;
@@ -324,9 +326,19 @@ __device__ __forceinline__ void forward_pairs(
               dist, d, qv, sv, centers, p.n_bins, edges2, p.n_bins2, p.los,
               a, p.pair_scale, sh_hist, sym);
         } else if (p.s_mu) {
-          jzradius::accumulate_pair_forward_s_mu<T>(
+          if (p.ell_max > 0 || p.n_ells > 1) {
+            jzradius::accumulate_pair_forward_s_mu_multi<T>(
+                dist, d, qv, sv, centers, p.n_bins, edges2, p.n_bins2, p.los,
+                ells, p.n_ells, p.ell_max, a, p.pair_scale, sh_hist, sym);
+          } else {
+            jzradius::accumulate_pair_forward_s_mu<T>(
+                dist, d, qv, sv, centers, p.n_bins, edges2, p.n_bins2, p.los,
+                a, p.pair_scale, sh_hist, sym);
+          }
+        } else if (p.k_axis) {
+          jzradius::accumulate_pair_forward_k_multi<T>(
               dist, d, qv, sv, centers, p.n_bins, edges2, p.n_bins2, p.los,
-              a, p.pair_scale, sh_hist, sym);
+              ells, p.n_ells, p.ell_max, a, p.pair_scale, sh_hist, sym);
         } else if (p.ell_max == 0 && p.n_ells <= 1) {
           const int b = jzradius::hard_bin(dist, centers, p.n_bins);
           if (b >= 0) atomicAdd(&sh_hist[b], a * p.pair_scale);
@@ -621,9 +633,29 @@ __device__ __forceinline__ void backward_pairs(
           qv[k] = static_cast<double>(qpos[3 * wi + k]);
           sv[k] = static_cast<double>(spos[3 * wj + k]);
         }
-        jzradius::accumulate_pair_backward_s_mu<T>(
+        if (p.ell_max > 0 || p.n_ells > 1) {
+          jzradius::accumulate_pair_backward_s_mu_multi<T>(
+              dist, d, qv, sv, centers, p.n_bins, edges2, p.n_bins2, p.los,
+              ells, p.n_ells, p.ell_max, wq_sel, ws_sel, p.pair_scale, sh.g,
+              gwq + wi, gws + wj, p.unique_pairs);
+        } else {
+          jzradius::accumulate_pair_backward_s_mu<T>(
+              dist, d, qv, sv, centers, p.n_bins, edges2, p.n_bins2, p.los,
+              wq_sel, ws_sel, p.pair_scale, sh.g, gwq + wi, gws + wj,
+              p.unique_pairs);
+        }
+        continue;
+      }
+      if (p.mode == jzradius::kModeHard && p.k_axis) {
+        double qv[3], sv[3];
+        for (int k = 0; k < 3; ++k) {
+          qv[k] = static_cast<double>(qpos[3 * wi + k]);
+          sv[k] = static_cast<double>(spos[3 * wj + k]);
+        }
+        jzradius::accumulate_pair_backward_k_multi<T>(
             dist, d, qv, sv, centers, p.n_bins, edges2, p.n_bins2, p.los,
-            wq_sel, ws_sel, p.pair_scale, sh.g, gwq + wi, gws + wj,
+            ells, p.n_ells, p.ell_max, wq_sel, ws_sel, p.pair_scale, sh.g,
+            gwq + wi, gws + wj, gpos_q + 3 * wi, gpos_s + 3 * wj,
             p.unique_pairs);
         continue;
       }
@@ -891,9 +923,9 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                               int32_t ell_max, int32_t los, int32_t n_bins2,
                               int32_t rp_pi, int32_t soft_axes,
                               int32_t soft_theta, int32_t s_mu,
-                              int32_t sattrs, double sel_s_min,
-                              double sel_s_max, double sel_cos_lo,
-                              double sel_cos_hi,
+                              int32_t k_axis, int32_t sattrs,
+                              double sel_s_min, double sel_s_max,
+                              double sel_cos_lo, double sel_cos_hi,
                               ffi::Result<ffi::AnyBuffer> hist) {
   const int32_t n_bins =
       (mode == jzradius::kModeHard || mode == jzradius::kModeGaussian)
@@ -904,8 +936,8 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
       mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature, soft_alpha,
       eps, r_safe, pair_scale, max_leaf_size, n_ells, ell_max, los, n_bins2,
-      rp_pi, soft_axes, soft_theta, s_mu, sattrs, sel_s_min, sel_s_max,
-      sel_cos_lo, sel_cos_hi);
+      rp_pi, soft_axes, soft_theta, s_mu, k_axis, sattrs, sel_s_min,
+      sel_s_max, sel_cos_lo, sel_cos_hi);
   if (max_leaf_size <= 0 ||
       !check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
@@ -919,6 +951,8 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                           (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
       (p.s_mu && edges2.element_count() !=
                      static_cast<int64_t>(p.n_bins2) + 1) ||
+      (p.k_axis && edges2.element_count() !=
+                       static_cast<int64_t>(p.n_bins2)) ||
       (p.soft_theta && edges2.element_count() !=
                       static_cast<int64_t>(p.n_bins) +
                           (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
@@ -1004,6 +1038,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("soft_axes")
         .Attr<int32_t>("soft_theta")
         .Attr<int32_t>("s_mu")
+        .Attr<int32_t>("k_axis")
         .Attr<int32_t>("sattrs")
         .Attr<double>("sel_s_min")
         .Attr<double>("sel_s_max")
@@ -1028,9 +1063,9 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                                int32_t ell_max, int32_t los, int32_t n_bins2,
                                int32_t rp_pi, int32_t soft_axes,
                                int32_t soft_theta, int32_t s_mu,
-                               int32_t sattrs, double sel_s_min,
-                               double sel_s_max, double sel_cos_lo,
-                               double sel_cos_hi,
+                               int32_t k_axis, int32_t sattrs,
+                               double sel_s_min, double sel_s_max,
+                               double sel_cos_lo, double sel_cos_hi,
                                ffi::Result<ffi::AnyBuffer> gpos_q,
                                ffi::Result<ffi::AnyBuffer> gpos_s,
                                ffi::Result<ffi::AnyBuffer> gwq,
@@ -1047,8 +1082,8 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
       mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature, soft_alpha,
       eps, r_safe, pair_scale, max_leaf_size, n_ells, ell_max, los, n_bins2,
-      rp_pi, soft_axes, soft_theta, s_mu, sattrs, sel_s_min, sel_s_max,
-      sel_cos_lo, sel_cos_hi);
+      rp_pi, soft_axes, soft_theta, s_mu, k_axis, sattrs, sel_s_min,
+      sel_s_max, sel_cos_lo, sel_cos_hi);
   if (max_leaf_size <= 0 ||
       !check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
@@ -1062,6 +1097,8 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                           (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
       (p.s_mu && edges2.element_count() !=
                      static_cast<int64_t>(p.n_bins2) + 1) ||
+      (p.k_axis && edges2.element_count() !=
+                       static_cast<int64_t>(p.n_bins2)) ||
       (p.soft_theta && edges2.element_count() !=
                       static_cast<int64_t>(p.n_bins) +
                           (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
@@ -1159,6 +1196,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("soft_axes")
         .Attr<int32_t>("soft_theta")
         .Attr<int32_t>("s_mu")
+        .Attr<int32_t>("k_axis")
         .Attr<int32_t>("sattrs")
         .Attr<double>("sel_s_min")
         .Attr<double>("sel_s_max")

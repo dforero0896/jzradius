@@ -434,17 +434,17 @@ def test_types_selection_attrs_match_raw_call():
 def test_s_mu_validation():
     boxsize = 50.0
     pos, _, s_edges, mu_edges, w, _ = _setup(40, boxsize, 71)
-    # soft modes, multipoles and padding are refused loudly.
+    # multipoles are served; soft modes and padding are refused loudly.
     with pytest.raises(NotImplementedError):
         radius_softmax_histogram(
             pos, bin_edges=s_edges, bin_edges2=mu_edges, binning="s_mu",
             boxsize=boxsize, mode="gaussian",
         )
-    with pytest.raises(NotImplementedError):
-        radius_softmax_histogram(
-            pos, bin_edges=s_edges, bin_edges2=mu_edges, binning="s_mu",
-            boxsize=boxsize, mode="hard", ells=(0, 2),
-        )
+    with_poles = radius_softmax_histogram(
+        pos, bin_edges=s_edges, bin_edges2=mu_edges, binning="s_mu",
+        boxsize=boxsize, mode="hard", ells=(0, 2),
+    )
+    assert with_poles.shape == (s_edges.size - 1, mu_edges.size - 1, 2)
     with pytest.raises(NotImplementedError):
         radius_softmax_histogram(
             pos, bin_edges=s_edges, bin_edges2=mu_edges, binning="s_mu",
@@ -468,10 +468,15 @@ def test_s_mu_validation():
     # types frontend rejections
     with pytest.raises(RadiusConfigError):
         BinAttrs(mu=(mu_edges, "z"))
-    with pytest.raises(NotImplementedError):
-        BinAttrs(s=s_edges, mu=(mu_edges, "z"), pole=((0, 2), "z"))
     with pytest.raises(RadiusConfigError):
         BinAttrs(s=s_edges, mu=(np.linspace(-2.0, 1.0, 6), "z"))
+    # (s, mu, pole) shares one line of sight.
+    b_mu_pole = BinAttrs(s=s_edges, mu=(mu_edges, "z"),
+                         pole=((0, 2), "z"))
+    assert b_mu_pole.axis == "s_mu"
+    assert b_mu_pole.pole == ((0, 2), "z")
+    with pytest.raises(RadiusConfigError, match="share one line of sight"):
+        BinAttrs(s=s_edges, mu=(mu_edges, "z"), pole=((0, 2), "y"))
     p = Particles(positions=pos, weights=w)
     b = BinAttrs(s=s_edges, mu=(mu_edges, "z"))
     m = MeshAttrs(boxsize=boxsize, battrs=b)

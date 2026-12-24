@@ -162,17 +162,18 @@ class BinAttrs:
     ``BinAttrs(s=edges, pole=(ells, los))`` adds cucount's pole axis: ``ells``
     must be strictly increasing orders in ``[0, 8]`` and ``los`` one of
     ``'x'``, ``'y'``, ``'z'``, ``'midpoint'``, ``'firstpoint'``, ``'endpoint'``.
-    A pole axis needs the separation axis; ``mu`` as a binning axis and ``k``
-    are rejected.  Edges must be finite and strictly increasing, as in cucount.
+    A pole axis can be combined with ``mu`` (``(s, mu, pole)``); it needs the
+    separation axis.  ``BinAttrs(s=edges, k=values, pole=(ells, los))`` adds
+    cucount's wavenumber second axis: ``k`` holds explicit, strictly increasing
+    non-negative wavenumbers and requires a pole axis, with ``ells`` limited to
+    cucount's supported even orders ``{0, 2, 4}``.  The ``tree`` output has
+    shape ``(n_s, n_k, n_ells)`` (squeezed for one order).  ``k`` cannot be
+    combined with ``mu``, ``theta`` or ``(rp, pi)``.  Edges must be finite and
+    strictly increasing, as in cucount.
     """
 
     def __init__(self, s=None, mu=None, pole=None, theta=None, rp=None, pi=None,
                  k=None, **kwargs):
-        if k is not None:
-            raise NotImplementedError(
-                "k-space binning (BinAttrs(k=...)) is not implemented; see "
-                "PLAN_MULTIPOLES.md for the remaining frontend gaps"
-            )
         if kwargs:
             raise NotImplementedError(
                 f"unsupported BinAttrs arguments: {sorted(kwargs)}"
@@ -183,6 +184,19 @@ class BinAttrs:
                 "BinAttrs(s=edges, mu=(mu_edges, los))"
             )
         has_rp = rp is not None or pi is not None
+        if k is not None and s is None:
+            raise RadiusConfigError(
+                "k is the second axis of the s binning: pass "
+                "BinAttrs(s=edges, k=values, pole=(ells, los))"
+            )
+        if k is not None and (mu is not None or theta is not None or has_rp):
+            raise RadiusConfigError(
+                "k cannot be combined with mu, theta or (rp, pi)"
+            )
+        if k is not None and pole is None:
+            raise RadiusConfigError(
+                "k binning requires pole=(ells, los)"
+            )
         if has_rp and (rp is None or pi is None):
             raise RadiusConfigError("rp and pi must be given together")
         if mu is not None and (theta is not None or has_rp):
@@ -198,6 +212,7 @@ class BinAttrs:
         self.rp = None
         self.pi = None
         self.mu = None
+        self.k = None
         self.los = None
         if s is not None:
             self.s = self._edges_array(s, "s")
@@ -205,12 +220,10 @@ class BinAttrs:
                 mu_edges, mu_los = self._projection_axis(mu, "mu")
                 if mu_edges[0] < -1.0 or mu_edges[-1] > 1.0:
                     raise RadiusConfigError("mu edges must lie in [-1, 1]")
-                if pole is not None:
-                    raise NotImplementedError(
-                        "a pole axis cannot yet be combined with the mu axis"
-                    )
                 self.mu = mu_edges
                 self.los = validate_los(mu_los)
+            if k is not None:
+                self.k = self._k_values_array(k)
         elif theta is not None:
             edges = self._edges_array(theta, "theta")
             if edges[0] < 0.0 or edges[-1] > 180.0:
@@ -243,7 +256,21 @@ class BinAttrs:
                 raise RadiusConfigError(
                     f"pole must be (ells, los), got {pole!r}"
                 ) from exc
-            self.pole = (validate_ells(ells), validate_los(los))
+            pole_ells = validate_ells(ells)
+            pole_los = validate_los(los)
+            if self.mu is not None and pole_los != self.los:
+                raise RadiusConfigError(
+                    "mu and pole must share one line of sight, got "
+                    f"{self.los!r} and {pole_los!r}"
+                )
+            if self.k is not None:
+                unsupported = [int(e) for e in pole_ells if int(e) not in (0, 2, 4)]
+                if unsupported:
+                    raise NotImplementedError(
+                        "k binning supports cucount's even pole orders "
+                        f"0, 2 and 4 only; got {unsupported}"
+                    )
+            self.pole = (pole_ells, pole_los)
 
     @staticmethod
     def _edges_array(value, name):
@@ -258,6 +285,21 @@ class BinAttrs:
             )
         return edges
 
+    @staticmethod
+    def _k_values_array(value):
+        k_arr = np.asarray(value, dtype=np.float64)
+        if k_arr.ndim != 1 or k_arr.size < 1:
+            raise RadiusConfigError(
+                "k must be a 1-D array of explicit wavenumber values"
+            )
+        if not np.all(np.isfinite(k_arr)) or np.any(np.diff(k_arr) <= 0):
+            raise RadiusConfigError(
+                "k values must be finite and strictly increasing"
+            )
+        if k_arr[0] < 0.0:
+            raise RadiusConfigError("k values must be non-negative")
+        return k_arr
+
     @classmethod
     def _projection_axis(cls, value, name):
         try:
@@ -271,6 +313,8 @@ class BinAttrs:
     @property
     def axis(self) -> str:
         if self.s is not None:
+            if self.k is not None:
+                return "s_k"
             return "s_mu" if self.mu is not None else "s"
         return "theta" if self.theta is not None else "rp_pi"
 
@@ -280,6 +324,8 @@ class BinAttrs:
             return (self.rp, self.pi)
         if self.axis == "s_mu":
             return (self.s, self.mu)
+        if self.axis == "s_k":
+            return self.s
         return self.s if self.s is not None else self.theta
 
     def _two_axis(self):
@@ -290,6 +336,16 @@ class BinAttrs:
         return None
 
     def edges(self, name=None):
+        if self.axis == "s_k":
+            pairs = {
+                "s": np.stack([self.s[:-1], self.s[1:]], axis=-1),
+                "k": self.k,
+            }
+            if name is None:
+                return pairs
+            if name not in pairs:
+                raise KeyError(name)
+            return pairs[name]
         two = self._two_axis()
         if two is not None:
             n1, e1, n2, e2 = two
@@ -310,6 +366,14 @@ class BinAttrs:
         return np.stack([edges[:-1], edges[1:]], axis=-1)
 
     def coords(self, names=None):
+        if self.axis == "s_k":
+            centres = {
+                "s": 0.5 * (self.s[:-1] + self.s[1:]),
+                "k": self.k,
+            }
+            if names is None:
+                return centres
+            return [centres[name] for name in names]
         two = self._two_axis()
         if two is not None:
             n1, e1, n2, e2 = two
@@ -338,11 +402,13 @@ class BinAttrs:
 
     @property
     def n_bins2(self) -> int:
-        """Second-axis bins for ``rp_pi``/``s_mu`` (0 for 1-D axes)."""
+        """Second-axis bins for ``rp_pi``/``s_mu``/``s_k`` (0 for 1-D axes)."""
         if self.axis == "rp_pi":
             return int(self.pi.size - 1)
         if self.axis == "s_mu":
             return int(self.mu.size - 1)
+        if self.axis == "s_k":
+            return int(self.k.size)
         return 0
 
 
@@ -491,8 +557,22 @@ def _to_count2(*, counts, norm, battrs, attrs, ells=None):
     import lsstypes as types
 
     axis = getattr(battrs, "axis", "s")
-    shape = counts.shape if ells is None else counts.shape[:-1]
-    norm = norm * jnp.ones(shape, dtype=jnp.asarray(counts).dtype)
+    ells_t = None if ells is None else tuple(int(e) for e in ells)
+    if ells_t is not None and len(ells_t) > 1:
+        if counts.shape[-1] != len(ells_t):
+            raise RadiusConfigError(
+                f"pole axis has {len(ells_t)} orders but counts end in "
+                f"{counts.shape[-1]}"
+            )
+        base_shape = counts.shape[:-1]
+        poles_counts = [counts[..., ill] for ill in range(len(ells_t))]
+    elif ells_t is not None:
+        base_shape = counts.shape
+        poles_counts = [counts]
+    else:
+        base_shape = counts.shape
+        poles_counts = None
+    norm = norm * jnp.ones(base_shape, dtype=jnp.asarray(counts).dtype)
     if axis == "rp_pi":
         rp_c = 0.5 * (battrs.rp[:-1] + battrs.rp[1:])
         pi_c = 0.5 * (battrs.pi[:-1] + battrs.pi[1:])
@@ -509,9 +589,7 @@ def _to_count2(*, counts, norm, battrs, attrs, ells=None):
     if axis == "s_mu":
         s_c = 0.5 * (battrs.s[:-1] + battrs.s[1:])
         mu_c = 0.5 * (battrs.mu[:-1] + battrs.mu[1:])
-        return types.Count2(
-            counts=counts,
-            norm=norm,
+        kw = dict(
             s=s_c,
             mu=mu_c,
             s_edges=np.stack([battrs.s[:-1], battrs.s[1:]], axis=-1),
@@ -519,6 +597,39 @@ def _to_count2(*, counts, norm, battrs, attrs, ells=None):
             coords=["s", "mu"],
             attrs=attrs,
         )
+        if ells_t is None:
+            return types.Count2(counts=counts, norm=norm, **kw)
+        poles = [
+            types.Count2Pole(
+                counts=poles_counts[ill],
+                norm=norm,
+                ell=ell,
+                **kw,
+            )
+            for ill, ell in enumerate(ells_t)
+        ]
+        return types.Count2Poles(poles)
+    if axis == "s_k":
+        s_c = 0.5 * (battrs.s[:-1] + battrs.s[1:])
+        kw = dict(
+            s=s_c,
+            k=battrs.k,
+            s_edges=np.stack([battrs.s[:-1], battrs.s[1:]], axis=-1),
+            coords=["s", "k"],
+            attrs=attrs,
+        )
+        if ells_t is None:
+            return types.Count2(counts=counts, norm=norm, **kw)
+        poles = [
+            types.Count2Pole(
+                counts=poles_counts[ill],
+                norm=norm,
+                ell=ell,
+                **kw,
+            )
+            for ill, ell in enumerate(ells_t)
+        ]
+        return types.Count2Poles(poles)
     edges = battrs._edges
     centres = 0.5 * (edges[:-1] + edges[1:])
     edge_pairs = np.stack([edges[:-1], edges[1:]], axis=-1)
@@ -527,19 +638,18 @@ def _to_count2(*, counts, norm, battrs, attrs, ells=None):
                   attrs=attrs)
     else:
         kw = dict(s=centres, s_edges=edge_pairs, coords=["s"], attrs=attrs)
-    if ells is not None:
+    if ells_t is not None:
         poles = [
             types.Count2Pole(
-                counts=counts[..., ill],
+                counts=poles_counts[ill],
                 norm=norm,
                 ell=int(ell),
                 **kw,
             )
-            for ill, ell in enumerate(ells)
+            for ill, ell in enumerate(ells_t)
         ]
         return types.Count2Poles(poles)
     return types.Count2(counts=counts, norm=norm, **kw)
-
 
 def _prepare(particles):
     if len(particles) == 0:
@@ -568,6 +678,7 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
     axis = getattr(battrs, "axis", "s")
     rp_pi_axis = axis == "rp_pi"
     s_mu_axis = axis == "s_mu"
+    s_k_axis = axis == "s_k"
     if not theta_axis and not rp_pi_axis and mattrs is None:
         raise RadiusConfigError("mattrs is required (with boxsize)")
     if len(particles) == 1:
@@ -596,6 +707,16 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
         r_max = float(edges[-1])
         binning = "s_mu"
         los = battrs.los
+        soft_pad = 0.0
+        soft_axes = "both"
+    elif s_k_axis:
+        edges = battrs.s
+        edges2 = battrs.k
+        boxsize = None if mattrs is None else mattrs.boxsize
+        periodic = False if mattrs is None else mattrs.periodic
+        r_max = float(edges[-1])
+        binning = "s_k"
+        los = battrs.pole[1] if battrs.pole is not None else los
         soft_pad = 0.0
         soft_axes = "both"
     elif rp_pi_axis:

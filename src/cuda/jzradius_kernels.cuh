@@ -83,6 +83,7 @@ struct Params {
   // (edges for gaussian, centres for softmax) instead of the pi edges.
   int32_t soft_theta;
   int32_t s_mu;      // 1: bin by (s, mu) instead of s; edges2 holds mu edges
+  int32_t k_axis;    // 1: hard (s, k) + pole; edges2 holds explicit k values
   int32_t sattrs;    // pair-selection bitmask: 1 = s range, 2 = cos(theta)
   double sel_s_min;
   double sel_s_max;
@@ -92,7 +93,8 @@ struct Params {
 
 // Cells in one per-block/flat histogram.
 JZ_HD inline int32_t hist_cells(const Params& p) {
-  if (p.rp_pi || p.s_mu) return p.n_bins * p.n_bins2;
+  if (p.rp_pi) return p.n_bins * p.n_bins2;
+  if (p.s_mu || p.k_axis) return p.n_bins * p.n_bins2 * p.n_ells;
   return p.n_bins * p.n_ells;
 }
 
@@ -123,6 +125,77 @@ JZ_HD inline void legendre_deriv_all(double mu, int lmax, const double* P,
     dP[l] = ((2.0 * l - 1.0) * (P[l - 1] + mu * dP[l - 1]) -
              (l - 1.0) * dP[l - 2]) /
             static_cast<double>(l);
+  }
+}
+
+// Spherical Bessel j_l(x) and its derivative for the orders cucount's
+// `get_bessel` evaluates (even ell 0, 2, 4).  Other orders return zero, as in
+// cucount's default switch branch; the frontend rejects them for the k axis.
+JZ_HD inline double spherical_bessel(int ell, double x) {
+  if (x < 0.1) {
+    const double x2 = x * x;
+    switch (ell) {
+      case 0:
+        return 1.0 - x2 / 6.0 + x2 * x2 / 120.0 -
+               x2 * x2 * x2 / 5040.0;
+      case 2:
+        return x2 / 15.0 - x2 * x2 / 210.0 + x2 * x2 * x2 / 11340.0;
+      case 4:
+        return x2 * x2 / 945.0 - x2 * x2 * x2 / 10395.0;
+      default:
+        return 0.0;
+    }
+  }
+  const double invx = 1.0 / x;
+  const double invx2 = invx * invx;
+  switch (ell) {
+    case 0:
+      return sin(x) * invx;
+    case 2:
+      return (3.0 * invx2 - 1.0) * sin(x) * invx -
+             3.0 * cos(x) * invx2;
+    case 4: {
+      const double invx3 = invx2 * invx;
+      const double invx4 = invx2 * invx2;
+      return 5.0 * (2.0 * invx2 - 21.0 * invx4) * cos(x) +
+             (invx - 45.0 * invx3 + 105.0 * invx2 * invx3) * sin(x);
+    }
+    default:
+      return 0.0;
+  }
+}
+
+JZ_HD inline double spherical_bessel_deriv(int ell, double x) {
+  if (x < 0.1) {
+    const double x2 = x * x;
+    switch (ell) {
+      case 0:
+        return -x / 3.0 + x * x2 / 30.0 - x * x2 * x2 / 840.0;
+      case 2:
+        return 2.0 * x / 15.0 - 2.0 * x * x2 / 105.0 +
+               x * x2 * x2 / 1890.0;
+      case 4:
+        return 4.0 * x * x2 / 945.0 - 6.0 * x * x2 * x2 / 10395.0;
+      default:
+        return 0.0;
+    }
+  }
+  const double invx = 1.0 / x;
+  const double invx2 = invx * invx;
+  const double invx3 = invx2 * invx;
+  const double invx4 = invx2 * invx2;
+  switch (ell) {
+    case 0:
+      return (x * cos(x) - sin(x)) * invx2;
+    case 2:
+      return (9.0 * invx3 - invx) * cos(x) +
+             (4.0 * invx2 - 9.0 * invx4) * sin(x);
+    case 4:
+      return (invx - 65.0 * invx3 + 525.0 * invx4 * invx) * cos(x) +
+             (-11.0 * invx2 + 240.0 * invx4 - 525.0 * invx4 * invx2) *
+                 sin(x);
+    default:
+      return 0.0;
   }
 }
 
@@ -801,6 +874,73 @@ JZ_HD inline void accumulate_pair_forward_s_mu(
   if (k >= 0) atomic_add<TG>(hist + k, static_cast<TG>(scale));
 }
 
+// Hard `(s, mu)` with a pole axis: the layout is
+//   slot(i_s, i_mu, i_l) = ((i_s * n_mu + i_mu) * n_ells) + i_l
+// and each pair contributes (2l+1) P_l(mu).  Like the plain `(s, mu)` path
+// the bins are piecewise constant, so only the weight cotangents are non-zero.
+template <typename T, typename TC, typename TG>
+JZ_HD inline void accumulate_pair_forward_s_mu_multi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* s_edges, int n_s, const TC* mu_edges, int n_mu, int32_t los,
+    const int32_t* ells, int n_ells, int ell_max, double pair_weight,
+    double pair_scale, TG* hist, bool symmetrise) {
+  const int i1 = hard_bin(r, s_edges, n_s);
+  if (i1 < 0) return;
+  const int n_dir = symmetrise ? 2 : 1;
+  const double avg = symmetrise ? 0.5 : 1.0;
+  const double scale = pair_weight * pair_scale;
+  for (int dir = 0; dir < n_dir; ++dir) {
+    const double dd[3] = {dir ? -d[0] : d[0], dir ? -d[1] : d[1],
+                          dir ? -d[2] : d[2]};
+    const double* qq = dir ? s : q;
+    const double* ss = dir ? q : s;
+    const double mu = clamp_unit(pair_mu(dd, qq, ss, los, r, nullptr));
+    const int i2 = hard_bin(mu, mu_edges, n_mu);
+    if (i2 < 0) continue;
+    double P[kMaxEll + 1];
+    legendre_all<kMaxEll + 1>(mu, ell_max, P);
+    const int base = (i1 * n_mu + i2) * n_ells;
+    for (int ill = 0; ill < n_ells; ++ill) {
+      const int l = ells[ill];
+      atomic_add<TG>(hist + base + ill,
+                     static_cast<TG>(avg * scale * (2.0 * l + 1.0) * P[l]));
+    }
+  }
+}
+
+template <typename T, typename TC, typename TG>
+JZ_HD inline void accumulate_pair_backward_s_mu_multi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* s_edges, int n_s, const TC* mu_edges, int n_mu, int32_t los,
+    const int32_t* ells, int n_ells, int ell_max, double wq, double ws,
+    double pair_scale, const TG* g, T* gwq, T* gws, bool symmetrise) {
+  const int i1 = hard_bin(r, s_edges, n_s);
+  if (i1 < 0) return;
+  const int n_dir = symmetrise ? 2 : 1;
+  const double avg = symmetrise ? 0.5 : 1.0;
+  double gk = 0.0;
+  for (int dir = 0; dir < n_dir; ++dir) {
+    const double dd[3] = {dir ? -d[0] : d[0], dir ? -d[1] : d[1],
+                          dir ? -d[2] : d[2]};
+    const double* qq = dir ? s : q;
+    const double* ss = dir ? q : s;
+    const double mu = clamp_unit(pair_mu(dd, qq, ss, los, r, nullptr));
+    const int i2 = hard_bin(mu, mu_edges, n_mu);
+    if (i2 < 0) continue;
+    double P[kMaxEll + 1];
+    legendre_all<kMaxEll + 1>(mu, ell_max, P);
+    const int base = (i1 * n_mu + i2) * n_ells;
+    double A = 0.0;
+    for (int ill = 0; ill < n_ells; ++ill) {
+      const int l = ells[ill];
+      A += (2.0 * l + 1.0) * static_cast<double>(g[base + ill]) * P[l];
+    }
+    gk += avg * A;
+  }
+  atomic_add<T>(gwq, static_cast<T>(pair_scale * ws * gk));
+  atomic_add<T>(gws, static_cast<T>(pair_scale * wq * gk));
+}
+
 template <typename T, typename TC, typename TG>
 JZ_HD inline void accumulate_pair_backward_s_mu(
     double r, const double d[3], const double q[3], const double s[3],
@@ -824,6 +964,111 @@ JZ_HD inline void accumulate_pair_backward_s_mu(
   }
   atomic_add<T>(gwq, static_cast<T>(pair_scale * ws * gk));
   atomic_add<T>(gws, static_cast<T>(pair_scale * wq * gk));
+}
+
+// --- Hard (s, k) with a pole axis ------------------------------------------
+//
+// ``k`` is an explicit list of wavenumbers, not edges; the output layout is
+//   slot(i_s, i_k, i_l) = ((i_s * n_k + i_k) * n_ells) + i_l
+// with the cucount factor
+//   (-1)^(l/2) (2l+1) P_l(mu) j_l(k r)
+// (only even orders 0, 2, 4 are evaluated by cucount's get_bessel; the
+// frontend rejects any other order before reaching the kernel).  As with
+// (s, mu), an unordered pair is averaged over both orientations.
+template <typename T, typename TC, typename TG>
+JZ_HD inline void accumulate_pair_forward_k_multi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* s_edges, int n_s, const TC* k_vals, int n_k, int32_t los,
+    const int32_t* ells, int n_ells, int ell_max, double pair_weight,
+    double pair_scale, TG* hist, bool symmetrise) {
+  const int i1 = hard_bin(r, s_edges, n_s);
+  if (i1 < 0) return;
+  const int n_dir = symmetrise ? 2 : 1;
+  const double avg = symmetrise ? 0.5 : 1.0;
+  const double scale = pair_weight * pair_scale;
+  for (int dir = 0; dir < n_dir; ++dir) {
+    const double dd[3] = {dir ? -d[0] : d[0], dir ? -d[1] : d[1],
+                          dir ? -d[2] : d[2]};
+    const double* qq = dir ? s : q;
+    const double* ss = dir ? q : s;
+    const double mu = clamp_unit(pair_mu(dd, qq, ss, los, r, nullptr));
+    double P[kMaxEll + 1];
+    legendre_all<kMaxEll + 1>(mu, ell_max, P);
+    for (int ik = 0; ik < n_k; ++ik) {
+      const double kv = static_cast<double>(k_vals[ik]);
+      const double x = kv * r;
+      const int base = (i1 * n_k + ik) * n_ells;
+      for (int ill = 0; ill < n_ells; ++ill) {
+        const int l = ells[ill];
+        const double sign = (((l / 2) & 1) ? -1.0 : 1.0);
+        const double jb = spherical_bessel(l, x);
+        const double factor =
+            sign * (2.0 * l + 1.0) * P[l] * jb;
+        atomic_add<TG>(hist + base + ill,
+                       static_cast<TG>(avg * scale * factor));
+      }
+    }
+  }
+}
+
+template <typename T, typename TC, typename TG>
+JZ_HD inline void accumulate_pair_backward_k_multi(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* s_edges, int n_s, const TC* k_vals, int n_k, int32_t los,
+    const int32_t* ells, int n_ells, int ell_max, double wq, double ws,
+    double pair_scale, const TG* g, T* gwq, T* gws, T* gpos_q, T* gpos_s,
+    bool symmetrise) {
+  const int i1 = hard_bin(r, s_edges, n_s);
+  if (i1 < 0) return;
+  const int n_dir = symmetrise ? 2 : 1;
+  const double h = symmetrise ? 0.5 : 1.0;
+  for (int dir = 0; dir < n_dir; ++dir) {
+    const double dd[3] = {dir ? -d[0] : d[0], dir ? -d[1] : d[1],
+                          dir ? -d[2] : d[2]};
+    const double* qq = dir ? s : q;
+    const double* ss = dir ? q : s;
+    const double wq_c = dir ? ws : wq;
+    const double ws_c = dir ? wq : ws;
+    LosGrad grad;
+    const double mu = pair_mu(dd, qq, ss, los, r, &grad);
+    double P[kMaxEll + 1], dP[kMaxEll + 1];
+    legendre_all<kMaxEll + 1>(mu, ell_max, P);
+    legendre_deriv_all<kMaxEll + 1>(mu, ell_max, P, dP);
+    double A = 0.0, Dmu = 0.0, Dr = 0.0;
+    for (int ik = 0; ik < n_k; ++ik) {
+      const double kv = static_cast<double>(k_vals[ik]);
+      const double x = kv * r;
+      const int base = (i1 * n_k + ik) * n_ells;
+      for (int ill = 0; ill < n_ells; ++ill) {
+        const int l = ells[ill];
+        const double sign = (((l / 2) & 1) ? -1.0 : 1.0);
+        const double weight = h * sign * (2.0 * l + 1.0);
+        const double gl = static_cast<double>(g[base + ill]);
+        const double jb = spherical_bessel(l, x);
+        const double djb = spherical_bessel_deriv(l, x);
+        A += gl * weight * P[l] * jb;
+        Dmu += gl * weight * dP[l] * jb;
+        Dr += gl * weight * P[l] * kv * djb;
+      }
+    }
+    atomic_add<T>(dir ? gws : gwq, static_cast<T>(pair_scale * ws_c * A));
+    atomic_add<T>(dir ? gwq : gws, static_cast<T>(pair_scale * wq_c * A));
+    if (r > 0.0 && (Dmu != 0.0 || Dr != 0.0)) {
+      const double inv_r = 1.0 / r;
+      const double inv_r2 = inv_r * inv_r;
+      const double a = pair_scale * wq_c * ws_c;
+      T* gq_c = dir ? gpos_s : gpos_q;
+      T* gs_c = dir ? gpos_q : gpos_s;
+      for (int c = 0; c < 3; ++c) {
+        const double dmq = grad.gq[c] * inv_r - mu * dd[c] * inv_r2;
+        const double dms = grad.gs[c] * inv_r + mu * dd[c] * inv_r2;
+        const double drq = dd[c] * inv_r;
+        const double drs = -dd[c] * inv_r;
+        atomic_add<T>(gq_c + c, static_cast<T>(a * (Dmu * dmq + Dr * drq)));
+        atomic_add<T>(gs_c + c, static_cast<T>(a * (Dmu * dms + Dr * drs)));
+      }
+    }
+  }
 }
 
 // Backward contribution of one accepted pair: position and weight cotangents.
