@@ -535,7 +535,9 @@ def _sharded_hist_core(
     # in a `custom_vjp` nondiff slot, and a `shard_map` operand is a tracer
     # inside the mapped function (JAX rejects tracers there).  It is a static
     # grid anyway, so it travels in the closure.
-    def _per_device(q_, s_, wq_, ws_, c_):
+    empty_splits = jnp.zeros((0,), dtype=jnp.int32)
+
+    def _per_device(q_, s_, wq_, ws_, c_, spq_, sps_):
         if self_query:
             k = jax.lax.axis_index(axis)
             s_ = jax.lax.dynamic_slice_in_dim(s_, k * shard_len, nq_pad, axis=0)
@@ -559,15 +561,17 @@ def _sharded_hist_core(
             int(soft_axes), int(theta_soft),
             int(s_mu), int(k_axis), int(sattrs), float(sel_s_min),
             float(sel_s_max), float(sel_cos_lo), float(sel_cos_hi),
+            0, spq_, sps_,
         )
         return jax.lax.psum(counts, axis)
 
     return shard_map(
         _per_device,
         mesh=mesh,
-        in_specs=(P(axis), P(None), P(axis), P(None), P(None)),
+        in_specs=(P(axis), P(None), P(axis), P(None), P(None), P(), P()),
         out_specs=P(None),
-    )(sharded_q, s_ext, sharded_wq, ws_ext, centers)
+    )(sharded_q, s_ext, sharded_wq, ws_ext, centers, empty_splits,
+      empty_splits)
 
 
 def _radius_softmax_histogram_impl(
@@ -602,6 +606,9 @@ def _radius_softmax_histogram_impl(
     sel_s_max: float = 0.0,
     sel_cos_lo: float = -1.0,
     sel_cos_hi: float = 1.0,
+    n_splits: int = 0,
+    splits_query=None,
+    splits_source=None,
 ):
     """Internal implementation; use :func:`radius_softmax_histogram`."""
     if mode not in _MODES:
@@ -777,6 +784,48 @@ def _radius_softmax_histogram_impl(
     if has_ws and ws.shape != (ns,):
         raise RadiusConfigError("weights_source must have shape (N_source,)")
 
+    n_splits = int(n_splits)
+    if n_splits < 0:
+        raise RadiusConfigError(f"n_splits must be >= 0, got {n_splits}")
+    if n_splits > 0:
+        if mode != "hard":
+            raise NotImplementedError(
+                "split/jackknife counts support mode='hard' only"
+            )
+        if sharding_mesh is not None:
+            raise NotImplementedError(
+                "split/jackknife counts do not support sharding_mesh yet"
+            )
+        if splits_query is None or splits_source is None:
+            raise RadiusConfigError(
+                "n_splits > 0 requires splits_query and splits_source"
+            )
+        splits_q = jnp.asarray(splits_query)
+        splits_s = jnp.asarray(splits_source)
+        for name, arr, size in (("splits_query", splits_q, nq),
+                                ("splits_source", splits_s, ns)):
+            if arr.shape != (size,):
+                raise RadiusConfigError(
+                    f"{name} must have shape ({size},), got {arr.shape}"
+                )
+            if not jnp.issubdtype(arr.dtype, jnp.integer):
+                raise RadiusConfigError(f"{name} must be an integer array")
+            if not _is_tracer(arr):
+                arr_np = np.asarray(arr)
+                if np.any(arr_np < 0) or np.any(arr_np >= n_splits):
+                    raise RadiusConfigError(
+                        f"{name} labels must lie in [0, {n_splits})"
+                    )
+        splits_q = splits_q.astype(jnp.int32)
+        splits_s = splits_s.astype(jnp.int32)
+    else:
+        if splits_query is not None or splits_source is not None:
+            raise RadiusConfigError(
+                "splits_query/splits_source require n_splits > 0"
+            )
+        splits_q = jnp.zeros((0,), dtype=jnp.int32)
+        splits_s = jnp.zeros((0,), dtype=jnp.int32)
+
     # Self-query: a single weight array plays both roles.  When only one of the
     # two weight arguments is supplied the trailing weight gradient has to be
     # folded into it, because the other cotangent is None externally.
@@ -874,6 +923,9 @@ def _radius_softmax_histogram_impl(
         float(sel_s_max),
         float(sel_cos_lo),
         float(sel_cos_hi),
+        int(n_splits),
+        splits_q,
+        splits_s,
     )
 
 
@@ -906,6 +958,9 @@ def radius_softmax_histogram(
     soft_axes: str = "both",
     selection_s=None,
     selection_theta=None,
+    n_splits: int = 0,
+    splits_query=None,
+    splits_source=None,
 ):
     """Differentiable soft histogram of periodic two-point distances.
 
@@ -1343,6 +1398,9 @@ def radius_softmax_histogram(
         sel_s_max=sel_s_max,
         sel_cos_lo=sel_cos_lo,
         sel_cos_hi=sel_cos_hi,
+        n_splits=n_splits,
+        splits_query=splits_query,
+        splits_source=splits_source,
     )
     if n_bins_requested is not None:
         result = result[n_low:n_low + n_bins_requested]
@@ -1351,7 +1409,7 @@ def radius_softmax_histogram(
 
 @partial(
     jax.custom_vjp,
-    nondiff_argnums=tuple(range(5, 32)),
+    nondiff_argnums=tuple(range(5, 33)),
 )
 def _hist_core(
     pos_q,
@@ -1386,13 +1444,17 @@ def _hist_core(
     sel_s_max=0.0,
     sel_cos_lo=-1.0,
     sel_cos_hi=1.0,
+    n_splits=0,
+    splits_q=None,
+    splits_s=None,
 ):
     return _hist_core_fwd(
         pos_q, pos_s, wq, ws, centers, self_query, pair_convention, temperature,
         soft_alpha, boxsize, r_max, leaf_size, mode, max_work_items, has_wq,
         has_ws, fold_ws_into_wq, fold_wq_into_ws, plane_num_totals,
         unique_cross, ells, los, edges2, soft_axes, theta_soft, s_mu, k_axis,
-        sattrs, sel_s_min, sel_s_max, sel_cos_lo, sel_cos_hi,
+        sattrs, sel_s_min, sel_s_max, sel_cos_lo, sel_cos_hi, n_splits,
+        splits_q, splits_s,
     )[0]
 
 
@@ -1429,6 +1491,9 @@ def _hist_core_fwd(
     sel_s_max=0.0,
     sel_cos_lo=-1.0,
     sel_cos_hi=1.0,
+    n_splits=0,
+    splits_q=None,
+    splits_s=None,
 ):
     traced = _is_tracer(pos_q) or _is_tracer(pos_s)
     centers_j, r_max, config_ok = _resolve_centers_and_rmax(
@@ -1634,6 +1699,18 @@ def _hist_core_fwd(
         s_sorted = host["s_sorted"]
         wq_sorted = host["wq_sorted"]
         ws_sorted = host["ws_sorted"]
+    n_splits = int(n_splits)
+    n_blocks = 3 * n_splits if n_splits > 0 else 1
+    if n_splits > 0:
+        splits_q_sorted = jnp.take(
+            jnp.asarray(splits_q, dtype=jnp.int32), perm_q, axis=0
+        )
+        splits_s_sorted = jnp.take(
+            jnp.asarray(splits_s, dtype=jnp.int32), perm_s, axis=0
+        )
+    else:
+        splits_q_sorted = jnp.zeros((0,), dtype=jnp.int32)
+        splits_s_sorted = jnp.zeros((0,), dtype=jnp.int32)
     n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
     n_ells = len(ells)
     ell_max = int(max(ells))
@@ -1670,6 +1747,7 @@ def _hist_core_fwd(
         pair_scale=pair_scale,
         max_leaf_size=leaf_eff,
         unique_cross=bool(unique_cross),
+        n_splits=n_splits,
         n_ells=n_ells,
         ell_max=ell_max,
         los=int(los),
@@ -1694,20 +1772,22 @@ def _hist_core_fwd(
     hist = ffi.forward(
         q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted, perm_q,
         params, orig_s=perm_s, ells=jnp.asarray(ells, dtype=jnp.int32),
-        edges2=edges2,
+        edges2=edges2, splits_q=splits_q_sorted, splits_s=splits_s_sorted,
     )
     if two_axis:
         if (s_mu_b or k_axis_b) and (ell_max > 0 or n_ells > 1):
-            hist = hist.reshape(n_bins, n_bins2, n_ells)
+            hist = hist.reshape(n_blocks, n_bins, n_bins2, n_ells)
             if n_ells == 1:
-                hist = hist[:, :, 0]
+                hist = hist[..., 0]
         else:
-            hist = hist.reshape(n_bins, n_bins2)
+            hist = hist.reshape(n_blocks, n_bins, n_bins2)
     else:
-        hist = hist.reshape(n_bins, n_ells)
+        hist = hist.reshape(n_blocks, n_bins, n_ells)
         if n_ells == 1:
             # A single multipole keeps the pre-multipole `(n_bins,)` shape.
-            hist = hist[:, 0]
+            hist = hist[..., 0]
+    if n_splits == 0:
+        hist = hist[0]
     bad = None
     if traced and status is not None:
         # A trace cannot raise: overflow would leave the interaction list
@@ -1729,6 +1809,8 @@ def _hist_core_fwd(
         wq_sorted,
         ws_sorted,
         bad,
+        splits_q_sorted,
+        splits_s_sorted,
     )
     return hist, res
 
@@ -1761,39 +1843,22 @@ def _hist_core_bwd(
     sel_s_max,
     sel_cos_lo,
     sel_cos_hi,
+    n_splits,
     res,
     g,
 ):
     (
         perm_q, perm_s, centers_j, work_j, params, q_sorted, s_sorted,
-        wq_sorted, ws_sorted, bad,
+        wq_sorted, ws_sorted, bad, splits_q_sorted, splits_s_sorted,
     ) = res
-    g = jnp.asarray(g, dtype=q_sorted.dtype)
-    n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
-    s_mu_b = bool(s_mu)
-    k_axis_b = bool(k_axis)
-    rp_pi_b = (edges2 is not None and not theta_soft and not s_mu_b
-               and not k_axis_b)
-    if rp_pi_b or s_mu_b or k_axis_b:
-        if k_axis_b:
-            n_bins2 = int(edges2.shape[0])
-        else:
-            n_bins2 = int(edges2.shape[0]) - (
-                0 if mode == "softmax" and rp_pi_b else 1)
-        ells_t = tuple(int(e) for e in ells)
-        multi = ((s_mu_b or k_axis_b)
-                 and (len(ells_t) > 1 or max(ells_t) > 0))
-        g = g.reshape(n_bins * n_bins2 * (len(ells_t) if multi else 1))
-    else:
-        n_bins2 = 0
-        g = g.reshape(n_bins * len(ells))
+    g = jnp.asarray(g, dtype=q_sorted.dtype).reshape(-1)
     # Hard mode goes through the same kernel: `pair_statistics` returns
     # B = C = 0 there, so coordinate cotangents vanish while the weight
     # cotangents stay the exact derivative of a count (D017).
     gq_s, gs_s, gwq_s, gws_s = ffi.backward(
         q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted, perm_q, g,
         params, orig_s=perm_s, ells=jnp.asarray(ells, dtype=jnp.int32),
-        edges2=edges2,
+        edges2=edges2, splits_q=splits_q_sorted, splits_s=splits_s_sorted,
     )
     gq = jnp.zeros_like(q_sorted).at[perm_q].add(gq_s).astype(q_sorted.dtype)
     gs = jnp.zeros_like(s_sorted).at[perm_s].add(gs_s).astype(s_sorted.dtype)
@@ -1820,7 +1885,7 @@ def _hist_core_bwd(
             gwq = None
         if not has_ws:
             gws = None
-    return gq, gs, gwq, gws, None
+    return gq, gs, gwq, gws, None, None, None
 
 
 _hist_core.defvjp(_hist_core_fwd, _hist_core_bwd)

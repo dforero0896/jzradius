@@ -61,6 +61,7 @@ struct Params {
   int32_t n_work;
   int32_t self_query;    // 1: query and source are the same particle array
   int32_t unique_pairs;  // 1: count each unordered pair once (skip j <= i)
+  int32_t n_splits;      // >0: jackknife split labels, 3*n_splits raw blocks
   int32_t mode;          // kModeSoftmax / kModeGaussian
   double r_max;
   double boxsize[3];     // per-axis lengths; <= 0 disables the wrap on that axis
@@ -96,6 +97,27 @@ JZ_HD inline int32_t hist_cells(const Params& p) {
   if (p.rp_pi) return p.n_bins * p.n_bins2;
   if (p.s_mu || p.k_axis) return p.n_bins * p.n_bins2 * p.n_ells;
   return p.n_bins * p.n_ells;
+}
+
+// Raw split counts occupy three blocks per split (ii, ij, ji).  Without split
+// labels the histogram is one flat block, exactly as before.
+JZ_HD inline int32_t hist_blocks(const Params& p) {
+  return p.n_splits > 0 ? 3 * p.n_splits : 1;
+}
+
+JZ_HD inline int32_t hist_total_cells(const Params& p) {
+  return hist_cells(p) * hist_blocks(p);
+}
+
+JZ_HD inline int32_t split_target_blocks(const Params& p, int64_t split_q,
+                                         int64_t split_s, int* blocks) {
+  if (split_q == split_s) {
+    blocks[0] = static_cast<int32_t>(split_q);
+    return 1;
+  }
+  blocks[0] = p.n_splits + static_cast<int32_t>(split_q);
+  blocks[1] = 2 * p.n_splits + static_cast<int32_t>(split_s);
+  return 2;
 }
 
 JZ_HD inline double clamp_unit(double x) {
@@ -1091,11 +1113,11 @@ JZ_HD inline void accumulate_pair_backward(double r, const double d[3],
 
   for (int k = 0; k < 3; ++k) {
     const T inc = static_cast<T>(s * d[k]);
-    gpos_q[k] += inc;
-    gpos_s[k] -= inc;
+    atomic_add<T>(gpos_q + k, inc);
+    atomic_add<T>(gpos_s + k, -inc);
   }
-  *gwq += static_cast<T>(pair_scale * ws * A);
-  *gws += static_cast<T>(pair_scale * wq * A);
+  atomic_add<T>(gwq, static_cast<T>(pair_scale * ws * A));
+  atomic_add<T>(gws, static_cast<T>(pair_scale * wq * A));
 }
 
 // --- Soft multipoles (cucount `soft_add_pole`) ------------------------------
@@ -1731,6 +1753,169 @@ JZ_HD inline PairPlan plan_pair(const NodeArrays& q, const NodeArrays& s,
                                 int32_t self_query) {
   const double b[3] = {boxsize, boxsize, boxsize};
   return plan_pair(q, s, nq, ns, r_max, prune_tol, b, self_query);
+}
+
+// --- Split/jackknife routing ------------------------------------------------
+//
+// Each directed pair orientation is dispatched to one or two raw blocks.  With
+// no split labels (p.n_splits == 0) callers keep their existing fast paths; the
+// helpers below are only used when split labels are present.
+
+template <typename T, typename TG, typename TC>
+JZ_HD inline void accumulate_pair_forward_dispatch(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* centers, const TC* edges2, const int32_t* ells,
+    const Params& p, double pair_weight, TG* hist, bool symmetrise) {
+  if (p.mode == kModeHard) {
+    if (p.rp_pi) {
+      accumulate_pair_forward_rp_pi<T, TC, TG>(
+          r, d, q, s, centers, p.n_bins, edges2, p.n_bins2, p.los,
+          pair_weight, p.pair_scale, hist, symmetrise);
+    } else if (p.s_mu) {
+      if (p.ell_max > 0 || p.n_ells > 1) {
+        accumulate_pair_forward_s_mu_multi<T, TC, TG>(
+            r, d, q, s, centers, p.n_bins, edges2, p.n_bins2, p.los, ells,
+            p.n_ells, p.ell_max, pair_weight, p.pair_scale, hist, symmetrise);
+      } else {
+        accumulate_pair_forward_s_mu<T, TC, TG>(
+            r, d, q, s, centers, p.n_bins, edges2, p.n_bins2, p.los,
+            pair_weight, p.pair_scale, hist, symmetrise);
+      }
+    } else if (p.k_axis) {
+      accumulate_pair_forward_k_multi<T, TC, TG>(
+          r, d, q, s, centers, p.n_bins, edges2, p.n_bins2, p.los, ells,
+          p.n_ells, p.ell_max, pair_weight, p.pair_scale, hist, symmetrise);
+    } else if (p.ell_max > 0 || p.n_ells > 1) {
+      accumulate_pair_forward_multi<T, TG, TC>(
+          r, d, q, s, centers, p.n_bins, p.los, ells, p.n_ells, p.ell_max,
+          pair_weight, p.pair_scale, hist, symmetrise);
+    } else {
+      const int k = hard_bin(r, centers, p.n_bins);
+      if (k >= 0) {
+        atomic_add<TG>(hist + k,
+                       static_cast<TG>(pair_weight * p.pair_scale));
+      }
+    }
+    return;
+  }
+  if (p.rp_pi) {
+    accumulate_pair_forward_soft_rp_pi<T, TG, TC>(
+        r, d, q, s, centers, p.n_bins, edges2, p.n_bins2, p.los,
+        p.temperature, p.soft_alpha, p.mode, p.soft_axes, pair_weight,
+        p.pair_scale, hist, symmetrise);
+    return;
+  }
+  if (p.soft_theta) {
+    accumulate_pair_forward_soft_theta<T, TG, TC>(
+        r, edges2, p.n_bins, p.temperature, p.soft_alpha, p.mode,
+        pair_weight, p.pair_scale, hist);
+    return;
+  }
+  if (p.ell_max > 0 || p.n_ells > 1) {
+    accumulate_pair_forward_soft_multi<T, TG, TC>(
+        r, d, q, s, centers, p.n_bins, p.temperature, p.soft_alpha, p.mode,
+        p.los, ells, p.n_ells, p.ell_max, pair_weight, p.pair_scale, hist,
+        symmetrise);
+    return;
+  }
+  accumulate_pair_forward<T, TC>(
+      r, centers, p.n_bins, p.temperature, p.soft_alpha, p.mode, pair_weight,
+      p.pair_scale, hist);
+}
+
+template <typename T, typename TG, typename TC>
+JZ_HD inline void accumulate_pair_backward_dispatch(
+    double r, const double d[3], const double q[3], const double s[3],
+    const TC* centers, const TC* edges2, const int32_t* ells,
+    const Params& p, double wq, double ws, const TG* g, T* gpos_q,
+    T* gpos_s, T* gwq, T* gws, bool symmetrise) {
+  if (p.mode == kModeHard) {
+    if (p.rp_pi) {
+      accumulate_pair_backward_rp_pi<T, TC, TG>(
+          r, d, q, s, centers, p.n_bins, edges2, p.n_bins2, p.los, wq, ws,
+          p.pair_scale, g, gwq, gws, symmetrise);
+    } else if (p.s_mu) {
+      if (p.ell_max > 0 || p.n_ells > 1) {
+        accumulate_pair_backward_s_mu_multi<T, TC, TG>(
+            r, d, q, s, centers, p.n_bins, edges2, p.n_bins2, p.los, ells,
+            p.n_ells, p.ell_max, wq, ws, p.pair_scale, g, gwq, gws,
+            symmetrise);
+      } else {
+        accumulate_pair_backward_s_mu<T, TC, TG>(
+            r, d, q, s, centers, p.n_bins, edges2, p.n_bins2, p.los, wq, ws,
+            p.pair_scale, g, gwq, gws, symmetrise);
+      }
+    } else if (p.k_axis) {
+      accumulate_pair_backward_k_multi<T, TC, TG>(
+          r, d, q, s, centers, p.n_bins, edges2, p.n_bins2, p.los, ells,
+          p.n_ells, p.ell_max, wq, ws, p.pair_scale, g, gwq, gws, gpos_q,
+          gpos_s, symmetrise);
+    } else if (p.ell_max > 0 || p.n_ells > 1) {
+      accumulate_pair_backward_multi<T, TG, TC>(
+          r, d, q, s, centers, p.n_bins, p.los, ells, p.n_ells, p.ell_max,
+          wq, ws, p.pair_scale, g, gpos_q, gpos_s, gwq, gws, symmetrise);
+    } else {
+      accumulate_pair_backward<T, TC>(
+          r, d, centers, p.n_bins, p.temperature, p.soft_alpha, p.mode, wq,
+          ws, p.pair_scale, g, gpos_q, gpos_s, gwq, gws);
+    }
+    return;
+  }
+  if (p.rp_pi) {
+    accumulate_pair_backward_soft_rp_pi<T, TG, TC>(
+        r, d, q, s, centers, p.n_bins, edges2, p.n_bins2, p.los,
+        p.temperature, p.soft_alpha, p.mode, p.soft_axes, wq, ws,
+        p.pair_scale, g, gpos_q, gpos_s, gwq, gws, symmetrise);
+    return;
+  }
+  if (p.soft_theta) {
+    accumulate_pair_backward_soft_theta<T, TG, TC>(
+        r, d, edges2, p.n_bins, p.temperature, p.soft_alpha, p.mode, wq, ws,
+        p.pair_scale, g, gpos_q, gpos_s, gwq, gws);
+    return;
+  }
+  if (p.ell_max > 0 || p.n_ells > 1) {
+    accumulate_pair_backward_soft_multi<T, TG, TC>(
+        r, d, q, s, centers, p.n_bins, p.temperature, p.soft_alpha, p.mode,
+        p.los, ells, p.n_ells, p.ell_max, wq, ws, p.pair_scale, g, gpos_q,
+        gpos_s, gwq, gws, symmetrise);
+    return;
+  }
+  accumulate_pair_backward<T, TC>(
+      r, d, centers, p.n_bins, p.temperature, p.soft_alpha, p.mode, wq, ws,
+      p.pair_scale, g, gpos_q, gpos_s, gwq, gws);
+}
+
+template <typename T, typename TG, typename TC>
+JZ_HD inline void forward_pair_split_dispatch(
+    double r, const double d[3], const double q[3], const double s[3],
+    int64_t split_q, int64_t split_s, const TC* centers, const TC* edges2,
+    const int32_t* ells, const Params& p, double pair_weight, TG* hist) {
+  int blocks[2];
+  const int n = split_target_blocks(p, split_q, split_s, blocks);
+  const int cells = hist_cells(p);
+  for (int t = 0; t < n; ++t) {
+    accumulate_pair_forward_dispatch<T, TG, TC>(
+        r, d, q, s, centers, edges2, ells, p, pair_weight,
+        hist + static_cast<int64_t>(blocks[t]) * cells, false);
+  }
+}
+
+template <typename T, typename TG, typename TC>
+JZ_HD inline void backward_pair_split_dispatch(
+    double r, const double d[3], const double q[3], const double s[3],
+    int64_t split_q, int64_t split_s, const TC* centers, const TC* edges2,
+    const int32_t* ells, const Params& p, double wq, double ws, const TG* g,
+    T* gpos_q, T* gpos_s, T* gwq, T* gws) {
+  int blocks[2];
+  const int n = split_target_blocks(p, split_q, split_s, blocks);
+  const int cells = hist_cells(p);
+  for (int t = 0; t < n; ++t) {
+    accumulate_pair_backward_dispatch<T, TG, TC>(
+        r, d, q, s, centers, edges2, ells, p, wq, ws,
+        g + static_cast<int64_t>(blocks[t]) * cells, gpos_q, gpos_s, gwq,
+        gws, false);
+  }
 }
 
 }  // namespace jzradius

@@ -167,12 +167,16 @@ keeps it differentiable through the conversion.
 The shim is deliberately narrow, and every unsupported request raises instead
 of being ignored:
 
-* `k` as a binning axis raises; `s`, `theta`, `(rp, pi)` and `(s, mu)` are
-  served;
+* `s`, `theta`, `(rp, pi)`, `(s, mu)` and hard `(s, k)` (with `pole`) are
+  served; `k` without `s`, soft `(s, k)`, and `k` combined with `mu`/`theta`/
+  `rp_pi` raise;
 * rectangular `boxsize` (three sides) is served, including `periodic=False`
   (with the `r_max < min(L)/2` rule dropped); an angular mesh is not;
-* no jackknife splits (`spattrs` with `nsplits`), spin/bitwise weights
-  (`wattrs`), `exchange`, or sharding;
+* hard jackknife splits are served via `Particles(splits=...)` and
+  `spattrs=SplitAttrs(mode="jackknife", nsplits=N)`, returning an
+  `lsstypes.Count2Jackknife` (`ii`/`ij`/`ji` blocks, per-realisation norms and
+  `wsum`); soft counts, `count2_soft`, and spin/bitwise weights (`wattrs`),
+  `exchange` or sharding remain unsupported;
 * no `count3`;
 * `lsstypes` containers are not pytrees, so a function that returns one cannot
   be `jax.jit`-ed.  Under `jit` use the array API

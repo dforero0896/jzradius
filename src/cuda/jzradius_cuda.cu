@@ -34,7 +34,8 @@ struct WorkItem {
 
 inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
                             int32_t n_work, int32_t self_query,
-                            int32_t unique_pairs, int32_t mode, double r_max,
+                            int32_t unique_pairs, int32_t n_splits,
+                            int32_t mode, double r_max,
                             double boxsize_x, double boxsize_y,
                             double boxsize_z, double temperature,
                             double soft_alpha, double eps,
@@ -54,6 +55,7 @@ inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
   p.n_work = n_work;
   p.self_query = self_query;
   p.unique_pairs = unique_pairs;
+  p.n_splits = n_splits;
   p.mode = mode;
   p.r_max = r_max;
   p.boxsize[0] = boxsize_x;
@@ -229,8 +231,10 @@ __device__ __forceinline__ void forward_pairs(
     const T* __restrict__ spos, const C* __restrict__ centers,
     const T* __restrict__ wq, const T* __restrict__ ws,
     const int32_t* __restrict__ orig, const int32_t* __restrict__ orig_s,
+    const int32_t* __restrict__ splits_q,
+    const int32_t* __restrict__ splits_s,
     const int32_t* __restrict__ ells, const C* __restrict__ edges2,
-    const SharedLeaf& sh, double* sh_hist,
+    const SharedLeaf& sh, double* sh_hist, T* __restrict__ g_hist,
     int s_count, bool use_shared, const Params& p, const double inv_box[3],
     double r_max2) {
   for (int64_t i = item.q0 + threadIdx.x; i < item.q1; i += blockDim.x) {
@@ -308,9 +312,14 @@ __device__ __forceinline__ void forward_pairs(
                       static_cast<double>(qi[1]),
                       static_cast<double>(qi[2])};
       double sv[3] = {sx, sy, sz};
+      int64_t sq_lab = p.n_splits > 0 ? splits_q[i] : 0;
+      int64_t ss_lab = p.n_splits > 0 ? splits_s[j] : 0;
       if (p.self_query && p.unique_pairs && orig_i > orig_j) {
         wq_sel = use_shared ? sh.wq[t] : static_cast<double>(wq[j]);
         ws_sel = static_cast<double>(ws[i]);
+        const int64_t stmp = sq_lab;
+        sq_lab = ss_lab;
+        ss_lab = stmp;
         for (int k = 0; k < 3; ++k) {
           d[k] = -d[k];
           const double tmp = qv[k];
@@ -319,6 +328,18 @@ __device__ __forceinline__ void forward_pairs(
         }
       }
       const double a = wq_sel * ws_sel;
+      if (p.n_splits > 0) {
+        jzradius::forward_pair_split_dispatch<T, T, C>(
+            dist, d, qv, sv, sq_lab, ss_lab, centers, edges2, ells, p, a,
+            g_hist);
+        if (p.self_query && p.unique_pairs) {
+          const double dd1[3] = {-d[0], -d[1], -d[2]};
+          jzradius::forward_pair_split_dispatch<T, T, C>(
+              dist, dd1, sv, qv, ss_lab, sq_lab, centers, edges2, ells, p, a,
+              g_hist);
+        }
+        continue;
+      }
       if (p.mode == jzradius::kModeHard) {
         const bool sym = p.unique_pairs;
         if (p.rp_pi) {
@@ -417,6 +438,8 @@ __global__ void forward_kernel_bins(const T* __restrict__ qpos,
                                     const T* __restrict__ ws,
                                     const int32_t* __restrict__ orig,
                                     const int32_t* __restrict__ orig_s,
+                                    const int32_t* __restrict__ splits_q,
+                                    const int32_t* __restrict__ splits_s,
                                     const int32_t* __restrict__ ells,
                                     const C* __restrict__ edges2, Params p,
                                     T* __restrict__ hist) {
@@ -524,12 +547,12 @@ __global__ void forward_kernel_bins(const T* __restrict__ qpos,
   const double r_max2 = p.r_max * p.r_max;
   if (uniform) {
     forward_pairs<T, C, true>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                              ells, edges2, sh, sh_hist, s_count, use_shared,
-                              p, inv_box, r_max2);
+                              splits_q, splits_s, ells, edges2, sh, sh_hist,
+                              hist, s_count, use_shared, p, inv_box, r_max2);
   } else {
     forward_pairs<T, C, false>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                               ells, edges2, sh, sh_hist, s_count, use_shared,
-                               p, inv_box, r_max2);
+                               splits_q, splits_s, ells, edges2, sh, sh_hist,
+                               hist, s_count, use_shared, p, inv_box, r_max2);
   }
   __syncthreads();
   for (int b = threadIdx.x; b < n_cells; b += blockDim.x) {
@@ -548,8 +571,10 @@ __device__ __forceinline__ void backward_pairs(
     const T* __restrict__ spos, const C* __restrict__ centers,
     const T* __restrict__ wq, const T* __restrict__ ws,
     const int32_t* __restrict__ orig, const int32_t* __restrict__ orig_s,
+    const int32_t* __restrict__ splits_q,
+    const int32_t* __restrict__ splits_s,
     const int32_t* __restrict__ ells, const C* __restrict__ edges2,
-    const SharedLeaf& sh, int s_count,
+    const SharedLeaf& sh, const T* __restrict__ g_global, int s_count,
     bool use_shared, const Params& p, const double inv_box[3],
     double r_max2, T* __restrict__ gpos_q,
     T* __restrict__ gpos_s, T* __restrict__ gwq, T* __restrict__ gws) {
@@ -599,18 +624,42 @@ __device__ __forceinline__ void backward_pairs(
         if (!jzradius::pair_selected(p, sqrt(r2), qraw, sraw)) continue;
       }
 
-      double A = 0.0, B = 0.0, C = 0.0;
+      double a_val = 0.0, b_val = 0.0, c_val = 0.0;
       double wq_sel = wq_i;
       double ws_sel = use_shared ? sh.ws[t] : static_cast<double>(ws[j]);
       int64_t wi = i, wj = j;
+      int64_t sq_lab = p.n_splits > 0 ? splits_q[i] : 0;
+      int64_t ss_lab = p.n_splits > 0 ? splits_s[j] : 0;
       if (p.self_query && p.unique_pairs &&
           orig_i > orig_j) {
         wq_sel = use_shared ? sh.wq[t] : static_cast<double>(wq[j]);
         ws_sel = ws_i;
         wi = j;
         wj = i;
+        const int64_t stmp = sq_lab;
+        sq_lab = ss_lab;
+        ss_lab = stmp;
         // Roles are now (query = j, source = i); flip d to stay q_wi - s_wj.
         for (int k = 0; k < 3; ++k) d[k] = -d[k];
+      }
+      if (p.n_splits > 0) {
+        double qv[3], sv[3];
+        for (int k = 0; k < 3; ++k) {
+          qv[k] = static_cast<double>(qpos[3 * wi + k]);
+          sv[k] = static_cast<double>(spos[3 * wj + k]);
+        }
+        jzradius::backward_pair_split_dispatch<T, T, C>(
+            dist, d, qv, sv, sq_lab, ss_lab, centers, edges2, ells, p,
+            wq_sel, ws_sel, g_global, gpos_q + 3 * wi, gpos_s + 3 * wj,
+            gwq + wi, gws + wj);
+        if (p.self_query && p.unique_pairs) {
+          const double d1[3] = {-d[0], -d[1], -d[2]};
+          jzradius::backward_pair_split_dispatch<T, T, C>(
+              dist, d1, sv, qv, ss_lab, sq_lab, centers, edges2, ells, p,
+              ws_sel, wq_sel, g_global, gpos_s + 3 * wj, gpos_q + 3 * wi,
+              gws + wj, gwq + wi);
+        }
+        continue;
       }
       if (p.mode == jzradius::kModeHard && p.rp_pi) {
         const double qv[3] = {static_cast<double>(qpos[3 * wi + 0]),
@@ -707,18 +756,18 @@ __device__ __forceinline__ void backward_pairs(
         continue;
       }
       jzradius::pair_statistics<double>(dist, centers, p.n_bins, p.temperature,
-                                        p.soft_alpha, p.mode, sh.g, &A, &B, &C,
+                                        p.soft_alpha, p.mode, sh.g, &a_val, &b_val, &c_val,
                                         nullptr, nullptr);
       const double dL_dr =
-          (p.mode == jzradius::kModeSoftmax) ? (C - A * B) : C;
+          (p.mode == jzradius::kModeSoftmax) ? (c_val - a_val * b_val) : c_val;
       const double s = p.pair_scale * wq_sel * ws_sel * dL_dr / dist;
       for (int k = 0; k < 3; ++k) {
         const T inc = static_cast<T>(s * d[k]);
         atomicAdd(&gpos_q[3 * wi + k], inc);
         atomicAdd(&gpos_s[3 * wj + k], -inc);
       }
-      atomicAdd(&gwq[wi], static_cast<T>(p.pair_scale * ws_sel * A));
-      atomicAdd(&gws[wj], static_cast<T>(p.pair_scale * wq_sel * A));
+      atomicAdd(&gwq[wi], static_cast<T>(p.pair_scale * ws_sel * a_val));
+      atomicAdd(&gws[wj], static_cast<T>(p.pair_scale * wq_sel * a_val));
     }
   }
 }
@@ -732,6 +781,8 @@ __global__ void backward_kernel(const T* __restrict__ qpos,
                                 const T* __restrict__ ws,
                                 const int32_t* __restrict__ orig,
                                 const int32_t* __restrict__ orig_s,
+                                const int32_t* __restrict__ splits_q,
+                                const int32_t* __restrict__ splits_s,
                                 const int32_t* __restrict__ ells,
                                 const C* __restrict__ edges2,
                                 const T* __restrict__ g, Params p,
@@ -826,12 +877,14 @@ __global__ void backward_kernel(const T* __restrict__ qpos,
   const double r_max2 = p.r_max * p.r_max;
   if (uniform) {
     backward_pairs<T, C, true>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                              ells, edges2, sh, s_count, use_shared, p,
-                              inv_box, r_max2, gpos_q, gpos_s, gwq, gws);
+                               splits_q, splits_s, ells, edges2, sh, g,
+                               s_count, use_shared, p, inv_box, r_max2,
+                               gpos_q, gpos_s, gwq, gws);
   } else {
     backward_pairs<T, C, false>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                               ells, edges2, sh, s_count, use_shared, p,
-                               inv_box, r_max2, gpos_q, gpos_s, gwq, gws);
+                                splits_q, splits_s, ells, edges2, sh, g,
+                                s_count, use_shared, p, inv_box, r_max2,
+                                gpos_q, gpos_s, gwq, gws);
   }
 }
 
@@ -911,10 +964,12 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                               ffi::AnyBuffer spos, ffi::AnyBuffer centers,
                               ffi::AnyBuffer work, ffi::AnyBuffer wq,
                               ffi::AnyBuffer ws, ffi::AnyBuffer orig,
-                              ffi::AnyBuffer orig_s, ffi::AnyBuffer ells,
+                              ffi::AnyBuffer orig_s, ffi::AnyBuffer splits_q,
+                              ffi::AnyBuffer splits_s, ffi::AnyBuffer ells,
                               ffi::AnyBuffer edges2,
                               int32_t self_query,
-                              int32_t unique_pairs, int32_t mode, double r_max,
+                              int32_t unique_pairs, int32_t n_splits,
+                              int32_t mode, double r_max,
                               double boxsize_x, double boxsize_y,
                               double boxsize_z, double temperature,
                               double soft_alpha, double eps,
@@ -934,11 +989,20 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
   const Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature, soft_alpha,
-      eps, r_safe, pair_scale, max_leaf_size, n_ells, ell_max, los, n_bins2,
-      rp_pi, soft_axes, soft_theta, s_mu, k_axis, sattrs, sel_s_min,
-      sel_s_max, sel_cos_lo, sel_cos_hi);
+      n_splits, mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature,
+      soft_alpha, eps, r_safe, pair_scale, max_leaf_size, n_ells, ell_max,
+      los, n_bins2, rp_pi, soft_axes, soft_theta, s_mu, k_axis, sattrs,
+      sel_s_min, sel_s_max, sel_cos_lo, sel_cos_hi);
+  const bool splits_ok =
+      p.n_splits >= 0 &&
+      (p.n_splits > 0
+           ? (splits_q.element_count() == p.n_q &&
+              splits_s.element_count() == p.n_s &&
+              splits_q.element_type() == ffi::DataType::S32 &&
+              splits_s.element_type() == ffi::DataType::S32)
+           : (splits_q.element_count() == 0 && splits_s.element_count() == 0));
   if (max_leaf_size <= 0 ||
+      !splits_ok ||
       !check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
@@ -956,15 +1020,20 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
       (p.soft_theta && edges2.element_count() !=
                       static_cast<int64_t>(p.n_bins) +
                           (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
-      hist->element_count() != jzradius::hist_cells(p)) {
+      hist->element_count() != jzradius::hist_total_cells(p)) {
     return ffi::Error::InvalidArgument("jzradius: forward buffer mismatch");
   }
   const size_t scalar = (qpos.element_type() == ffi::DataType::F64)
                             ? sizeof(double)
                             : sizeof(float);
   const int32_t n_cells = jzradius::hist_cells(p);
-  cudaMemsetAsync(hist->untyped_data(), 0, n_cells * scalar, stream);
+  cudaMemsetAsync(hist->untyped_data(), 0,
+                  jzradius::hist_total_cells(p) * scalar, stream);
   if (p.n_work == 0) return ffi::Error::Success();
+  const int32_t* sq_ptr = p.n_splits > 0
+      ? static_cast<const int32_t*>(splits_q.untyped_data()) : nullptr;
+  const int32_t* ss_ptr = p.n_splits > 0
+      ? static_cast<const int32_t*>(splits_s.untyped_data()) : nullptr;
   const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
   const int threads = 128;
   const dim3 grid(p.n_work);
@@ -982,6 +1051,7 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
         static_cast<const double*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
         static_cast<const int32_t*>(orig_s.untyped_data()),
+        sq_ptr, ss_ptr,
         static_cast<const int32_t*>(ells.untyped_data()),
         static_cast<const double*>(edges2.untyped_data()), p, h);
   } else {
@@ -997,6 +1067,7 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
         static_cast<const float*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
         static_cast<const int32_t*>(orig_s.untyped_data()),
+        sq_ptr, ss_ptr,
         static_cast<const int32_t*>(ells.untyped_data()),
         static_cast<const float*>(edges2.untyped_data()), p, h);
   }
@@ -1015,10 +1086,13 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // ws
         .Arg<ffi::AnyBuffer>()  // orig (query sorted -> original index)
         .Arg<ffi::AnyBuffer>()  // orig_s (source sorted -> original index)
+        .Arg<ffi::AnyBuffer>()  // splits_q (int32[n_q] when n_splits > 0)
+        .Arg<ffi::AnyBuffer>()  // splits_s (int32[n_s] when n_splits > 0)
         .Arg<ffi::AnyBuffer>()  // ells (int32[n_ells])
         .Arg<ffi::AnyBuffer>()  // edges2 (pi edges when rp_pi)
         .Attr<int32_t>("self_query")
         .Attr<int32_t>("unique_pairs")
+        .Attr<int32_t>("n_splits")
         .Attr<int32_t>("mode")
         .Attr<double>("r_max")
         .Attr<double>("boxsize_x")
@@ -1052,9 +1126,11 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
                                ffi::AnyBuffer spos, ffi::AnyBuffer centers,
                                ffi::AnyBuffer work, ffi::AnyBuffer wq,
                                ffi::AnyBuffer ws, ffi::AnyBuffer orig,
-                               ffi::AnyBuffer orig_s, ffi::AnyBuffer ells,
+                               ffi::AnyBuffer orig_s, ffi::AnyBuffer splits_q,
+                               ffi::AnyBuffer splits_s, ffi::AnyBuffer ells,
                                ffi::AnyBuffer edges2, ffi::AnyBuffer g,
                                int32_t self_query, int32_t unique_pairs,
+                               int32_t n_splits,
                                int32_t mode, double r_max, double boxsize_x,
                                double boxsize_y, double boxsize_z,
                                double temperature, double soft_alpha,
@@ -1080,11 +1156,20 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
   const Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
       static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
-      mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature, soft_alpha,
-      eps, r_safe, pair_scale, max_leaf_size, n_ells, ell_max, los, n_bins2,
-      rp_pi, soft_axes, soft_theta, s_mu, k_axis, sattrs, sel_s_min,
-      sel_s_max, sel_cos_lo, sel_cos_hi);
+      n_splits, mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature,
+      soft_alpha, eps, r_safe, pair_scale, max_leaf_size, n_ells, ell_max,
+      los, n_bins2, rp_pi, soft_axes, soft_theta, s_mu, k_axis, sattrs,
+      sel_s_min, sel_s_max, sel_cos_lo, sel_cos_hi);
+  const bool splits_ok =
+      p.n_splits >= 0 &&
+      (p.n_splits > 0
+           ? (splits_q.element_count() == p.n_q &&
+              splits_s.element_count() == p.n_s &&
+              splits_q.element_type() == ffi::DataType::S32 &&
+              splits_s.element_type() == ffi::DataType::S32)
+           : (splits_q.element_count() == 0 && splits_s.element_count() == 0));
   if (max_leaf_size <= 0 ||
+      !splits_ok ||
       !check_common(qpos, spos, centers, work, wq, ws, p) ||
       orig.element_count() != p.n_q ||
       orig.element_type() != ffi::DataType::S32 ||
@@ -1102,7 +1187,7 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
       (p.soft_theta && edges2.element_count() !=
                       static_cast<int64_t>(p.n_bins) +
                           (p.mode == jzradius::kModeSoftmax ? 0 : 1)) ||
-      g.element_count() != jzradius::hist_cells(p)) {
+      g.element_count() != jzradius::hist_total_cells(p)) {
     return ffi::Error::InvalidArgument("jzradius: backward buffer mismatch");
   }
   const size_t scalar = (qpos.element_type() == ffi::DataType::F64)
@@ -1113,6 +1198,10 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
   cudaMemsetAsync(gwq->untyped_data(), 0, p.n_q * scalar, stream);
   cudaMemsetAsync(gws->untyped_data(), 0, p.n_s * scalar, stream);
   if (p.n_work == 0) return ffi::Error::Success();
+  const int32_t* sq_ptr = p.n_splits > 0
+      ? static_cast<const int32_t*>(splits_q.untyped_data()) : nullptr;
+  const int32_t* ss_ptr = p.n_splits > 0
+      ? static_cast<const int32_t*>(splits_s.untyped_data()) : nullptr;
   const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
   const int threads = 128;
   const dim3 grid(p.n_work);
@@ -1130,6 +1219,7 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
         static_cast<const double*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
         static_cast<const int32_t*>(orig_s.untyped_data()),
+        sq_ptr, ss_ptr,
         static_cast<const int32_t*>(ells.untyped_data()),
         static_cast<const double*>(edges2.untyped_data()),
         static_cast<const double*>(g.untyped_data()), p,
@@ -1149,6 +1239,7 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
         static_cast<const float*>(ws.untyped_data()),
         static_cast<const int32_t*>(orig.untyped_data()),
         static_cast<const int32_t*>(orig_s.untyped_data()),
+        sq_ptr, ss_ptr,
         static_cast<const int32_t*>(ells.untyped_data()),
         static_cast<const float*>(edges2.untyped_data()),
         static_cast<const float*>(g.untyped_data()), p,
@@ -1172,11 +1263,14 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // ws
         .Arg<ffi::AnyBuffer>()  // orig (query sorted -> original index)
         .Arg<ffi::AnyBuffer>()  // orig_s (source sorted -> original index)
+        .Arg<ffi::AnyBuffer>()  // splits_q (int32[n_q] when n_splits > 0)
+        .Arg<ffi::AnyBuffer>()  // splits_s (int32[n_s] when n_splits > 0)
         .Arg<ffi::AnyBuffer>()  // ells (int32[n_ells])
         .Arg<ffi::AnyBuffer>()  // edges2 (pi edges when rp_pi)
         .Arg<ffi::AnyBuffer>()  // g
         .Attr<int32_t>("self_query")
         .Attr<int32_t>("unique_pairs")
+        .Attr<int32_t>("n_splits")
         .Attr<int32_t>("mode")
         .Attr<double>("r_max")
         .Attr<double>("boxsize_x")

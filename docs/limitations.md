@@ -236,15 +236,19 @@ is pending `docs/validation-plan.md` V2.
 
 The cucount-style frontend (`docs/lsstypes.md`) serves `BinAttrs(s=...)` with
 an optional `pole=(ells, los)` axis or a `mu=(edges, los)` second axis,
+`BinAttrs(s=..., k=...)` with `pole` (hard `(s, k)` multipoles),
 `BinAttrs(theta=...)` on unit-vector positions and
 `BinAttrs(rp=(edges, los), pi=(edges, los))`, with `SelectionAttrs(s=..., theta=...)`
 and sky-table `Particles` (`positions_type="rdd"/"rd"`), always with plain
-weights.  `k`, jackknife splits, spin/bitwise weights and `count3` are not
+weights.  Hard jackknife splits (`Particles(splits=...)` +
+`spattrs=SplitAttrs(mode="jackknife", nsplits=N)`) return an
+`lsstypes.Count2Jackknife` with the `ii`/`ij`/`ji` blocks and per-realisation
+norms; soft counts reject splits.  Spin/bitwise weights and `count3` are not
 implemented; the wrappers raise `NotImplementedError` instead of silently
 counting something else.  Rectangular `boxsize` (three positive sides) is
 supported, including non-periodic axes via `periodic=False`; `theta` selections are on stored *unit* vectors
-(use `positions_type="rd"`/`"rdd"`), and `mu`-axis counts are hard-only (soft
-soft kernels work on `s`, `theta` and `(rp, pi)`).
+(use `positions_type="rd"`/`"rdd"`), and `mu`-axis, `(s, k)` and split counts
+are hard-only (soft kernels work on `s`, `theta` and `(rp, pi)`).
 
 Soft `theta` and soft `(rp, pi)` (width-scaled Gaussian and softmax) are served
 (M7).  There is no cucount or pyfcfc oracle for them — cucount's anisotropic

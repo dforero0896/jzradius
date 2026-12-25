@@ -134,6 +134,7 @@ def build_params(
     pair_scale: float,
     max_leaf_size: int = 32,
     unique_cross: bool = False,
+    n_splits: int = 0,
     soft_alpha: float = 0.5,
     n_ells: int = 1,
     ell_max: int = 0,
@@ -165,6 +166,7 @@ def build_params(
     return {
         "self_query": 1 if self_query else 0,
         "unique_pairs": 1 if ((self_query and triangular) or unique_cross) else 0,
+        "n_splits": int(n_splits),
         "mode": {"softmax": 0, "gaussian": 1, "hard": 2}[mode],
         "r_max": float(r_max),
         "boxsize_x": bx,
@@ -204,6 +206,7 @@ def _attrs(params: Dict[str, object]) -> Dict[str, object]:
     return {
         "self_query": np.int32(params["self_query"]),
         "unique_pairs": np.int32(params["unique_pairs"]),
+        "n_splits": np.int32(params.get("n_splits", 0)),
         "mode": np.int32(params["mode"]),
         "r_max": np.float64(params["r_max"]),
         "boxsize_x": np.float64(params["boxsize_x"]),
@@ -277,6 +280,8 @@ def forward(
     params: Dict[str, object],
     *,
     orig_s=None,
+    splits_q=None,
+    splits_s=None,
     ells=None,
     edges2=None,
     platform: str | None = None,
@@ -294,6 +299,13 @@ def forward(
     if orig_s is None:
         orig_s = orig
     _check_inputs(qpos, spos, centers, work, wq, ws, orig, orig_s)
+    n_splits = int(params.get("n_splits", 0))
+    if n_splits > 0:
+        splits_q = _split_array(splits_q, qpos.shape[0], "splits_q")
+        splits_s = _split_array(splits_s, spos.shape[0], "splits_s")
+    else:
+        splits_q = jnp.zeros((0,), dtype=jnp.int32)
+        splits_s = jnp.zeros((0,), dtype=jnp.int32)
     # Mode 1 = gaussian and 2 = hard both carry n_bins + 1 edges; only softmax
     # (mode 0) carries centres.
     n_bins = (
@@ -342,13 +354,26 @@ def forward(
     n_out = n_bins * (
         n_bins2 * n_ells if (s_mu or k_axis) else (n_bins2 if rp_pi else n_ells)
     )
+    n_blocks = 3 * n_splits if n_splits > 0 else 1
+    n_out *= n_blocks
     result = jax.ffi.ffi_call(
         _TARGETS["forward"],
         jax.ShapeDtypeStruct((n_out,), qpos.dtype),
         vmap_method="sequential",
-    )(qpos, spos, centers, work, wq, ws, orig, orig_s, ells, edges2,
-      **_attrs(params))
+    )(qpos, spos, centers, work, wq, ws, orig, orig_s, splits_q, splits_s,
+      ells, edges2, **_attrs(params))
     return result
+
+
+def _split_array(values, n, name):
+    if values is None:
+        raise JzRadiusError(f"{name} is required when n_splits > 0")
+    values = jnp.asarray(values, dtype=jnp.int32)
+    if values.shape != (n,):
+        raise JzRadiusError(
+            f"{name} must have shape ({n},), got {values.shape}"
+        )
+    return values
 
 
 def backward(
@@ -363,6 +388,8 @@ def backward(
     params: Dict[str, object],
     *,
     orig_s=None,
+    splits_q=None,
+    splits_s=None,
     ells=None,
     edges2=None,
     platform: str | None = None,
@@ -374,6 +401,13 @@ def backward(
         orig_s = orig
     _check_inputs(qpos, spos, centers, work, wq, ws, orig, orig_s)
     n_q, n_s = qpos.shape[0], spos.shape[0]
+    n_splits = int(params.get("n_splits", 0))
+    if n_splits > 0:
+        splits_q = _split_array(splits_q, n_q, "splits_q")
+        splits_s = _split_array(splits_s, n_s, "splits_s")
+    else:
+        splits_q = jnp.zeros((0,), dtype=jnp.int32)
+        splits_s = jnp.zeros((0,), dtype=jnp.int32)
     n_ells = int(params.get("n_ells", 1))
     if ells is None:
         ells = jnp.zeros((n_ells,), dtype=jnp.int32)
@@ -421,8 +455,8 @@ def backward(
             jax.ShapeDtypeStruct((n_s,), qpos.dtype),
         ),
         vmap_method="sequential",
-    )(qpos, spos, centers, work, wq, ws, orig, orig_s, ells, edges2,
-      cotangent, **_attrs(params))
+    )(qpos, spos, centers, work, wq, ws, orig, orig_s, splits_q, splits_s,
+      ells, edges2, cotangent, **_attrs(params))
     return tuple(result)
 
 

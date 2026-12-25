@@ -721,3 +721,27 @@ simply stay empty.  Pinned by `tests/test_multi_image.py` (cubic and
 rectangular boxes, self/cross, multipoles, float32) and
 `tests/test_box_geometry.py`.
 Classification: ORACLE_CONVENTION / CORRECTNESS.
+
+
+## D034 — Jackknife split counts (M10.3)
+
+* **Contract.** `Particles(splits=labels)` (integer labels in
+  `[0, nsplits)`) with `spattrs=SplitAttrs(mode="jackknife", nsplits=N)`
+  returns an `lsstypes.Count2Jackknife` (or a `Count2Jackknife` of
+  `Count2Poles` when a pole axis is present) with `ii`, `ij` and `ji` blocks
+  keyed by realisation `0..N-1`.  Labels are required on both catalogues for
+  cross counts and are stored as an index column; unsplit calls are unchanged.
+* **Kernel blocks.** The raw output is `3*N` blocks of histogram cells:
+  same-split directed pairs contribute to block `split_q` (`ii`); different
+  split pairs contribute to `N + split_q` (`ij`) and `2*N + split_s` (`ji`).
+  jzradius enumerates each unordered pair once, so the `ii` block already
+  excludes diagonal/self pairs and the frontend does not double it; the
+  backward mirrors block routing, giving exact weight and position gradients.
+* **Norms and attrs.** Per-realisation `ii` norm is autocorrelation
+  `(sum w_s)^2 - sum w_s^2`, `ij` is `sum wq_s * sum ws_not_s`, `ji` is
+  `sum wq_not_s * sum ws_s`; `attrs['wsum']` records the corresponding masked
+  query/source weight sums, matching cucount.  Soft counts reject splits with
+  `NotImplementedError` (cucount's soft kernel does not serve splits).
+  Pinned by `tests/test_jackknife.py` against `cucount.types.count2` and raw
+  block partition checks.
+Classification: ORACLE_PARITY / FRONTEND.

@@ -17,9 +17,10 @@ The separation axis, the multipole axis and (hard) angular axis are served:
 pole=(ells, los))`` returns ``Count2Poles``, for both hard counts and the soft
 Gaussian estimator; ``BinAttrs(theta=edges)`` returns a hard ``Count2`` with
 ``coords=['theta']`` for unit-vector sky positions.  ``mu`` as a *binning* axis,
-``(rp, pi)``, soft angular binning, jackknife splits, spin/bitwise weights,
-selections and ``count3`` are not implemented and raise ``NotImplementedError``
-rather than being silently ignored; the design is in ``PLAN_MULTIPOLES.md``.
+``(rp, pi)``, soft angular binning, soft jackknife splits, spin/bitwise
+weights, selections and ``count3`` are not implemented and raise
+``NotImplementedError`` rather than being silently ignored; the design is in
+``PLAN_MULTIPOLES.md``.
 
 Conventions, so the numbers mean the same as cucount's:
 
@@ -43,6 +44,7 @@ from typing import Optional
 
 import numpy as np
 
+import jax
 import jax.numpy as jnp
 
 from .config import validate_ells, validate_los
@@ -104,9 +106,9 @@ class Particles:
     ``positions_type`` is one of ``'pos'`` (Cartesian, the default), ``'xyz'``,
     ``'rdd'`` (RA, Dec in degrees, distance; shape ``(3, N)`` or three arrays)
     or ``'rd'`` (RA, Dec on the unit sphere); sky positions are converted to
-    Cartesian columns.  ``spin_values``,
-    ``splits``, ``bitwise``, ``index_value`` and ``exchange`` are accepted so
-    existing calls parse, but any non-empty value raises: jzradius counts
+    Cartesian columns.  ``splits`` holds optional integer jackknife split
+    labels of shape ``(N,)``.  ``spin_values``, ``index_value`` and
+    ``exchange``/``sharding_mesh`` still raise: jzradius counts
     scalar-weighted particles only.
     """
 
@@ -123,8 +125,6 @@ class Particles:
     ):
         if spin_values is not None:
             raise NotImplementedError("jzradius does not support spin weights")
-        if splits is not None:
-            raise NotImplementedError("jzradius does not support split/jackknife")
         if index_value is not None or exchange or sharding_mesh is not None:
             raise NotImplementedError(
                 "jzradius does not support index_value/exchange/sharding_mesh"
@@ -139,14 +139,61 @@ class Particles:
                     f"weights must have shape ({pos.shape[0]},), "
                     f"got {weights.shape}"
                 )
+        if splits is not None:
+            splits = jnp.asarray(splits)
+            if splits.shape != (pos.shape[0],):
+                raise RadiusConfigError(
+                    f"splits must have shape ({pos.shape[0]},), "
+                    f"got {splits.shape}"
+                )
+            if not jnp.issubdtype(splits.dtype, jnp.integer):
+                raise RadiusConfigError(
+                    f"splits must be an integer array, got {splits.dtype}"
+                )
+            splits = splits.astype(jnp.int32)
         self.positions = pos
         self.weights = weights
+        self.splits = splits
 
     def __len__(self):
         return int(self.positions.shape[0])
 
     def __repr__(self):
-        return f"Particles(n={len(self)}, weights={self.weights is not None})"
+        return (
+            f"Particles(n={len(self)}, weights={self.weights is not None}, "
+            f"splits={self.splits is not None})"
+        )
+
+
+class SplitAttrs:
+    """Split attributes, mirroring cucount's ``SplitAttrs``.
+
+    Only no-splits (``SplitAttrs()``; ``mode=None``/``nsplits=0``) and
+    jackknife (``SplitAttrs(mode='jackknife', nsplits=N)``, ``N >= 1``) are
+    supported.
+    """
+
+    def __init__(self, mode=None, nsplits=0, **kwargs):
+        if kwargs:
+            raise NotImplementedError(
+                f"unsupported SplitAttrs arguments: {sorted(kwargs)}"
+            )
+        n = int(nsplits)
+        if mode in (None, "none") and n == 0:
+            self.mode = None
+            self.nsplits = 0
+            return
+        if mode != "jackknife":
+            raise NotImplementedError(
+                f"jzradius supports SplitAttrs(mode='jackknife') only, "
+                f"got mode={mode!r}"
+            )
+        if n < 1:
+            raise RadiusConfigError(
+                f"SplitAttrs nsplits must be >= 1 for mode='jackknife', got {n}"
+            )
+        self.mode = "jackknife"
+        self.nsplits = n
 
 
 class BinAttrs:
@@ -671,7 +718,8 @@ def _pole_of(battrs):
 
 
 def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
-                     ells=None, los="z", soft_pad=0.0, selection=None):
+                     ells=None, los="z", soft_pad=0.0, selection=None,
+                     n_splits=0, splits_query=None, splits_source=None):
     if battrs is None:
         raise RadiusConfigError("battrs is required")
     theta_axis = getattr(battrs, "theta", None) is not None
@@ -757,16 +805,69 @@ def _counts_and_norm(particles, battrs, mattrs, mode, soft_alpha, norm,
         soft_pad=soft_pad,
         binning=binning,
         soft_axes=soft_axes,
+        n_splits=n_splits,
+        splits_query=splits_query,
+        splits_source=splits_source,
         **(selection or {}),
     )
     # cucount reports an autocorrelation as ordered pairs (2x the unique
     # enumeration) and a cross count as each (query, source) pair once, which
-    # is already what jzradius's "unique" cross enumeration does.
-    counts = 2.0 * raw if self_query else raw
+    # is already what jzradius's "unique" cross enumeration does.  Raw
+    # jackknife blocks already carry the ordered autocorrelation contributions
+    # (both orientations per unordered pair), so they are not doubled.
+    counts = 2.0 * raw if (self_query and n_splits == 0) else raw
     norm_value, wsum = compute_norm2(*particles, return_sum_weights=True)
     if norm is not None:
         norm_value = jnp.asarray(norm)
     return counts, norm_value, {"wsum": wsum}
+
+
+def _split_sums(particle, nsplits):
+    """Per-split weight, squared-weight and total sums for one Particles."""
+    w = _weights_of(particle)
+    labels = jnp.asarray(particle.splits, dtype=jnp.int32)
+    zero = jnp.zeros((), dtype=w.dtype)
+    sums, w2s = [], []
+    for s in range(nsplits):
+        mask = labels == s
+        ws = jnp.where(mask, w, zero)
+        sums.append(jnp.sum(ws))
+        w2s.append(jnp.sum(ws * ws))
+    return sums, w2s, jnp.sum(w)
+
+
+def _to_jackknife(*, particles, counts, battrs, attrs, ells, norm, nsplits):
+    """Wrap raw ``3*nsplits`` blocks as ``lsstypes.Count2Jackknife``."""
+    import lsstypes as types
+
+    def wrap(idx, norm_val, wsum):
+        if norm is not None:
+            norm_val = jnp.asarray(norm)
+        b_attrs = dict(attrs, wsum=wsum)
+        return _to_count2(
+            counts=counts[idx], norm=norm_val, battrs=battrs, attrs=b_attrs,
+            ells=ells,
+        )
+
+    ii_counts, ij_counts, ji_counts = {}, {}, {}
+    if len(particles) == 1:
+        p = particles[0]
+        sums, w2s, total = _split_sums(p, nsplits)
+        for s in range(nsplits):
+            w_s, w_not = sums[s], total - sums[s]
+            ii_counts[s] = wrap(s, w_s * w_s - w2s[s], [w_s, w_s])
+            ij_counts[s] = wrap(nsplits + s, w_s * w_not, [w_s, w_not])
+            ji_counts[s] = wrap(2 * nsplits + s, w_not * w_s, [w_not, w_s])
+    else:
+        q_sums, _, q_total = _split_sums(particles[0], nsplits)
+        s_sums, _, s_total = _split_sums(particles[1], nsplits)
+        for s in range(nsplits):
+            wq_s, ws_s = q_sums[s], s_sums[s]
+            wq_not, ws_not = q_total - wq_s, s_total - ws_s
+            ii_counts[s] = wrap(s, wq_s * ws_s, [wq_s, ws_s])
+            ij_counts[s] = wrap(nsplits + s, wq_s * ws_not, [wq_s, ws_not])
+            ji_counts[s] = wrap(2 * nsplits + s, wq_not * ws_s, [wq_not, ws_s])
+    return types.Count2Jackknife(ii_counts, ij_counts, ji_counts)
 
 
 def count2(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
@@ -786,25 +887,65 @@ def count2(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
     ``BinAttrs(rp=(edges, los), pi=(edges, los))`` bins the Cartesian
     projections with signed ``pi`` and returns a ``Count2`` with
     ``coords=['rp', 'pi']``; ``mattrs`` may be omitted for a non-periodic box.
-    ``wattrs``/``spattrs``/``backend`` are accepted for signature
-    compatibility; non-default values raise ``NotImplementedError``.
+    ``wattrs``/``backend`` are accepted for signature compatibility;
+    non-default values raise ``NotImplementedError``.  With
+    ``spattrs=SplitAttrs(mode='jackknife', nsplits=N)`` and integer split
+    labels on every ``Particles``, returns a ``lsstypes.Count2Jackknife``
+    with raw blocks ``ii/isplit``, ``ij/isplit`` and ``ji/isplit`` matching
+    cucount's jackknife convention (auto blocks include both orientations of
+    each unordered pair; ``ij`` counts query in split ``s`` against source
+    outside it, ``ji`` the reverse).
     """
     _check_kwargs(kwargs, ())
     if wattrs is not None:
         raise NotImplementedError("jzradius supports plain weights only")
     selection = _selection_kwargs(sattrs)
-    if spattrs is not None and getattr(spattrs, "nsplits", 0):
-        raise NotImplementedError("jzradius does not implement jackknife splits")
+    nsplits = 0
+    if spattrs is not None:
+        nsplits = int(getattr(spattrs, "nsplits", 0))
+        if nsplits > 0 and getattr(spattrs, "mode", "jackknife") not in (
+            "jackknife", None
+        ):
+            raise NotImplementedError(
+                f"jzradius supports jackknife splits only, got {spattrs.mode!r}"
+            )
     if backend not in (None, "cuda", "gpu", "cpu"):
         raise NotImplementedError(f"unknown backend {backend!r}")
     particles = _prepare(particles)
+    has_splits = [p.splits is not None for p in particles]
+    if nsplits > 0:
+        if not all(has_splits):
+            raise RadiusConfigError(
+                "spattrs requests jackknife splits but Particles has no splits"
+            )
+        splits_q = particles[0].splits
+        splits_s = particles[0].splits if len(particles) == 1 else particles[1].splits
+        for name, labels in (("query", splits_q), ("source", splits_s)):
+            if not isinstance(labels, jax.core.Tracer):
+                np_labels = np.asarray(labels)
+                if np.any(np_labels < 0) or np.any(np_labels >= nsplits):
+                    raise RadiusConfigError(
+                        f"{name} split labels must lie in [0, {nsplits})"
+                    )
+    else:
+        if any(has_splits):
+            raise RadiusConfigError(
+                "Particles carries split labels but spattrs requests no splits"
+            )
+        splits_q = splits_s = None
     ells, los = _pole_of(battrs)
     counts, norm_value, attrs = _counts_and_norm(
         particles, battrs, mattrs, mode="hard", soft_alpha=0.5, norm=norm,
-        ells=ells, los=los, selection=selection,
+        ells=ells, los=los, selection=selection, n_splits=nsplits,
+        splits_query=splits_q, splits_source=splits_s,
     )
     if ells is not None:
         attrs = dict(attrs, ells=list(ells), los=los)
+    if nsplits > 0:
+        return {"weight": _to_jackknife(
+            particles=particles, counts=counts, battrs=battrs, attrs=attrs,
+            ells=ells, norm=norm, nsplits=nsplits,
+        )}
     return {"weight": _to_count2(
         counts=counts, norm=norm_value, battrs=battrs, attrs=attrs, ells=ells
     )}
@@ -904,6 +1045,10 @@ def count2_soft(*particles, battrs=None, mattrs=None, wattrs=None, sattrs=None,
     if backend not in (None, "cuda", "gpu", "cpu"):
         raise NotImplementedError(f"unknown backend {backend!r}")
     particles = _prepare(particles)
+    if any(p.splits is not None for p in particles):
+        raise NotImplementedError(
+            "jackknife splits are not supported by the soft kernel"
+        )
     ells, los = _pole_of(battrs)
     alpha = _resolve_soft_alpha(battrs, soft_sigma, soft_alpha)
     counts, norm_value, attrs = _counts_and_norm(
