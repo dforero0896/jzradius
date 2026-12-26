@@ -208,6 +208,51 @@ cliff at `1<<27` work slots.  **What it did not fix:** the dense-walk leaf-kerne
 cost or the small-`r_max` mesh regime; N=1e5, `r_max=0.2` is still 2.3x slower
 than cucount even though it now fits.
 
+## M11.2 fused traversal (2026-12-26)
+
+The GPU traversal now runs the leaf kernels directly from each traversal step,
+without materialising the interaction list: blocks grab batches of frontier
+items, write children for the next level and append packed `(start, count)`
+leaf rectangles to a bounded shared-memory queue (256 rows), then all block
+threads process that queue immediately with the same leaf kernels as the legacy
+path.  `max_work_items` is still honoured as a contract: emitted leaf
+rectangles are counted atomically and exceeding the budget returns dedicated
+status 5 (`WorkQueueOverflow` eagerly, `NaN` under `jit`), without allocating
+a work buffer.  The frontier remains the only allocated capacity and is grown
+by eager retries; the original BFS + flat-list path stays available behind the
+static switch `JZRADIUS_TRAVERSAL_MODE=legacy` (also `bfs`/`off`/`0`/`false`).
+
+Dense uniform benchmark, `benchmarks/vs_cucount_rmax0.2_m11_2_fused.json`
+(`scripts/bench_vs_cucount.py`, N=100000, `r_max=0.2`, 20 bins, leaf 32, L40S,
+5 repeats):
+
+| case | jzradius jit | cucount jit | speedup | parity |
+|---|---:|---:|---:|---:|
+| N=1e5, `r_max=0.2L`, default `max_work_items=1<<22` | **98.2 ms** | 125.4 ms | **1.28x** | 0 |
+
+The emitted list would have been 869,378 compact rows (~7 MB), far below the
+default budget, and the fused path neither allocates the old `1<<27`-slot
+buffer nor drops to `0.44x` against cucount.  This removes the capacity cliff
+described in the M11.1 section.  All targeted GPU test files pass with fused
+default, including self/cross, unique/ordered, folded images, local LOS,
+multipoles, soft/Gaussian, theta, `(rp, pi)`, `(s, mu)`, `k`, jackknife,
+float32 and adjoint; legacy mode remains covered by the same tests.
+
+On the full AbacusSummit LRG linear request (7,178,983 objects, leaf 256,
+`r_max=149.01`, `max_work_items=1<<27`), a controlled same-process A/B run
+(2 warm-ups, 3 timed calls) measured **6.692 s fused vs 6.692 s legacy BFS**
+(individual samples 6.691/6.693/6.692 vs 6.692/6.692/6.693 s, bit-identical
+counts).  The earlier M11.0 baseline was 6.675 s; the fused path therefore
+matches the legacy linear time within run-to-run variance while removing its
+work-list allocation.  A separate `bench_real_catalog_2pcf.py --grid linear
+--mode hard` run recorded 7.012 s vs cucount 25.242 s (parity 0) in
+`benchmarks/real_catalog_linear_m11_2.json`.
+
+**Why keep the fallback:** the fused path is the default and wins the dense
+regime; the legacy BFS path is retained as a static rollback and for existing
+FFI/ABI tests.  M11.3 still targets the sparse small-`r_max` regime where
+cucount's mesh wins, and M11.4 targets the anisotropic soft kernels.
+
 ## Preliminary device-program timing (validate-driver probe, not V3)
 
 `scratch/plane_validate.py`, NVIDIA L40S, float64, `L=1`, `r_max=0.05`, 12 bins,
@@ -341,13 +386,14 @@ Two caveats that bound the claim:
   occupancy vs tree pruning), so this table is a regime map, not a global
   ranking.
 * At `r_max = 0.2`, N >= 1e5 used to exhaust jzradius' interaction-list capacity
-  under the default budget (`NaN` under `jit`, `WorkQueueOverflow` eagerly).  After
-  M11.1's compact `(work_cap, 2)` rows, an explicit `max_work_items=1<<27` keeps
-  the interaction list at ~0.54 GB and gives a valid result: N=1e5 jzradius 283 ms
-  vs cucount 125 ms (0.44x), exact parity, stored in
-  `benchmarks/vs_cucount_rmax0.2_m11_1_bits.json`.  The tree still loses that
-  small-reach dense regime; the V5 scale item is now kernel traversal cost, not
-  the row encoding itself.
+  under the default budget (`NaN` under `jit`, `WorkQueueOverflow` eagerly).
+  M11.1's compact `(work_cap, 2)` rows made an explicit `max_work_items=1<<27`
+  valid (283 ms vs cucount 125 ms, 0.44x; `benchmarks/vs_cucount_rmax0.2_m11_1_bits.json`)
+  but still allocated ~0.54 GB.  M11.2 fused traversal removes that allocation:
+  the same request under the default budget now runs in 98.2 ms vs cucount
+  125.4 ms (1.28x), exact parity,
+  `benchmarks/vs_cucount_rmax0.2_m11_2_fused.json`.  The remaining small-`r_max`
+  mesh gap is M11.3.
 
 ## Real catalogue: AbacusSummit LRG, log and linear bins
 
@@ -420,7 +466,9 @@ made leaf 64 valid on the linear grid as well.
 
 The tree wins both requests against the no-tree mesh: 4.50x at 40 Mpc/h and
 3.79x at 149 Mpc/h, and it is also 1.75x faster than pyfcfc's SIMD CPU kernel
-at the largest reach (6.675 s vs 11.693 s). At that radius the device interaction
+at the largest reach (6.675 s vs 11.693 s). The M11.2 fused traversal matches
+the legacy linear time in a same-process A/B (6.692 s vs 6.692 s, bit-identical
+counts) without materialising the work list. At that radius the device interaction
 list is far above the
 static node-count estimate a trace would size it from, so the linear request
 passes an explicit `max_work_items` of 1<<27: a dense cap is read as the

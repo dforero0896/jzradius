@@ -142,7 +142,7 @@ Failure contract asymmetry (D016), the one thing callers must know:
 
 | condition | eager | inside `jax.jit` |
 |---|---|---|
-| interaction list exceeds `max_work_items` | `WorkQueueOverflow` | histogram and all cotangents are `NaN` |
+| emitted leaf rectangles exceed `max_work_items` (fused) or the legacy list overflows | `WorkQueueOverflow` | histogram and all cotangents are `NaN` |
 | malformed packed planes (status 2) | `JzRadiusError` | `NaN` |
 | hard `bin_edges` / centres beyond `r_max` | `RadiusConfigError` | `NaN` |
 
@@ -166,6 +166,14 @@ interaction-list row is a compact two-`int32` packed `(start, count)` pair rathe
 than four separate endpoints, halving the memory attributed to `work_cap`; the
 capacity itself still has to be sized from node/leaf counts, not device-read pair
 counts.
+
+Since M11.2 the CUDA default is **fused traversal**: no interaction-list buffer
+is allocated. `max_work_items` is still enforced as the maximum number of
+emitted leaf rectangles (status 5), but only `frontier_cap` is a real allocation
+capacity; eagerly it is grown and retried, while under `jax.jit` it remains
+static. `max_work_items` itself does not grow the frontier. Set the static
+environment variable `JZRADIUS_TRAVERSAL_MODE=legacy` (or `bfs`/`off`/`0`/`false`)
+before importing jzradius to restore the old BFS + flat-list behaviour.
 
 Also (D023): the effective leaf size is clamped to `min(leaf_size, N//2)`,
 because jztree returns a zero-leaf hierarchy when the catalogue is no larger than

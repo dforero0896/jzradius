@@ -160,6 +160,22 @@ therefore stays eager-only; tracing there raises `JzRadiusError` (D019).
   to a captured graph). `test_cuda_traverse_source_has_no_host_syncs` greps the
   source to keep it that way.
 
+### Fused traversal ops (M11.2)
+
+On CUDA the production histogram calls `jzradius_traverse_forward` /
+`jzradius_traverse_backward` (`ffi.fused_forward` / `ffi.fused_backward`)
+instead of materialising the interaction list. They take both query and source
+packed planes/positions plus the same leaf weight and split buffers, and return
+`hist` + `counts` (forward) or four cotangent buffers + `counts` (backward).
+The attrs are the ordinary parameter attrs plus `frontier_cap`, `prune_tol`,
+and (forward only) `max_work_items`. The handlers do not allocate a work buffer;
+blocks emit packed leaf rectangles into a 256-row shared-memory queue and run
+the leaf kernels immediately. `counts = [0, status, steps]` keeps the same
+status meanings as `traverse` and adds status 5 = emitted leaf rectangles
+exceeded `max_work_items`. Legacy `ffi.traverse*` / `ffi.forward` /
+`ffi.backward` remain unchanged and are selected by
+`JZRADIUS_TRAVERSAL_MODE=legacy` (or `bfs`/`off`/`0`/`false`) before import.
+
 ## Determinism
 
 Both kernels accumulate with atomics. `deterministic=True` is rejected (D007)

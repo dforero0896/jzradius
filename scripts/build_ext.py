@@ -51,6 +51,7 @@ CUDA_SOURCES = [
 ]
 HEADERS = [
     SRC / "cuda" / "jzradius_kernels.cuh",
+    SRC / "cuda" / "jzradius_leaf.cuh",
     SRC / "cuda" / "jzradius_cuda.cu",
     SRC / "cuda" / "jzradius_traverse.cu",
     SRC / "cpu" / "jzradius_cpu.cpp",

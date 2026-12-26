@@ -16,6 +16,8 @@ checked against the rivals in the same run.
 | `components.json` | `bench_components.py` | Rev 4 component breakdown on the plane path (the `*_m9.1.json` file is the retired host path, kept for comparison) |
 | `components_m11_1.json` | `bench_components.py` | M11.1 compact `(work_cap, 2)` interaction-list rows: same traversal item counts and component timings after the row-encoding change |
 | `vs_cucount_rmax0.2_m11_1_bits.json` | `bench_vs_cucount.py` | N=1e5, `r_max=0.2`, explicit `max_work_items=1<<27` after M11.1; exact parity plus halved work-list memory |
+| `vs_cucount_rmax0.2_m11_2_fused.json` | `bench_vs_cucount.py` | N=1e5, `r_max=0.2`, default budget with M11.2 fused traversal; 98.2 ms vs cucount 125.4 ms, parity 0, no work-list allocation |
+| `real_catalog_linear_m11_2.json` | `bench_real_catalog_2pcf.py --grid linear --mode hard` | M11.2 full LRG linear hard run: jz 7.012 s vs cucount 25.242 s, parity 0 (controlled A/B fused vs legacy 6.692 s both) |
 | `vs_cucount_rmax0.2_m11_0_densecap.json` | `bench_vs_cucount.py` | M11.0 dense-cap regime sweep at `r_max=0.2`; kept separately because the explicit `1<<27` cap costs ~0.2 s of allocation overhead even at small N |
 | `anisotropic.json` | `bench_anisotropic.py` | multipoles (hard (0)/(0,2)/(0,2,4), gaussian (0,2,4)), `theta` (hard/gaussian/softmax) and `(rp, pi)` (hard, gaussian both/rp, softmax) on the real catalogue: forward and adjoint times, hard-case parity vs cucount, and each case's cost over the hard monopole |
 | `baseline_v1.json` | — | the frozen v1.0.0 baseline |

@@ -13,6 +13,7 @@
 #include <float.h>
 #include "xla/ffi/api/ffi.h"
 #include "jzradius_kernels.cuh"
+#include "jzradius_leaf.cuh"
 
 namespace ffi = xla::ffi;
 
@@ -463,123 +464,17 @@ __global__ void forward_kernel_bins(const T* __restrict__ qpos,
                                     const int32_t* __restrict__ ells,
                                     const C* __restrict__ edges2, Params p,
                                     T* __restrict__ hist) {
-  RangeItem item;
-  if (!decode_work_item(work[blockIdx.x],
-                        p.work_bits, &item)) {
-    return;
-  }
-  // An empty rectangle has no pairs and no coordinate ranges to reduce, so
-  // leave before any block collective (every thread of the block sees the
-  // same item, so this return is block-uniform).
-  if (item.q1 <= item.q0 || item.s1 <= item.s0) return;
   extern __shared__ char smem_raw[];
   __shared__ double img_scratch[12 * 8 + 12];
-  const int L = p.max_leaf_size;
-  const int s_count = static_cast<int>(item.s1 - item.s0);
-  const bool use_shared = (L > 0) && (s_count <= L);
-  const SharedLeaf sh = shared_leaf(smem_raw, L, p.n_bins, false);
-  // shared_leaf did not reserve the histogram; place it after the aligned
-  // integer block.  For with_g=false, sh.g points at the same address.
-  char* hist_raw = reinterpret_cast<char*>(sh.orig + L);
-  const uintptr_t hist_misalign =
-      reinterpret_cast<uintptr_t>(hist_raw) & 7u;
-  if (hist_misalign != 0) hist_raw += 8 - hist_misalign;
-  double* sh_hist = reinterpret_cast<double*>(hist_raw);
-
-  // Leaf coordinate ranges, gathered while staging: [0,3) query, [3,6) source.
-  const int q_count = static_cast<int>(item.q1 - item.q0);
-  const bool try_image = use_shared && q_count * s_count >= kImageGatePairs;
-  bool uniform = false;
-  double shift[3] = {0.0, 0.0, 0.0};
-  double lo[6], hi[6];
-  for (int k = 0; k < 3; ++k) {
-    lo[k] = DBL_MAX;
-    hi[k] = -DBL_MAX;
-    lo[3 + k] = DBL_MAX;
-    hi[3 + k] = -DBL_MAX;
-  }
-  if (use_shared) {
-    for (int t = threadIdx.x; t < s_count; t += blockDim.x) {
-      const int64_t j = item.s0 + t;
-      const double sx = static_cast<double>(spos[3 * j + 0]);
-      const double sy = static_cast<double>(spos[3 * j + 1]);
-      const double sz = static_cast<double>(spos[3 * j + 2]);
-      sh.spos[3 * t + 0] = sx;
-      sh.spos[3 * t + 1] = sy;
-      sh.spos[3 * t + 2] = sz;
-      sh.wq[t] = static_cast<double>(wq[j]);
-      sh.ws[t] = static_cast<double>(ws[j]);
-      sh.orig[t] = orig_s[j];
-      if (try_image) {
-        lo[3] = fmin(lo[3], sx);
-        hi[3] = fmax(hi[3], sx);
-        lo[4] = fmin(lo[4], sy);
-        hi[4] = fmax(hi[4], sy);
-        lo[5] = fmin(lo[5], sz);
-        hi[5] = fmax(hi[5], sz);
-      }
-    }
-  }
-  if (try_image) {
-    for (int64_t i = item.q0 + threadIdx.x; i < item.q1; i += blockDim.x) {
-      const T* qi = qpos + 3 * i;
-      const double qx = static_cast<double>(qi[0]);
-      const double qy = static_cast<double>(qi[1]);
-      const double qz = static_cast<double>(qi[2]);
-      lo[0] = fmin(lo[0], qx);
-      hi[0] = fmax(hi[0], qx);
-      lo[1] = fmin(lo[1], qy);
-      hi[1] = fmax(hi[1], qy);
-      lo[2] = fmin(lo[2], qz);
-      hi[2] = fmax(hi[2], qz);
-    }
-    block_minmax6(lo, hi, img_scratch);
-    uniform = leaf_image(shift, lo, hi, p.boxsize);
-  }
-  if (uniform) {
-    // Fold the image into the staged leaf: one shared write per source
-    // coordinate instead of a round-and-FMA per pair coordinate.
-    for (int t = threadIdx.x; t < s_count; t += blockDim.x) {
-      sh.spos[3 * t + 0] += shift[0];
-      sh.spos[3 * t + 1] += shift[1];
-      sh.spos[3 * t + 2] += shift[2];
-    }
-  }
-  // A local line of sight (firstpoint/endpoint/midpoint) is measured from the
-  // *stored* positions, so the folded leaf above cannot be used: the image
-  // shift would rotate the source away from cucount's convention.
-  if (p.rp_pi || p.n_ells > 1 || p.ell_max > 0) {
-    if (p.los == jzradius::kLosFirstPoint ||
-        p.los == jzradius::kLosEndpoint ||
-        p.los == jzradius::kLosMidpoint) {
-      uniform = false;
-    }
-  }
-  const int n_cells = jzradius::hist_cells(p);
-  for (int b = threadIdx.x; b < n_cells; b += blockDim.x) {
-    sh_hist[b] = 0.0;
-  }
-  __syncthreads();
-
-  const double inv_box[3] = {
-      p.boxsize[0] > 0.0 ? 1.0 / p.boxsize[0] : 0.0,
-      p.boxsize[1] > 0.0 ? 1.0 / p.boxsize[1] : 0.0,
-      p.boxsize[2] > 0.0 ? 1.0 / p.boxsize[2] : 0.0};
-  const double r_max2 = p.r_max * p.r_max;
-  if (uniform) {
-    forward_pairs<T, C, true>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                              splits_q, splits_s, ells, edges2, sh, sh_hist,
-                              hist, s_count, use_shared, p, inv_box, r_max2);
-  } else {
-    forward_pairs<T, C, false>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                               splits_q, splits_s, ells, edges2, sh, sh_hist,
-                               hist, s_count, use_shared, p, inv_box, r_max2);
-  }
-  __syncthreads();
-  for (int b = threadIdx.x; b < n_cells; b += blockDim.x) {
-    if (sh_hist[b] != 0.0) atomicAdd(&hist[b], static_cast<T>(sh_hist[b]));
-  }
+  jzradius_leaf::ForwardLeafArgs<T, C> a{
+      qpos, spos, centers, wq, ws, orig, orig_s, splits_q, splits_s, ells,
+      edges2, p, hist};
+  jzradius_leaf::forward_leaf_item<T, C>(
+      reinterpret_cast<const jzradius_leaf::PackedWorkItem&>(
+          work[blockIdx.x]),
+      a, smem_raw, img_scratch);
 }
+
 
 // Backward VJP loop with the same shared source-leaf staging and the same
 // single-image fast path as the forward (see `leaf_image`).  The output
@@ -810,105 +705,17 @@ __global__ void backward_kernel(const T* __restrict__ qpos,
                                 T* __restrict__ gpos_q,
                                 T* __restrict__ gpos_s,
                                 T* __restrict__ gwq, T* __restrict__ gws) {
-  RangeItem item;
-  if (!decode_work_item(work[blockIdx.x],
-                        p.work_bits, &item)) {
-    return;
-  }
-  if (item.q1 <= item.q0 || item.s1 <= item.s0) return;
   extern __shared__ char smem_raw[];
   __shared__ double img_scratch[12 * 8 + 12];
-  const int L = p.max_leaf_size;
-  const int s_count = static_cast<int>(item.s1 - item.s0);
-  const bool use_shared = (L > 0) && (s_count <= L);
-  const SharedLeaf sh = shared_leaf(smem_raw, L, p.n_bins, true);
-
-  const int q_count = static_cast<int>(item.q1 - item.q0);
-  const bool try_image = use_shared && q_count * s_count >= kImageGatePairs;
-  bool uniform = false;
-  double shift[3] = {0.0, 0.0, 0.0};
-  double lo[6], hi[6];
-  for (int k = 0; k < 3; ++k) {
-    lo[k] = DBL_MAX;
-    hi[k] = -DBL_MAX;
-    lo[3 + k] = DBL_MAX;
-    hi[3 + k] = -DBL_MAX;
-  }
-  if (use_shared) {
-    for (int t = threadIdx.x; t < s_count; t += blockDim.x) {
-      const int64_t j = item.s0 + t;
-      const double sx = static_cast<double>(spos[3 * j + 0]);
-      const double sy = static_cast<double>(spos[3 * j + 1]);
-      const double sz = static_cast<double>(spos[3 * j + 2]);
-      sh.spos[3 * t + 0] = sx;
-      sh.spos[3 * t + 1] = sy;
-      sh.spos[3 * t + 2] = sz;
-      sh.wq[t] = static_cast<double>(wq[j]);
-      sh.ws[t] = static_cast<double>(ws[j]);
-      sh.orig[t] = orig_s[j];
-      if (try_image) {
-        lo[3] = fmin(lo[3], sx);
-        hi[3] = fmax(hi[3], sx);
-        lo[4] = fmin(lo[4], sy);
-        hi[4] = fmax(hi[4], sy);
-        lo[5] = fmin(lo[5], sz);
-        hi[5] = fmax(hi[5], sz);
-      }
-    }
-  }
-  if (try_image) {
-    for (int64_t i = item.q0 + threadIdx.x; i < item.q1; i += blockDim.x) {
-      const T* qi = qpos + 3 * i;
-      const double qx = static_cast<double>(qi[0]);
-      const double qy = static_cast<double>(qi[1]);
-      const double qz = static_cast<double>(qi[2]);
-      lo[0] = fmin(lo[0], qx);
-      hi[0] = fmax(hi[0], qx);
-      lo[1] = fmin(lo[1], qy);
-      hi[1] = fmax(hi[1], qy);
-      lo[2] = fmin(lo[2], qz);
-      hi[2] = fmax(hi[2], qz);
-    }
-    block_minmax6(lo, hi, img_scratch);
-    uniform = leaf_image(shift, lo, hi, p.boxsize);
-  }
-  if (uniform) {
-    for (int t = threadIdx.x; t < s_count; t += blockDim.x) {
-      sh.spos[3 * t + 0] += shift[0];
-      sh.spos[3 * t + 1] += shift[1];
-      sh.spos[3 * t + 2] += shift[2];
-    }
-  }
-  if (p.rp_pi || p.n_ells > 1 || p.ell_max > 0) {
-    if (p.los == jzradius::kLosFirstPoint ||
-        p.los == jzradius::kLosEndpoint ||
-        p.los == jzradius::kLosMidpoint) {
-      uniform = false;
-    }
-  }
-  const int n_cells = jzradius::hist_cells(p);
-  for (int b = threadIdx.x; b < n_cells; b += blockDim.x) {
-    sh.g[b] = static_cast<double>(g[b]);
-  }
-  __syncthreads();
-
-  const double inv_box[3] = {
-      p.boxsize[0] > 0.0 ? 1.0 / p.boxsize[0] : 0.0,
-      p.boxsize[1] > 0.0 ? 1.0 / p.boxsize[1] : 0.0,
-      p.boxsize[2] > 0.0 ? 1.0 / p.boxsize[2] : 0.0};
-  const double r_max2 = p.r_max * p.r_max;
-  if (uniform) {
-    backward_pairs<T, C, true>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                               splits_q, splits_s, ells, edges2, sh, g,
-                               s_count, use_shared, p, inv_box, r_max2,
-                               gpos_q, gpos_s, gwq, gws);
-  } else {
-    backward_pairs<T, C, false>(item, qpos, spos, centers, wq, ws, orig, orig_s,
-                                splits_q, splits_s, ells, edges2, sh, g,
-                                s_count, use_shared, p, inv_box, r_max2,
-                                gpos_q, gpos_s, gwq, gws);
-  }
+  jzradius_leaf::BackwardLeafArgs<T, C> a{
+      qpos, spos, centers, wq, ws, orig, orig_s, splits_q, splits_s, ells,
+      edges2, g, p, gpos_q, gpos_s, gwq, gws};
+  jzradius_leaf::backward_leaf_item<T, C>(
+      reinterpret_cast<const jzradius_leaf::PackedWorkItem&>(
+          work[blockIdx.x]),
+      a, smem_raw, img_scratch);
 }
+
 
 template <typename T>
 __global__ void node_bounds_kernel(const T* __restrict__ qlo,

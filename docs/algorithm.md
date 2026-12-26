@@ -107,6 +107,21 @@ cannot raise, so the same condition turns the histogram (and every cotangent)
 into `NaN`. An under-counted pair set can therefore never be mistaken for a
 number.
 
+### Fused traversal and leaf processing (M11.2 default)
+
+The production CUDA path no longer materialises the interaction list. In each
+traversal level, `fused_process_kernel` grabs batches of frontier items, runs
+the same `refine_counts`/`child_pair_at` expansion as the legacy scatter,
+appends packed `(start, count)` leaf rectangles to a static shared-memory queue
+(256 entries), and immediately calls the shared leaf forward/backward helpers
+(`src/cuda/jzradius_leaf.cuh`) from all block threads. The traversal status is
+still device-resident: frontier overflow is status 1, malformed planes 2, stuck
+4, and the separate `max_work_items` contract is enforced by an atomic count of
+emitted leaf rectangles with status 5 (no work buffer is allocated). The old
+BFS + flat work-list path remains selectable with the static environment switch
+`JZRADIUS_TRAVERSAL_MODE=legacy` (or `bfs`/`off`/`0`/`false`) and powers the
+legacy FFI handlers.
+
 ### Retired production paths (test-only)
 
 `jzradius/work_queue.py::build_work_items_device` (per-level device queue, D013)

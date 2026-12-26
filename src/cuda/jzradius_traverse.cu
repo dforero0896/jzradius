@@ -20,16 +20,19 @@
 
 #include "xla/ffi/api/ffi.h"
 #include "jzradius_traverse.cuh"
+#include "jzradius_leaf.cuh"
 
 namespace ffi = xla::ffi;
 
 using jzradius::NodeArrays;
+using jzradius::Params;
 using jzradius::kPairEmit;
 namespace trav = jzradius::trav;
 
 namespace {
 
 constexpr int kThreads = 128;
+constexpr int kFusedMaxBlocks = 4096;
 constexpr int kMaxLevels = 32;  // packed planes we accept (jztree builds < 10)
 
 // Device-resident level-loop state; no host read between levels.
@@ -47,7 +50,11 @@ enum : int32_t {
   kMetaNTop = 10,
   kMetaNInit = 11,
   kMetaError = 12,
-  kMetaWords = 16,
+  kMetaFusedCursor = 13,
+  kMetaBudget = 14,
+  kMetaRows = 15,
+  kMetaBudgetHit = 16,
+  kMetaWords = 20,
 };
 
 // ---------------------------------------------------------------------------
@@ -365,6 +372,139 @@ __global__ void advance_meta_kernel(int32_t* meta) {
   ++meta[kMetaSteps];
 }
 
+// ---------------------------------------------------------------------------
+// 3b. M11.2 fused expansion + leaf processing (no interaction-list materialise)
+// ---------------------------------------------------------------------------
+
+__global__ void fused_update_meta_kernel(int32_t* meta, const int32_t* totals,
+                                         int32_t fcap, int32_t row_budget) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  meta[kMetaFusedCursor] = 0;
+  meta[kMetaBudget] = row_budget;
+  if (meta[kMetaBudgetHit]) {
+    meta[kMetaNChild] = 0;
+    meta[kMetaNEmit] = 0;
+    meta[kMetaEmitOk] = 0;
+    return;
+  }
+  if (meta[kMetaError]) {
+    meta[kMetaNChild] = 0;
+    meta[kMetaNEmit] = 0;
+    meta[kMetaEmitOk] = 0;
+    return;
+  }
+  if (meta[kMetaNFront] == 0) {
+    meta[kMetaNChild] = 0;
+    meta[kMetaNEmit] = 0;
+    meta[kMetaEmitOk] = 0;
+    return;
+  }
+  const int32_t n_child = totals[0];
+  meta[kMetaNChild] = n_child;
+  meta[kMetaNEmit] = 0;
+  const bool ok = n_child <= fcap;
+  meta[kMetaEmitOk] = ok ? 1 : 0;
+  if (!ok) meta[kMetaOverflow] = 1;
+}
+
+__global__ void advance_fused_meta_kernel(int32_t* meta) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  if (meta[kMetaNFront] == 0) return;
+  if (meta[kMetaEmitOk]) {
+    meta[kMetaNFront] = meta[kMetaNChild];
+  } else {
+    meta[kMetaNFront] = 0;
+  }
+  ++meta[kMetaSteps];
+}
+
+// Persistent block-level fusion: blocks grab batches of `kThreads` frontier
+// pairs with one shared cursor, expand children into the next frontier, and
+// queue leaf rectangles in shared memory; the whole block then processes each
+// queued rectangle with the same leaf kernels the standalone path uses.  No
+// device work array is allocated or emitted (M11.2).
+template <typename T, typename C, bool Backward>
+__global__ void fused_process_kernel(
+    const NodeArrays qa, const NodeArrays sa, trav::TravParams tp,
+    const int32_t* __restrict__ frontier,
+    const int32_t* __restrict__ child_off,
+    int32_t* __restrict__ next_frontier,
+    const jzradius_leaf::ForwardLeafArgs<T, C> fargs,
+    const jzradius_leaf::BackwardLeafArgs<T, C> bargs,
+    int32_t* __restrict__ meta) {
+  if (!meta[kMetaEmitOk] || meta[kMetaError]) return;
+  extern __shared__ char smem_raw[];
+  __shared__ double img_scratch[12 * 8 + 12];
+  __shared__ int32_t s_qpack[2 * kThreads];
+  __shared__ int32_t s_spack[2 * kThreads];
+  __shared__ int32_t s_qn;
+  __shared__ int32_t s_batch;
+
+  const int32_t n_front = meta[kMetaNFront];
+  while (true) {
+    if (threadIdx.x == 0) {
+      s_batch = atomicAdd(&meta[kMetaFusedCursor], kThreads);
+      s_qn = 0;
+    }
+    __syncthreads();
+    const int32_t base = s_batch;
+    if (base >= n_front) break;
+    const int32_t t = base + static_cast<int32_t>(threadIdx.x);
+    if (t < n_front) {
+      const int32_t nq = frontier[2 * t];
+      const int32_t ns = frontier[2 * t + 1];
+      const trav::PairCounts pc =
+          trav::refine_counts(qa, sa, tp, nq, ns);
+      const int32_t cbase = child_off[t];
+      for (int32_t k = 0; k < pc.n_child; ++k) {
+        int32_t cq, cs;
+        if (!trav::child_pair_at(pc, tp, k, nq, ns, &cq, &cs)) break;
+        next_frontier[2 * (cbase + k)] = cq;
+        next_frontier[2 * (cbase + k) + 1] = cs;
+      }
+      if (pc.n_work > 0) {
+        const int32_t qpack = jzradius::pack_work_range(
+            qa.start[nq], qa.count[nq], tp.start_bits);
+        const int32_t spack = jzradius::pack_work_range(
+            sa.start[ns], sa.count[ns], tp.start_bits);
+        int32_t idx = atomicAdd(&s_qn, 1);
+        s_qpack[idx] = qpack;
+        s_spack[idx] = spack;
+        if (pc.n_work == 2) {
+          idx = atomicAdd(&s_qn, 1);
+          s_qpack[idx] = spack;
+          s_spack[idx] = qpack;
+        }
+      }
+    }
+    __syncthreads();
+    const int32_t n_items = s_qn;
+    if constexpr (!Backward) {
+      // Honor max_work_items without materialising the list: count emitted
+      // leaf rectangles and mark a dedicated overflow status.
+      if (threadIdx.x == 0 && n_items > 0) {
+        const int32_t prev = atomicAdd(&meta[kMetaRows], n_items);
+        if (prev + n_items > meta[kMetaBudget]) {
+          atomicExch(&meta[kMetaBudgetHit], 1);
+        }
+      }
+      __syncthreads();
+      if (meta[kMetaBudgetHit]) return;
+    }
+    for (int32_t i = 0; i < n_items; ++i) {
+      const jzradius_leaf::PackedWorkItem raw{s_qpack[i], s_spack[i]};
+      if constexpr (Backward) {
+        jzradius_leaf::backward_leaf_item<T, C>(raw, bargs, smem_raw,
+                                                img_scratch);
+      } else {
+        jzradius_leaf::forward_leaf_item<T, C>(raw, fargs, smem_raw,
+                                               img_scratch);
+      }
+    }
+    __syncthreads();
+  }
+}
+
 __global__ void finalize_meta_kernel(int32_t* counts, const int32_t* meta) {
   if (blockIdx.x != 0 || threadIdx.x != 0) return;
   counts[0] = meta[kMetaWorkBase];
@@ -374,7 +514,8 @@ __global__ void finalize_meta_kernel(int32_t* counts, const int32_t* meta) {
   // plausible under-count: the whole point of the status word is that a
   // truncated pair set can never look like a result (Rev 4 overflow gate, D025).
   const int32_t stuck = (meta[kMetaNFront] != 0 && meta[kMetaOverflow] == 0) ? 4 : 0;
-  counts[1] = meta[kMetaOverflow] != 0 ? meta[kMetaOverflow] : stuck;
+  counts[1] = meta[kMetaBudgetHit] ? 5
+             : (meta[kMetaOverflow] != 0 ? meta[kMetaOverflow] : stuck);
 }
 
 __global__ void scatter_kernel(const NodeArrays qa, const NodeArrays sa,
@@ -923,6 +1064,406 @@ ffi::Error TraverseImpl(cudaStream_t stream, ffi::AnyBuffer n2n,
       boxsize_z, work_cap, frontier_cap, pad_tail, work_ptr, counts_ptr);
 }
 
+
+// ---------------------------------------------------------------------------
+// M11.2 fused driver: build the same canonical node arrays and frontier walk
+// as `traverse_typed`, but every step's scatter is fused with leaf processing.
+// ---------------------------------------------------------------------------
+
+inline jzradius::Params make_fused_params(
+    int64_t n_q, int64_t n_s, int32_t n_bins, int32_t self_query,
+    int32_t unique_pairs, int32_t n_splits, int32_t mode, double r_max,
+    double boxsize_x, double boxsize_y, double boxsize_z, double temperature,
+    double soft_alpha, double eps, double r_safe, double pair_scale,
+    int32_t max_leaf_size, int32_t n_ells, int32_t ell_max, int32_t los,
+    int32_t n_bins2, int32_t rp_pi, int32_t soft_axes, int32_t soft_theta,
+    int32_t s_mu, int32_t k_axis, int32_t sattrs, double sel_s_min,
+    double sel_s_max, double sel_cos_lo, double sel_cos_hi) {
+  jzradius::Params p{};
+  p.n_q = n_q;
+  p.n_s = n_s;
+  p.n_bins = n_bins;
+  p.n_work = 0;
+  p.work_bits = jzradius::work_start_bits(n_q, n_s);
+  p.self_query = self_query;
+  p.unique_pairs = unique_pairs;
+  p.n_splits = n_splits;
+  p.mode = mode;
+  p.r_max = r_max;
+  p.boxsize[0] = boxsize_x;
+  p.boxsize[1] = boxsize_y;
+  p.boxsize[2] = boxsize_z;
+  p.temperature = temperature;
+  p.soft_alpha = soft_alpha;
+  p.eps = eps;
+  p.r_safe = r_safe;
+  p.pair_scale = pair_scale;
+  p.max_leaf_size = max_leaf_size;
+  p.n_ells = n_ells;
+  p.ell_max = ell_max;
+  p.los = los;
+  p.n_bins2 = n_bins2;
+  p.rp_pi = rp_pi;
+  p.soft_axes = soft_axes;
+  p.soft_theta = soft_theta;
+  p.s_mu = s_mu;
+  p.k_axis = k_axis;
+  p.sattrs = sattrs;
+  p.sel_s_min = sel_s_min;
+  p.sel_s_max = sel_s_max;
+  p.sel_cos_lo = sel_cos_lo;
+  p.sel_cos_hi = sel_cos_hi;
+  return p;
+}
+
+inline size_t leaf_smem_bytes(int max_leaf_size, int n_cells) {
+  size_t bytes = 3 * size_t(max_leaf_size) * sizeof(double) +
+                 2 * size_t(max_leaf_size) * sizeof(double) +
+                 size_t(max_leaf_size) * sizeof(int32_t);
+  bytes = (bytes + 7u) & ~size_t(7u);
+  return bytes + size_t(n_cells) * sizeof(double);
+}
+
+template <typename T, typename C, bool Backward>
+inline ffi::Error configure_fused_smem(size_t bytes) {
+  if (bytes <= 48 * 1024) return ffi::Error::Success();
+  const cudaError_t e = cudaFuncSetAttribute(
+      fused_process_kernel<T, C, Backward>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
+  if (e != cudaSuccess) {
+    return ffi::Error::Internal(
+        "jzradius: fused traversal shared-memory limit");
+  }
+  return ffi::Error::Success();
+}
+
+template <typename T, typename C, bool Backward>
+ffi::Error traverse_fused_driver(
+    cudaStream_t stream, trav::PlaneView qpv, int32_t q_bound,
+    int64_t q_n2n_len, int64_t q_n2l_len, const T* qpos, int32_t n_q,
+    trav::PlaneView spv, int32_t s_bound, int64_t s_n2n_len,
+    int64_t s_n2l_len, const T* spos_in, int32_t n_s, const Params& p,
+    const T* wq, const T* ws, const int32_t* orig, const int32_t* orig_s,
+    const int32_t* splits_q, const int32_t* splits_s, const int32_t* ells,
+    const C* edges2, const C* centers, const T* g, T* hist, T* gpos_q,
+    T* gpos_s, T* gwq, T* gws, int32_t* counts, double prune_tol,
+    int32_t frontier_cap, int32_t row_budget) {
+  const bool self = p.self_query != 0;
+  const trav::PlaneView s_view = self ? qpv : spv;
+  const int32_t s_bound_use = self ? q_bound : s_bound;
+  const T* spos = self ? qpos : spos_in;
+  const int32_t n_s_use = self ? n_q : n_s;
+  const int32_t nlevels_q = qpv.nlevels;
+  const int32_t nlevels_s = s_view.nlevels;
+  const int32_t qb = q_bound > 0 ? q_bound : 1;
+  const int32_t sb = s_bound_use > 0 ? s_bound_use : 1;
+
+  DevPlane dev_q, dev_s;
+  ffi::Error err = dev_q.alloc(stream, nlevels_q);
+  if (err.failure()) {
+    dev_q.free(stream);
+    return err;
+  }
+  if (!self) {
+    err = dev_s.alloc(stream, nlevels_s);
+    if (err.failure()) {
+      dev_q.free(stream);
+      dev_s.free(stream);
+      return err;
+    }
+  }
+  const trav::PlaneView dqpv{qpv.n2n, qpv.n2n_ispl, qpv.n2l, qpv.n2l_ispl,
+                             dev_q.id_base, nlevels_q};
+  const trav::PlaneView dspv{
+      s_view.n2n, s_view.n2n_ispl, s_view.n2l, s_view.n2l_ispl,
+      self ? dev_q.id_base : dev_s.id_base, nlevels_s};
+  auto finish = [&](ffi::Error e) {
+    dev_q.free(stream);
+    dev_s.free(stream);
+    return e;
+  };
+
+  trav::TravParams tp{};
+  tp.n_particles = n_q;
+  tp.self_query = p.self_query;
+  tp.unique_pairs = p.unique_pairs;
+  tp.r_max = p.r_max;
+  tp.prune_tol = prune_tol;
+  tp.boxsize[0] = p.boxsize[0];
+  tp.boxsize[1] = p.boxsize[1];
+  tp.boxsize[2] = p.boxsize[2];
+  tp.work_cap = 0;
+  tp.start_bits =
+      jzradius::work_start_bits(n_q, self ? n_q : n_s_use);
+
+  const int32_t max_nodes = qb > sb ? qb : sb;
+  int32_t fcap = frontier_cap > 0
+                     ? frontier_cap
+                     : (max_nodes < 64 ? 4096 : 64 * max_nodes);
+  if (fcap < kThreads) fcap = kThreads;
+  if (fcap > kFrontierMax) fcap = kFrontierMax;
+  tp.frontier_cap = fcap;
+  const int32_t nblk = (fcap + kThreads - 1) / kThreads;
+  const int32_t fblocks = nblk < kFusedMaxBlocks ? nblk : kFusedMaxBlocks;
+
+  Scratch qs, ss;
+  err = alloc_scratch(&qs, qb, fcap, nblk, stream);
+  if (err.failure()) {
+    free_scratch(&qs, stream);
+    return finish(err);
+  }
+  if (!self) {
+    err = alloc_scratch(&ss, sb, fcap, nblk, stream);
+    if (err.failure()) {
+      free_scratch(&qs, stream);
+      free_scratch(&ss, stream);
+      return finish(err);
+    }
+  }
+  const NodeArrays qa{qs.start, qs.count, qs.left, qs.right, qs.lo, qs.hi};
+  const NodeArrays sa =
+      self ? qa
+           : NodeArrays{ss.start, ss.count, ss.left, ss.right, ss.lo, ss.hi};
+
+  cudaMemsetAsync(qs.meta, 0, kMetaWords * sizeof(int32_t), stream);
+  if (!self) cudaMemsetAsync(ss.meta, 0, kMetaWords * sizeof(int32_t), stream);
+  plane_meta_kernel<<<1, 1, 0, stream>>>(
+      dqpv.n2n_ispl, dqpv.n2l_ispl, nlevels_q, q_n2n_len, q_n2l_len,
+      p.self_query, dev_q.id_base, qs.meta);
+  if (!self) {
+    plane_meta_kernel<<<1, 1, 0, stream>>>(
+        dspv.n2n_ispl, dspv.n2l_ispl, nlevels_s, s_n2n_len, s_n2l_len, 0,
+        dev_s.id_base, ss.meta);
+  }
+  int grid = (qb + kThreads - 1) / kThreads;
+  structure_kernel<<<grid, kThreads, 0, stream>>>(
+      dqpv, qb, qs.meta, n_q, qs.start, qs.count, qs.left, qs.right);
+  if (!self) {
+    grid = (sb + kThreads - 1) / kThreads;
+    structure_kernel<<<grid, kThreads, 0, stream>>>(
+        dspv, sb, ss.meta, n_s_use, ss.start, ss.count, ss.left, ss.right);
+  }
+  grid = (qb + kThreads - 1) / kThreads;
+  leaf_boxes_kernel<T><<<grid, kThreads, 0, stream>>>(
+      qpos, qs.start, qs.count, qs.left, qb, qs.meta, qs.lo, qs.hi);
+  if (!self) {
+    grid = (sb + kThreads - 1) / kThreads;
+    leaf_boxes_kernel<T><<<grid, kThreads, 0, stream>>>(
+        spos, ss.start, ss.count, ss.left, sb, ss.meta, ss.lo, ss.hi);
+  }
+  for (int32_t plane = 1; plane < nlevels_q; ++plane) {
+    grid = (qb + kThreads - 1) / kThreads;
+    internal_boxes_kernel<<<grid, kThreads, 0, stream>>>(
+        qs.left, qs.right, dev_q.id_base, plane, qb, dqpv.n2n_ispl, qs.meta,
+        qs.lo, qs.hi, qs.lo, qs.hi);
+  }
+  if (!self) {
+    for (int32_t plane = 1; plane < nlevels_s; ++plane) {
+      grid = (sb + kThreads - 1) / kThreads;
+      internal_boxes_kernel<<<grid, kThreads, 0, stream>>>(
+          ss.left, ss.right, dev_s.id_base, plane, sb, dspv.n2n_ispl, ss.meta,
+          ss.lo, ss.hi, ss.lo, ss.hi);
+    }
+  }
+  grid = (fcap + kThreads - 1) / kThreads;
+  if (self) {
+    init_frontier_kernel<<<grid, kThreads, 0, stream>>>(
+        dev_q.id_base, fcap, qs.fa, qs.meta);
+  } else {
+    init_frontier_cross_kernel<<<grid, kThreads, 0, stream>>>(
+        dev_q.id_base, dev_s.id_base, fcap, qs.fa, qs.meta, ss.meta);
+  }
+
+  jzradius_leaf::ForwardLeafArgs<T, C> fargs{};
+  jzradius_leaf::BackwardLeafArgs<T, C> bargs{};
+  fargs.p = p;
+  bargs.p = p;
+  if constexpr (Backward) {
+    bargs.qpos = qpos;
+    bargs.spos = spos;
+    bargs.centers = centers;
+    bargs.wq = wq;
+    bargs.ws = ws;
+    bargs.orig = orig;
+    bargs.orig_s = orig_s;
+    bargs.splits_q = splits_q;
+    bargs.splits_s = splits_s;
+    bargs.ells = ells;
+    bargs.edges2 = edges2;
+    bargs.g = g;
+    bargs.gpos_q = gpos_q;
+    bargs.gpos_s = gpos_s;
+    bargs.gwq = gwq;
+    bargs.gws = gws;
+  } else {
+    fargs.qpos = qpos;
+    fargs.spos = spos;
+    fargs.centers = centers;
+    fargs.wq = wq;
+    fargs.ws = ws;
+    fargs.orig = orig;
+    fargs.orig_s = orig_s;
+    fargs.splits_q = splits_q;
+    fargs.splits_s = splits_s;
+    fargs.ells = ells;
+    fargs.edges2 = edges2;
+    fargs.hist = hist;
+  }
+
+  const int32_t n_cells = jzradius::hist_cells(p);
+  const size_t smem = leaf_smem_bytes(p.max_leaf_size, n_cells);
+  err = configure_fused_smem<T, C, Backward>(smem);
+  if (err.failure()) {
+    free_scratch(&qs, stream);
+    if (!self) free_scratch(&ss, stream);
+    return finish(err);
+  }
+
+  const int32_t max_steps =
+      self ? (2 * nlevels_q + 1) : (nlevels_q + nlevels_s + 2);
+  for (int32_t step = 0; step <= max_steps; ++step) {
+    const int32_t* cur = (step & 1) ? qs.fb : qs.fa;
+    int32_t* nxt = (step & 1) ? qs.fa : qs.fb;
+    refine_kernel<<<nblk, kThreads, 0, stream>>>(
+        qa, sa, tp, cur, qs.meta, qs.child_cnt, qs.work_cnt);
+    scan_local_kernel<<<nblk, kThreads, 0, stream>>>(
+        qs.child_cnt, qs.work_cnt, qs.meta, qs.incl_a, qs.incl_b, qs.blk_a,
+        qs.blk_b);
+    scan_blocks_kernel<<<1, 1, 0, stream>>>(qs.blk_a, qs.blk_b, nblk,
+                                            qs.base_a, qs.base_b);
+    scan_finalize_kernel<<<nblk, kThreads, 0, stream>>>(
+        qs.child_cnt, qs.incl_a, qs.base_a, qs.meta, qs.child_off, qs.totals);
+    scan_finalize_kernel<<<nblk, kThreads, 0, stream>>>(
+        qs.work_cnt, qs.incl_b, qs.base_b, qs.meta, qs.work_off,
+        qs.totals + 1);
+    fused_update_meta_kernel<<<1, 1, 0, stream>>>(qs.meta, qs.totals, fcap,
+                                                     row_budget);
+    fused_process_kernel<T, C, Backward><<<fblocks, kThreads, smem, stream>>>(
+        qa, sa, tp, cur, qs.child_off, nxt, fargs, bargs, qs.meta);
+    advance_fused_meta_kernel<<<1, 1, 0, stream>>>(qs.meta);
+  }
+  finalize_meta_kernel<<<1, 1, 0, stream>>>(counts, qs.meta);
+  free_scratch(&qs, stream);
+  if (!self) free_scratch(&ss, stream);
+  return finish(ffi::Error::Success());
+}
+
+
+inline ffi::Error validate_fused_buffers(
+    const ffi::AnyBuffer& q_n2n, const ffi::AnyBuffer& q_n2n_ispl,
+    const ffi::AnyBuffer& q_n2l, const ffi::AnyBuffer& q_n2l_ispl,
+    const ffi::AnyBuffer& qpos, const ffi::AnyBuffer& s_n2n,
+    const ffi::AnyBuffer& s_n2n_ispl, const ffi::AnyBuffer& s_n2l,
+    const ffi::AnyBuffer& s_n2l_ispl, const ffi::AnyBuffer& spos,
+    const ffi::AnyBuffer& centers, const ffi::AnyBuffer& wq,
+    const ffi::AnyBuffer& ws, const ffi::AnyBuffer& orig,
+    const ffi::AnyBuffer& orig_s, const ffi::AnyBuffer& splits_q,
+    const ffi::AnyBuffer& splits_s, const ffi::AnyBuffer& ells,
+    const ffi::AnyBuffer& edges2, int32_t self_query, int32_t unique_pairs,
+    int32_t n_splits, int32_t mode, double r_max, double boxsize_x,
+    double boxsize_y, double boxsize_z, double temperature,
+    double soft_alpha, double eps, double r_safe, double pair_scale,
+    int32_t max_leaf_size, int32_t n_ells, int32_t ell_max, int32_t los,
+    int32_t n_bins2, int32_t rp_pi, int32_t soft_axes, int32_t soft_theta,
+    int32_t s_mu, int32_t k_axis, int32_t sattrs, double sel_s_min,
+    double sel_s_max, double sel_cos_lo, double sel_cos_hi, PlaneDesc* qp,
+    PlaneDesc* sp, Params* p_out) {
+  const auto qtype = qpos.element_type();
+  if ((qtype != ffi::DataType::F32 && qtype != ffi::DataType::F64) ||
+      spos.element_type() != qtype || centers.element_type() != qtype ||
+      wq.element_type() != qtype || ws.element_type() != qtype ||
+      edges2.element_type() != qtype) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: fused traversal positions/weights/centers must share "
+        "float32 or float64 dtype");
+  }
+  if (qpos.dimensions().size() != 2 || qpos.dimensions()[1] != 3 ||
+      spos.dimensions().size() != 2 || spos.dimensions()[1] != 3) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: positions must be (N, 3) buffers");
+  }
+  if (centers.dimensions().size() != 1 ||
+      centers.element_count() <
+          ((mode == jzradius::kModeHard || mode == jzradius::kModeGaussian)
+               ? 2
+               : 1)) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: centers/edges must be a non-empty 1-D buffer");
+  }
+  if (orig.element_type() != ffi::DataType::S32 ||
+      orig_s.element_type() != ffi::DataType::S32 ||
+      splits_q.element_type() != ffi::DataType::S32 ||
+      splits_s.element_type() != ffi::DataType::S32 ||
+      ells.element_type() != ffi::DataType::S32) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: orig/splits/ells must be int32 buffers");
+  }
+  ffi::Error err =
+      describe_plane(q_n2n, q_n2n_ispl, q_n2l, q_n2l_ispl, qp);
+  if (err.failure()) return err;
+  err = describe_plane(s_n2n, s_n2n_ispl, s_n2l, s_n2l_ispl, sp);
+  if (err.failure()) return err;
+
+  const int64_t n_q = qpos.dimensions()[0];
+  const int64_t n_s = spos.dimensions()[0];
+  if (qpos.element_count() != 3 * n_q ||
+      spos.element_count() != 3 * n_s) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: positions must be dense (N, 3)");
+  }
+  if (self_query && n_q != n_s) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: self traversal requires equally sized query/source arrays");
+  }
+  const int32_t n_bins =
+      static_cast<int32_t>(centers.element_count()) -
+      ((mode == jzradius::kModeHard || mode == jzradius::kModeGaussian) ? 1
+                                                                        : 0);
+  if (n_bins <= 0 || max_leaf_size <= 0) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: invalid bin count or leaf size");
+  }
+  const Params p = make_fused_params(
+      n_q, n_s, n_bins, self_query, unique_pairs, n_splits, mode, r_max,
+      boxsize_x, boxsize_y, boxsize_z, temperature, soft_alpha, eps, r_safe,
+      pair_scale, max_leaf_size, n_ells, ell_max, los, n_bins2, rp_pi,
+      soft_axes, soft_theta, s_mu, k_axis, sattrs, sel_s_min, sel_s_max,
+      sel_cos_lo, sel_cos_hi);
+  if (wq.element_count() != p.n_q || ws.element_count() != p.n_s ||
+      orig.element_count() != p.n_q || orig_s.element_count() != p.n_s ||
+      ells.element_count() != p.n_ells) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: fused traversal weight/orig/ells shape mismatch");
+  }
+  const bool splits_ok =
+      p.n_splits >= 0 &&
+      (p.n_splits > 0 ? (splits_q.element_count() == p.n_q &&
+                         splits_s.element_count() == p.n_s)
+                      : (splits_q.element_count() == 0 &&
+                         splits_s.element_count() == 0));
+  if (!splits_ok) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: fused traversal split-label shape mismatch");
+  }
+  const bool edges_ok =
+      !(p.rp_pi &&
+        edges2.element_count() !=
+            int64_t(p.n_bins2) +
+                (p.mode == jzradius::kModeSoftmax ? 0 : 1)) &&
+      !(p.s_mu && edges2.element_count() != int64_t(p.n_bins2) + 1) &&
+      !(p.k_axis && edges2.element_count() != int64_t(p.n_bins2)) &&
+      !(p.soft_theta &&
+        edges2.element_count() !=
+            int64_t(p.n_bins) +
+                (p.mode == jzradius::kModeSoftmax ? 0 : 1));
+  if (!edges_ok) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: fused traversal edges2 shape mismatch");
+  }
+  *p_out = p;
+  return ffi::Error::Success();
+}
+
 }  // namespace
 
 ffi::Error TraverseCrossImpl(
@@ -984,6 +1525,299 @@ ffi::Error TraverseCrossImpl(
       r_max, prune_tol, boxsize_x, boxsize_y, boxsize_z, work_cap,
       frontier_cap, pad_tail, work_ptr, counts_ptr);
 }
+
+
+static ffi::Error TraverseForwardImpl(
+    cudaStream_t stream, ffi::AnyBuffer q_n2n, ffi::AnyBuffer q_n2n_ispl,
+    ffi::AnyBuffer q_n2l, ffi::AnyBuffer q_n2l_ispl, ffi::AnyBuffer qpos,
+    ffi::AnyBuffer s_n2n, ffi::AnyBuffer s_n2n_ispl, ffi::AnyBuffer s_n2l,
+    ffi::AnyBuffer s_n2l_ispl, ffi::AnyBuffer spos, ffi::AnyBuffer centers,
+    ffi::AnyBuffer wq, ffi::AnyBuffer ws, ffi::AnyBuffer orig,
+    ffi::AnyBuffer orig_s, ffi::AnyBuffer splits_q, ffi::AnyBuffer splits_s,
+    ffi::AnyBuffer ells, ffi::AnyBuffer edges2,
+    ffi::Result<ffi::AnyBuffer> hist, ffi::Result<ffi::AnyBuffer> counts,
+    int32_t self_query, int32_t unique_pairs, int32_t n_splits, int32_t mode,
+    double r_max, double boxsize_x, double boxsize_y, double boxsize_z,
+    double temperature, double soft_alpha, double eps, double r_safe,
+    double pair_scale, int32_t max_leaf_size, int32_t n_ells, int32_t ell_max,
+    int32_t los, int32_t n_bins2, int32_t rp_pi, int32_t soft_axes,
+    int32_t soft_theta, int32_t s_mu, int32_t k_axis, int32_t sattrs,
+    double sel_s_min, double sel_s_max, double sel_cos_lo, double sel_cos_hi,
+    int32_t frontier_cap, double prune_tol, int32_t max_work_items) {
+  PlaneDesc qp, sp;
+  Params p;
+  ffi::Error err = validate_fused_buffers(
+      q_n2n, q_n2n_ispl, q_n2l, q_n2l_ispl, qpos, s_n2n, s_n2n_ispl, s_n2l,
+      s_n2l_ispl, spos, centers, wq, ws, orig, orig_s, splits_q, splits_s,
+      ells, edges2, self_query, unique_pairs, n_splits, mode, r_max,
+      boxsize_x, boxsize_y, boxsize_z, temperature, soft_alpha, eps, r_safe,
+      pair_scale, max_leaf_size, n_ells, ell_max, los, n_bins2, rp_pi,
+      soft_axes, soft_theta, s_mu, k_axis, sattrs, sel_s_min, sel_s_max,
+      sel_cos_lo, sel_cos_hi, &qp, &sp, &p);
+  if (err.failure()) return err;
+  if (hist->element_type() != qpos.element_type() ||
+      hist->element_count() != jzradius::hist_total_cells(p) ||
+      counts->element_type() != ffi::DataType::S32 ||
+      counts->element_count() != 3) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: fused forward output shape mismatch");
+  }
+  const size_t scalar =
+      qpos.element_type() == ffi::DataType::F64 ? sizeof(double)
+                                                 : sizeof(float);
+  cudaMemsetAsync(hist->untyped_data(), 0,
+                  jzradius::hist_total_cells(p) * scalar, stream);
+  const int32_t* sq = p.n_splits > 0
+      ? static_cast<const int32_t*>(splits_q.untyped_data()) : nullptr;
+  const int32_t* ss = p.n_splits > 0
+      ? static_cast<const int32_t*>(splits_s.untyped_data()) : nullptr;
+  int32_t* counts_ptr = static_cast<int32_t*>(counts->untyped_data());
+  if (qpos.element_type() == ffi::DataType::F64) {
+    return traverse_fused_driver<double, double, false>(
+        stream, qp.pv, qp.n_nodes_bound, qp.n2n_len, qp.n2l_len,
+        static_cast<const double*>(qpos.untyped_data()),
+        int32_t(qpos.dimensions()[0]), sp.pv, sp.n_nodes_bound, sp.n2n_len,
+        sp.n2l_len, static_cast<const double*>(spos.untyped_data()),
+        int32_t(spos.dimensions()[0]), p,
+        static_cast<const double*>(wq.untyped_data()),
+        static_cast<const double*>(ws.untyped_data()),
+        static_cast<const int32_t*>(orig.untyped_data()),
+        static_cast<const int32_t*>(orig_s.untyped_data()), sq, ss,
+        static_cast<const int32_t*>(ells.untyped_data()),
+        static_cast<const double*>(edges2.untyped_data()),
+        static_cast<const double*>(centers.untyped_data()), nullptr,
+        static_cast<double*>(hist->untyped_data()), nullptr, nullptr, nullptr,
+        nullptr, counts_ptr, prune_tol, frontier_cap, max_work_items);
+  }
+  return traverse_fused_driver<float, float, false>(
+      stream, qp.pv, qp.n_nodes_bound, qp.n2n_len, qp.n2l_len,
+      static_cast<const float*>(qpos.untyped_data()),
+      int32_t(qpos.dimensions()[0]), sp.pv, sp.n_nodes_bound, sp.n2n_len,
+      sp.n2l_len, static_cast<const float*>(spos.untyped_data()),
+      int32_t(spos.dimensions()[0]), p,
+      static_cast<const float*>(wq.untyped_data()),
+      static_cast<const float*>(ws.untyped_data()),
+      static_cast<const int32_t*>(orig.untyped_data()),
+      static_cast<const int32_t*>(orig_s.untyped_data()), sq, ss,
+      static_cast<const int32_t*>(ells.untyped_data()),
+      static_cast<const float*>(edges2.untyped_data()),
+      static_cast<const float*>(centers.untyped_data()), nullptr,
+      static_cast<float*>(hist->untyped_data()), nullptr, nullptr, nullptr,
+      nullptr, counts_ptr, prune_tol, frontier_cap, max_work_items);
+}
+
+static ffi::Error TraverseBackwardImpl(
+    cudaStream_t stream, ffi::AnyBuffer q_n2n, ffi::AnyBuffer q_n2n_ispl,
+    ffi::AnyBuffer q_n2l, ffi::AnyBuffer q_n2l_ispl, ffi::AnyBuffer qpos,
+    ffi::AnyBuffer s_n2n, ffi::AnyBuffer s_n2n_ispl, ffi::AnyBuffer s_n2l,
+    ffi::AnyBuffer s_n2l_ispl, ffi::AnyBuffer spos, ffi::AnyBuffer centers,
+    ffi::AnyBuffer wq, ffi::AnyBuffer ws, ffi::AnyBuffer orig,
+    ffi::AnyBuffer orig_s, ffi::AnyBuffer splits_q, ffi::AnyBuffer splits_s,
+    ffi::AnyBuffer ells, ffi::AnyBuffer edges2, ffi::AnyBuffer g,
+    ffi::Result<ffi::AnyBuffer> gpos_q,
+    ffi::Result<ffi::AnyBuffer> gpos_s, ffi::Result<ffi::AnyBuffer> gwq,
+    ffi::Result<ffi::AnyBuffer> gws, ffi::Result<ffi::AnyBuffer> counts,
+    int32_t self_query, int32_t unique_pairs, int32_t n_splits, int32_t mode,
+    double r_max, double boxsize_x, double boxsize_y, double boxsize_z,
+    double temperature, double soft_alpha, double eps, double r_safe,
+    double pair_scale, int32_t max_leaf_size, int32_t n_ells, int32_t ell_max,
+    int32_t los, int32_t n_bins2, int32_t rp_pi, int32_t soft_axes,
+    int32_t soft_theta, int32_t s_mu, int32_t k_axis, int32_t sattrs,
+    double sel_s_min, double sel_s_max, double sel_cos_lo, double sel_cos_hi,
+    int32_t frontier_cap, double prune_tol) {
+  PlaneDesc qp, sp;
+  Params p;
+  ffi::Error err = validate_fused_buffers(
+      q_n2n, q_n2n_ispl, q_n2l, q_n2l_ispl, qpos, s_n2n, s_n2n_ispl, s_n2l,
+      s_n2l_ispl, spos, centers, wq, ws, orig, orig_s, splits_q, splits_s,
+      ells, edges2, self_query, unique_pairs, n_splits, mode, r_max,
+      boxsize_x, boxsize_y, boxsize_z, temperature, soft_alpha, eps, r_safe,
+      pair_scale, max_leaf_size, n_ells, ell_max, los, n_bins2, rp_pi,
+      soft_axes, soft_theta, s_mu, k_axis, sattrs, sel_s_min, sel_s_max,
+      sel_cos_lo, sel_cos_hi, &qp, &sp, &p);
+  if (err.failure()) return err;
+  const auto qtype = qpos.element_type();
+  if (g.element_type() != qtype ||
+      g.element_count() != jzradius::hist_total_cells(p) ||
+      gpos_q->element_type() != qtype || gpos_s->element_type() != qtype ||
+      gwq->element_type() != qtype || gws->element_type() != qtype ||
+      gpos_q->element_count() != 3 * p.n_q ||
+      gpos_s->element_count() != 3 * p.n_s ||
+      gwq->element_count() != p.n_q || gws->element_count() != p.n_s ||
+      counts->element_type() != ffi::DataType::S32 ||
+      counts->element_count() != 3) {
+    return ffi::Error::InvalidArgument(
+        "jzradius: fused backward output shape mismatch");
+  }
+  const size_t scalar = qtype == ffi::DataType::F64 ? sizeof(double)
+                                                     : sizeof(float);
+  cudaMemsetAsync(gpos_q->untyped_data(), 0, 3 * p.n_q * scalar, stream);
+  cudaMemsetAsync(gpos_s->untyped_data(), 0, 3 * p.n_s * scalar, stream);
+  cudaMemsetAsync(gwq->untyped_data(), 0, p.n_q * scalar, stream);
+  cudaMemsetAsync(gws->untyped_data(), 0, p.n_s * scalar, stream);
+  const int32_t* sq = p.n_splits > 0
+      ? static_cast<const int32_t*>(splits_q.untyped_data()) : nullptr;
+  const int32_t* ss = p.n_splits > 0
+      ? static_cast<const int32_t*>(splits_s.untyped_data()) : nullptr;
+  int32_t* counts_ptr = static_cast<int32_t*>(counts->untyped_data());
+  if (qtype == ffi::DataType::F64) {
+    return traverse_fused_driver<double, double, true>(
+        stream, qp.pv, qp.n_nodes_bound, qp.n2n_len, qp.n2l_len,
+        static_cast<const double*>(qpos.untyped_data()),
+        int32_t(qpos.dimensions()[0]), sp.pv, sp.n_nodes_bound, sp.n2n_len,
+        sp.n2l_len, static_cast<const double*>(spos.untyped_data()),
+        int32_t(spos.dimensions()[0]), p,
+        static_cast<const double*>(wq.untyped_data()),
+        static_cast<const double*>(ws.untyped_data()),
+        static_cast<const int32_t*>(orig.untyped_data()),
+        static_cast<const int32_t*>(orig_s.untyped_data()), sq, ss,
+        static_cast<const int32_t*>(ells.untyped_data()),
+        static_cast<const double*>(edges2.untyped_data()),
+        static_cast<const double*>(centers.untyped_data()),
+        static_cast<const double*>(g.untyped_data()), nullptr,
+        static_cast<double*>(gpos_q->untyped_data()),
+        static_cast<double*>(gpos_s->untyped_data()),
+        static_cast<double*>(gwq->untyped_data()),
+        static_cast<double*>(gws->untyped_data()), counts_ptr, prune_tol,
+        frontier_cap, 0);
+  }
+  return traverse_fused_driver<float, float, true>(
+      stream, qp.pv, qp.n_nodes_bound, qp.n2n_len, qp.n2l_len,
+      static_cast<const float*>(qpos.untyped_data()),
+      int32_t(qpos.dimensions()[0]), sp.pv, sp.n_nodes_bound, sp.n2n_len,
+      sp.n2l_len, static_cast<const float*>(spos.untyped_data()),
+      int32_t(spos.dimensions()[0]), p,
+      static_cast<const float*>(wq.untyped_data()),
+      static_cast<const float*>(ws.untyped_data()),
+      static_cast<const int32_t*>(orig.untyped_data()),
+      static_cast<const int32_t*>(orig_s.untyped_data()), sq, ss,
+      static_cast<const int32_t*>(ells.untyped_data()),
+      static_cast<const float*>(edges2.untyped_data()),
+      static_cast<const float*>(centers.untyped_data()),
+      static_cast<const float*>(g.untyped_data()), nullptr,
+      static_cast<float*>(gpos_q->untyped_data()),
+      static_cast<float*>(gpos_s->untyped_data()),
+      static_cast<float*>(gwq->untyped_data()),
+      static_cast<float*>(gws->untyped_data()), counts_ptr, prune_tol,
+      frontier_cap, 0);
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    JzRadiusTraverseForward, TraverseForwardImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::AnyBuffer>()  // q n2n
+        .Arg<ffi::AnyBuffer>()  // q n2n_ispl
+        .Arg<ffi::AnyBuffer>()  // q n2l
+        .Arg<ffi::AnyBuffer>()  // q n2l_ispl
+        .Arg<ffi::AnyBuffer>()  // q positions (Morton sorted)
+        .Arg<ffi::AnyBuffer>()  // s n2n
+        .Arg<ffi::AnyBuffer>()  // s n2n_ispl
+        .Arg<ffi::AnyBuffer>()  // s n2l
+        .Arg<ffi::AnyBuffer>()  // s n2l_ispl
+        .Arg<ffi::AnyBuffer>()  // s positions (Morton sorted)
+        .Arg<ffi::AnyBuffer>()  // centers / edges
+        .Arg<ffi::AnyBuffer>()  // wq
+        .Arg<ffi::AnyBuffer>()  // ws
+        .Arg<ffi::AnyBuffer>()  // orig
+        .Arg<ffi::AnyBuffer>()  // orig_s
+        .Arg<ffi::AnyBuffer>()  // splits_q
+        .Arg<ffi::AnyBuffer>()  // splits_s
+        .Arg<ffi::AnyBuffer>()  // ells
+        .Arg<ffi::AnyBuffer>()  // edges2
+        .Ret<ffi::AnyBuffer>()  // hist
+        .Ret<ffi::AnyBuffer>()  // counts (0, overflow, steps)
+        .Attr<int32_t>("self_query")
+        .Attr<int32_t>("unique_pairs")
+        .Attr<int32_t>("n_splits")
+        .Attr<int32_t>("mode")
+        .Attr<double>("r_max")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
+        .Attr<double>("temperature")
+        .Attr<double>("soft_alpha")
+        .Attr<double>("eps")
+        .Attr<double>("r_safe")
+        .Attr<double>("pair_scale")
+        .Attr<int32_t>("max_leaf_size")
+        .Attr<int32_t>("n_ells")
+        .Attr<int32_t>("ell_max")
+        .Attr<int32_t>("los")
+        .Attr<int32_t>("n_bins2")
+        .Attr<int32_t>("rp_pi")
+        .Attr<int32_t>("soft_axes")
+        .Attr<int32_t>("soft_theta")
+        .Attr<int32_t>("s_mu")
+        .Attr<int32_t>("k_axis")
+        .Attr<int32_t>("sattrs")
+        .Attr<double>("sel_s_min")
+        .Attr<double>("sel_s_max")
+        .Attr<double>("sel_cos_lo")
+        .Attr<double>("sel_cos_hi")
+        .Attr<int32_t>("frontier_cap")
+        .Attr<double>("prune_tol")
+        .Attr<int32_t>("max_work_items"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    JzRadiusTraverseBackward, TraverseBackwardImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::AnyBuffer>()  // q n2n
+        .Arg<ffi::AnyBuffer>()  // q n2n_ispl
+        .Arg<ffi::AnyBuffer>()  // q n2l
+        .Arg<ffi::AnyBuffer>()  // q n2l_ispl
+        .Arg<ffi::AnyBuffer>()  // q positions (Morton sorted)
+        .Arg<ffi::AnyBuffer>()  // s n2n
+        .Arg<ffi::AnyBuffer>()  // s n2n_ispl
+        .Arg<ffi::AnyBuffer>()  // s n2l
+        .Arg<ffi::AnyBuffer>()  // s n2l_ispl
+        .Arg<ffi::AnyBuffer>()  // s positions (Morton sorted)
+        .Arg<ffi::AnyBuffer>()  // centers / edges
+        .Arg<ffi::AnyBuffer>()  // wq
+        .Arg<ffi::AnyBuffer>()  // ws
+        .Arg<ffi::AnyBuffer>()  // orig
+        .Arg<ffi::AnyBuffer>()  // orig_s
+        .Arg<ffi::AnyBuffer>()  // splits_q
+        .Arg<ffi::AnyBuffer>()  // splits_s
+        .Arg<ffi::AnyBuffer>()  // ells
+        .Arg<ffi::AnyBuffer>()  // edges2
+        .Arg<ffi::AnyBuffer>()  // g
+        .Ret<ffi::AnyBuffer>()  // gpos_q
+        .Ret<ffi::AnyBuffer>()  // gpos_s
+        .Ret<ffi::AnyBuffer>()  // gwq
+        .Ret<ffi::AnyBuffer>()  // gws
+        .Ret<ffi::AnyBuffer>()  // counts
+        .Attr<int32_t>("self_query")
+        .Attr<int32_t>("unique_pairs")
+        .Attr<int32_t>("n_splits")
+        .Attr<int32_t>("mode")
+        .Attr<double>("r_max")
+        .Attr<double>("boxsize_x")
+        .Attr<double>("boxsize_y")
+        .Attr<double>("boxsize_z")
+        .Attr<double>("temperature")
+        .Attr<double>("soft_alpha")
+        .Attr<double>("eps")
+        .Attr<double>("r_safe")
+        .Attr<double>("pair_scale")
+        .Attr<int32_t>("max_leaf_size")
+        .Attr<int32_t>("n_ells")
+        .Attr<int32_t>("ell_max")
+        .Attr<int32_t>("los")
+        .Attr<int32_t>("n_bins2")
+        .Attr<int32_t>("rp_pi")
+        .Attr<int32_t>("soft_axes")
+        .Attr<int32_t>("soft_theta")
+        .Attr<int32_t>("s_mu")
+        .Attr<int32_t>("k_axis")
+        .Attr<int32_t>("sattrs")
+        .Attr<double>("sel_s_min")
+        .Attr<double>("sel_s_max")
+        .Attr<double>("sel_cos_lo")
+        .Attr<double>("sel_cos_hi")
+        .Attr<int32_t>("frontier_cap")
+        .Attr<double>("prune_tol"));
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     JzRadiusTraverseCross, TraverseCrossImpl,

@@ -47,6 +47,8 @@ _TARGETS = {
     "work_items": "jzradius_work_items",
     "traverse": "jzradius_traverse",
     "traverse_cross": "jzradius_traverse_cross",
+    "traverse_forward": "jzradius_traverse_forward",
+    "traverse_backward": "jzradius_traverse_backward",
 }
 _SYMBOLS = {
     "cpu": {
@@ -63,6 +65,8 @@ _SYMBOLS = {
         "work_items": "JzRadiusWork",
         "traverse": "JzRadiusTraverse",
         "traverse_cross": "JzRadiusTraverseCross",
+        "traverse_forward": "JzRadiusTraverseForward",
+        "traverse_backward": "JzRadiusTraverseBackward",
     },
 }
 
@@ -460,6 +464,225 @@ def backward(
     return tuple(result)
 
 
+
+
+def _fused_edges2(centers, params: Dict[str, object], edges2):
+    """Normalise the second-axis array for the fused traversal wrappers."""
+    n_bins2 = int(params.get("n_bins2", 0))
+    rp_pi = bool(params.get("rp_pi", 0))
+    s_mu = bool(params.get("s_mu", 0))
+    k_axis = bool(params.get("k_axis", 0))
+    if edges2 is None:
+        edges2 = jnp.zeros(
+            (n_bins2 if k_axis else (n_bins2 + 1 if (rp_pi or s_mu) else 1),),
+            dtype=centers.dtype,
+        )
+    else:
+        edges2 = jnp.asarray(edges2, dtype=centers.dtype)
+    n2_ok = (n_bins2, n_bins2 + 1) if params.get("mode") == 0 else (n_bins2 + 1,)
+    if rp_pi and edges2.shape[0] not in n2_ok:
+        raise JzRadiusError(
+            f"edges2 must have {n2_ok[0] if len(n2_ok) == 1 else ' or '.join(map(str, n2_ok))}"
+            f" entries for rp_pi, got {edges2.shape[0]}"
+        )
+    if s_mu and edges2.shape[0] != n_bins2 + 1:
+        raise JzRadiusError(
+            f"edges2 must have {n_bins2 + 1} mu edges for s_mu, "
+            f"got {edges2.shape[0]}"
+        )
+    if k_axis and edges2.shape[0] != n_bins2:
+        raise JzRadiusError(
+            f"edges2 must have {n_bins2} k values for k_axis, "
+            f"got {edges2.shape[0]}"
+        )
+    return edges2
+
+
+def _fused_ells(ells, params: Dict[str, object]):
+    n_ells = int(params.get("n_ells", 1))
+    if ells is None:
+        return jnp.zeros((n_ells,), dtype=jnp.int32)
+    ells = jnp.asarray(ells, dtype=jnp.int32)
+    if ells.shape != (n_ells,):
+        raise JzRadiusError(
+            f"ells must have shape ({n_ells},) to match params, got {ells.shape}"
+        )
+    return ells
+
+
+def _fused_hist_size(centers, params: Dict[str, object]) -> int:
+    n_bins = (
+        centers.shape[0] - 1
+        if params["mode"] in (1, 2)
+        else centers.shape[0]
+    )
+    n_ells = int(params.get("n_ells", 1))
+    n_bins2 = int(params.get("n_bins2", 0))
+    rp_pi = bool(params.get("rp_pi", 0))
+    s_mu = bool(params.get("s_mu", 0))
+    k_axis = bool(params.get("k_axis", 0))
+    n_out = n_bins * (
+        n_bins2 * n_ells if (s_mu or k_axis) else (n_bins2 if rp_pi else n_ells)
+    )
+    n_splits = int(params.get("n_splits", 0))
+    n_blocks = 3 * n_splits if n_splits > 0 else 1
+    return n_out * n_blocks
+
+
+def _fused_attrs(params: Dict[str, object], frontier_cap: int, prune_tol: float):
+    attrs = _attrs(params)
+    attrs["frontier_cap"] = np.int32(int(frontier_cap))
+    attrs["prune_tol"] = np.float64(float(prune_tol))
+    return attrs
+
+
+def fused_forward(
+    q_n2n,
+    q_n2n_ispl,
+    q_n2l,
+    q_n2l_ispl,
+    qpos,
+    s_n2n,
+    s_n2n_ispl,
+    s_n2l,
+    s_n2l_ispl,
+    spos,
+    centers,
+    wq,
+    ws,
+    orig,
+    params: Dict[str, object],
+    *,
+    orig_s=None,
+    splits_q=None,
+    splits_s=None,
+    ells=None,
+    edges2=None,
+    frontier_cap: int = 0,
+    prune_tol: float = 0.0,
+    max_work_items: int = 1 << 22,
+    platform: str | None = None,
+):
+    """Fused traversal + leaf forward: no interaction-list materialisation.
+
+    CUDA-only.  The traversal blocks append leaf rectangles to a shared-memory
+    queue and process them immediately with the same leaf kernels as
+    ``ffi.forward``.  Returns ``(hist, counts)`` with
+    ``counts = [0, overflow_status, steps]``; the work list is never allocated.
+    """
+    platform = platform or active_platform()
+    if platform != "CUDA":
+        raise JzRadiusError(
+            "ffi.fused_forward requires the CUDA backend; use ffi.forward on CPU"
+        )
+    _load(platform)
+    if orig_s is None:
+        orig_s = orig
+    if qpos.ndim != 2 or qpos.shape[1] != 3 or spos.ndim != 2 or spos.shape[1] != 3:
+        raise JzRadiusError("positions must have shape (N, 3)")
+    if qpos.dtype != spos.dtype or qpos.dtype not in (jnp.float32, jnp.float64):
+        raise JzRadiusError("query/source positions must share float32/float64 dtype")
+    n_q, n_s = qpos.shape[0], spos.shape[0]
+    n_splits = int(params.get("n_splits", 0))
+    if n_splits > 0:
+        splits_q = _split_array(splits_q, n_q, "splits_q")
+        splits_s = _split_array(splits_s, n_s, "splits_s")
+    else:
+        splits_q = jnp.zeros((0,), dtype=jnp.int32)
+        splits_s = jnp.zeros((0,), dtype=jnp.int32)
+    ells = _fused_ells(ells, params)
+    edges2 = _fused_edges2(centers, params, edges2)
+    n_out = _fused_hist_size(centers, params)
+    result = jax.ffi.ffi_call(
+        _TARGETS["traverse_forward"],
+        (
+            jax.ShapeDtypeStruct((n_out,), qpos.dtype),
+            jax.ShapeDtypeStruct((3,), jnp.int32),
+        ),
+        vmap_method="sequential",
+    )(
+        q_n2n, q_n2n_ispl, q_n2l, q_n2l_ispl, qpos,
+        s_n2n, s_n2n_ispl, s_n2l, s_n2l_ispl, spos,
+        centers, wq, ws, orig, orig_s, splits_q, splits_s, ells, edges2,
+        **{
+            **_fused_attrs(params, frontier_cap, prune_tol),
+            "max_work_items": np.int32(int(max_work_items)),
+        },
+    )
+    return result[0], result[1]
+
+
+def fused_backward(
+    q_n2n,
+    q_n2n_ispl,
+    q_n2l,
+    q_n2l_ispl,
+    qpos,
+    s_n2n,
+    s_n2n_ispl,
+    s_n2l,
+    s_n2l_ispl,
+    spos,
+    centers,
+    wq,
+    ws,
+    orig,
+    cotangent,
+    params: Dict[str, object],
+    *,
+    orig_s=None,
+    splits_q=None,
+    splits_s=None,
+    ells=None,
+    edges2=None,
+    frontier_cap: int = 0,
+    prune_tol: float = 0.0,
+    platform: str | None = None,
+):
+    """Fused traversal + leaf backward (adjoint of :func:`fused_forward`).
+
+    CUDA-only.  Returns ``(gpos_q, gpos_s, gwq, gws, counts)``.
+    """
+    platform = platform or active_platform()
+    if platform != "CUDA":
+        raise JzRadiusError(
+            "ffi.fused_backward requires the CUDA backend; use ffi.backward on CPU"
+        )
+    _load(platform)
+    if orig_s is None:
+        orig_s = orig
+    if qpos.ndim != 2 or qpos.shape[1] != 3 or spos.ndim != 2 or spos.shape[1] != 3:
+        raise JzRadiusError("positions must have shape (N, 3)")
+    if qpos.dtype != spos.dtype or qpos.dtype not in (jnp.float32, jnp.float64):
+        raise JzRadiusError("query/source positions must share float32/float64 dtype")
+    n_q, n_s = qpos.shape[0], spos.shape[0]
+    n_splits = int(params.get("n_splits", 0))
+    if n_splits > 0:
+        splits_q = _split_array(splits_q, n_q, "splits_q")
+        splits_s = _split_array(splits_s, n_s, "splits_s")
+    else:
+        splits_q = jnp.zeros((0,), dtype=jnp.int32)
+        splits_s = jnp.zeros((0,), dtype=jnp.int32)
+    ells = _fused_ells(ells, params)
+    edges2 = _fused_edges2(centers, params, edges2)
+    result = jax.ffi.ffi_call(
+        _TARGETS["traverse_backward"],
+        (
+            jax.ShapeDtypeStruct(qpos.shape, qpos.dtype),
+            jax.ShapeDtypeStruct(spos.shape, spos.dtype),
+            jax.ShapeDtypeStruct((n_q,), qpos.dtype),
+            jax.ShapeDtypeStruct((n_s,), qpos.dtype),
+            jax.ShapeDtypeStruct((3,), jnp.int32),
+        ),
+        vmap_method="sequential",
+    )(
+        q_n2n, q_n2n_ispl, q_n2l, q_n2l_ispl, qpos,
+        s_n2n, s_n2n_ispl, s_n2l, s_n2l_ispl, spos,
+        centers, wq, ws, orig, orig_s, splits_q, splits_s, ells, edges2,
+        cotangent,
+        **_fused_attrs(params, frontier_cap, prune_tol),
+    )
+    return tuple(result)
 
 
 def _box_triplet_eager(boxsize) -> Tuple[float, float, float]:

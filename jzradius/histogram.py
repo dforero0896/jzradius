@@ -28,6 +28,7 @@ backend keeps the host-side mirror and remains eager-only.
 from __future__ import annotations
 
 import contextlib
+import os
 from functools import partial
 from typing import Optional
 
@@ -51,6 +52,14 @@ from .cpu_path import _TREE_FALLBACKS  # re-export: scratch/plane_validate.py
 from .errors import JzRadiusError, RadiusConfigError, WorkQueueOverflow
 
 __all__ = ["radius_softmax_histogram", "build_radius_trees", "jztree_planes"]
+
+# M11.2 static traversal mode switch.  "fused" (default) runs the GPU
+# traversal with leaf rectangles processed from a shared-memory queue and never
+# materialises the interaction list; "legacy"/"bfs"/"0"/"off"/"false" keeps the
+# original BFS traversal + flat work-list path for A/B comparison and rollback.
+_FUSED_TRAVERSAL = os.environ.get("JZRADIUS_TRAVERSAL_MODE", "fused").strip().lower() not in (
+    "legacy", "bfs", "0", "off", "false"
+)
 
 _MODES = ("softmax", "gaussian", "hard")
 # Taps (softmax: bins) one soft axis may spread over.  The kernels hold
@@ -390,6 +399,51 @@ def _check_status_eager(counts, max_work_items: int) -> None:
             "device traversal interaction list overflowed "
             f"(max_work_items={int(max_work_items)})"
         )
+
+
+def _traverse_fused_eager(run, frontier_cap: int, max_work_items: int, *,
+                          growth: int = 4, retries: int = 4):
+    """Eager fused traversal grow-and-retry on frontier overflow only.
+
+    The fused walk never emits a work list, so the only capacity that can
+    overflow is the frontier.  A trace cannot retry (the status becomes NaN),
+    so the caller runs this helper only eagerly.
+    """
+    frontier_cap = int(frontier_cap)
+    for attempt in range(int(retries) + 1):
+        hist, status = run(frontier_cap)
+        word = int(np.asarray(status)[1])
+        if word == 2:
+            raise JzRadiusError(
+                "device traversal rejected inconsistent packed tree planes "
+                "(empty plane below the root, or offsets that do not describe "
+                "a dense packed hierarchy)"
+            )
+        if word == 4:
+            raise JzRadiusError(
+                "device fused traversal ran out of its fixed kernel-launch "
+                f"budget with pairs still on the frontier (frontier_cap="
+                f"{frontier_cap})"
+            )
+        if word == 5:
+            raise WorkQueueOverflow(
+                "device fused traversal exceeded "
+                f"max_work_items={int(max_work_items)}"
+            )
+        if word == 0:
+            return hist, status, frontier_cap
+        bigger = min(1 << 26, frontier_cap * int(growth))
+        if bigger <= frontier_cap:
+            raise WorkQueueOverflow(
+                f"device fused traversal exceeded frontier_cap={frontier_cap} "
+                f"and cannot grow further (attempt {attempt + 1}, "
+                f"max_work_items={int(max_work_items)})"
+            )
+        frontier_cap = bigger
+    raise WorkQueueOverflow(
+        f"device fused traversal still overflowed after growing to "
+        f"frontier_cap={frontier_cap} (attempts={int(retries) + 1})"
+    )
 
 
 def _traverse_plane_eager(run, work_cap: int, frontier_cap: int,
@@ -1550,6 +1604,28 @@ def _hist_core_fwd(
     r_safe_val = _r_safe(boxsize, dtype_name)
     pair_scale = 0.5 if pair_convention == "directed_half" else 1.0
 
+    n_splits = int(n_splits)
+    n_blocks = 3 * n_splits if n_splits > 0 else 1
+    n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
+    n_ells = len(ells)
+    ell_max = int(max(ells))
+    s_mu_b = bool(s_mu)
+    k_axis_b = bool(k_axis)
+    rp_pi = (edges2 is not None and not theta_soft and not s_mu_b
+             and not k_axis_b)
+    two_axis = rp_pi or s_mu_b or k_axis_b
+    if two_axis:
+        edges2 = jnp.asarray(edges2, dtype=pos_q.dtype)
+        # Edges for hard/gaussian, centres for softmax (see `_impl`).  The k
+        # axis carries explicit wavenumber values, so its length is n_bins2.
+        if k_axis_b:
+            n_bins2 = int(edges2.shape[0])
+        else:
+            n_bins2 = int(edges2.shape[0]) - (
+                0 if mode == "softmax" and rp_pi else 1)
+    else:
+        n_bins2 = 0
+
     # Production path on the GPU: one device op walks the packed planes and
     # returns the interaction list (Rev 4 G1/G2/G3).  There is no Python level
     # loop here and no device data touches the host: the walk, its scan
@@ -1567,6 +1643,8 @@ def _hist_core_fwd(
             failure = failure or source_failure
 
     status = None
+    fused_meta = None
+    hist_fused = None
     if planes_q is not None and (self_query or planes_s is not None):
         posz_q, idz_q, th_q = planes_q
         # The packed node buffer is a static upper bound on the live node
@@ -1616,73 +1694,168 @@ def _hist_core_fwd(
                 front = min(1 << 26, max(front, 64 * n_nodes_bound))
             return work, front
 
-        pad_tail = bool(traced)
-        if self_query:
-            def run(cap, fcap):
-                return ffi.traverse(
-                    th_q.ispl_n2n.data,
-                    th_q.ispl_n2n.ispl,
-                    th_q.ispl_n2l.data,
-                    th_q.ispl_n2l.ispl,
-                    posz_q,
-                    work_cap=cap,
-                    frontier_cap=fcap,
-                    self_query=True,
-                    unique_pairs=triangular,
-                    r_max=float(r_max),
-                    prune_tol=prune_tol,
-                    boxsize=boxsize,
-                    pad_tail=pad_tail,
+        if _FUSED_TRAVERSAL:
+            # M11.2: one fused op expands the frontier and immediately counts
+            # leaf rectangles from a shared-memory queue; no work list exists.
+            if self_query:
+                perm_q = idz_q
+                perm_s = idz_q
+                q_sorted = posz_q
+                s_sorted = posz_q
+                qp = (th_q.ispl_n2n.data, th_q.ispl_n2n.ispl,
+                      th_q.ispl_n2l.data, th_q.ispl_n2l.ispl)
+                sp = qp
+            else:
+                posz_s, idz_s, th_s = planes_s
+                perm_q = idz_q
+                perm_s = idz_s
+                q_sorted = posz_q
+                s_sorted = posz_s
+                qp = (th_q.ispl_n2n.data, th_q.ispl_n2n.ispl,
+                      th_q.ispl_n2l.data, th_q.ispl_n2l.ispl)
+                sp = (th_s.ispl_n2n.data, th_s.ispl_n2n.ispl,
+                      th_s.ispl_n2l.data, th_s.ispl_n2l.ispl)
+            wq_sorted = jnp.take(wq, perm_q, axis=0)
+            ws_sorted = jnp.take(ws, perm_s, axis=0)
+            if n_splits > 0:
+                f_q_splits = jnp.take(
+                    jnp.asarray(splits_q, dtype=jnp.int32), perm_q, axis=0
                 )
-            perm_q = idz_q
-            perm_s = idz_q
-            q_sorted = posz_q
-            s_sorted = posz_q
-        else:
-            posz_s, idz_s, th_s = planes_s
-
-            def run(cap, fcap):
-                return ffi.traverse_cross(
-                    th_q.ispl_n2n.data,
-                    th_q.ispl_n2n.ispl,
-                    th_q.ispl_n2l.data,
-                    th_q.ispl_n2l.ispl,
-                    posz_q,
-                    th_s.ispl_n2n.data,
-                    th_s.ispl_n2n.ispl,
-                    th_s.ispl_n2l.data,
-                    th_s.ispl_n2l.ispl,
-                    posz_s,
-                    work_cap=cap,
-                    frontier_cap=fcap,
-                    unique_pairs=False,
-                    r_max=float(r_max),
-                    prune_tol=prune_tol,
-                    boxsize=boxsize,
-                    pad_tail=pad_tail,
+                f_s_splits = jnp.take(
+                    jnp.asarray(splits_s, dtype=jnp.int32), perm_s, axis=0
                 )
-            perm_q = idz_q
-            perm_s = idz_s
-            q_sorted = posz_q
-            s_sorted = posz_s
-
-        if traced:
-            # No host read inside a trace: one attempt at the static capacity,
-            # and the status word becomes the NaN flag below (D016).
-            work_cap, frontier_cap = _caps()
-            work_j, status = run(work_cap, frontier_cap)
-            n_work = work_cap
-        else:
-            # Eager: the single status read G3 allows, plus the grow-and-retry
-            # that makes the static estimate safe for dense radii (D021).
-            work_j, status, work_cap, frontier_cap = _traverse_plane_eager(
-                run, *_caps(), int(max_work_items)
+            else:
+                f_q_splits = jnp.zeros((0,), dtype=jnp.int32)
+                f_s_splits = jnp.zeros((0,), dtype=jnp.int32)
+            ells_arr = jnp.asarray(ells, dtype=jnp.int32)
+            params_f = ffi.build_params(
+                n_q=int(pos_q.shape[0]),
+                n_s=int(pos_s.shape[0]),
+                n_bins=n_bins,
+                n_work=0,
+                self_query=bool(self_query),
+                triangular=triangular,
+                mode=mode,
+                r_max=float(r_max),
+                boxsize=boxsize,
+                temperature=float(temperature),
+                soft_alpha=float(soft_alpha),
+                eps=eps,
+                r_safe=r_safe_val,
+                pair_scale=pair_scale,
+                max_leaf_size=leaf_eff,
+                unique_cross=bool(unique_cross),
+                n_splits=n_splits,
+                n_ells=n_ells,
+                ell_max=ell_max,
+                los=int(los),
+                n_bins2=n_bins2,
+                rp_pi=int(rp_pi),
+                soft_axes=int(soft_axes),
+                soft_theta=int(theta_soft),
+                s_mu=int(s_mu_b),
+                k_axis=int(k_axis_b),
+                sattrs=int(sattrs),
+                sel_s_min=float(sel_s_min),
+                sel_s_max=float(sel_s_max),
+                sel_cos_lo=float(sel_cos_lo),
+                sel_cos_hi=float(sel_cos_hi),
             )
-            n_work = _n_work_eager(status)
-            if n_work < work_cap:
-                work_j = work_j[:n_work]
-        wq_sorted = jnp.take(wq, perm_q, axis=0)
-        ws_sorted = jnp.take(ws, perm_s, axis=0)
+
+            def run_fused(fcap):
+                return ffi.fused_forward(
+                    qp[0], qp[1], qp[2], qp[3], q_sorted,
+                    sp[0], sp[1], sp[2], sp[3], s_sorted,
+                    centers_j, wq_sorted, ws_sorted, perm_q, params_f,
+                    orig_s=perm_s, splits_q=f_q_splits, splits_s=f_s_splits,
+                    ells=ells_arr, edges2=edges2, frontier_cap=int(fcap),
+                    prune_tol=float(prune_tol),
+                    max_work_items=int(max_work_items),
+                )
+
+            if traced:
+                fcap_used = int(_caps()[1])
+                hist_fused, status = run_fused(fcap_used)
+            else:
+                hist_fused, status, fcap_used = _traverse_fused_eager(
+                    run_fused, int(_caps()[1]), int(max_work_items)
+                )
+            params = params_f
+            n_work = 0
+            work_j = jnp.zeros((0, 2), dtype=jnp.int32)
+            fused_meta = (
+                qp[0], qp[1], qp[2], qp[3],
+                sp[0], sp[1], sp[2], sp[3],
+                int(fcap_used), float(prune_tol), 1,
+            )
+        else:
+            pad_tail = bool(traced)
+            if self_query:
+                def run(cap, fcap):
+                    return ffi.traverse(
+                        th_q.ispl_n2n.data,
+                        th_q.ispl_n2n.ispl,
+                        th_q.ispl_n2l.data,
+                        th_q.ispl_n2l.ispl,
+                        posz_q,
+                        work_cap=cap,
+                        frontier_cap=fcap,
+                        self_query=True,
+                        unique_pairs=triangular,
+                        r_max=float(r_max),
+                        prune_tol=prune_tol,
+                        boxsize=boxsize,
+                        pad_tail=pad_tail,
+                    )
+                perm_q = idz_q
+                perm_s = idz_q
+                q_sorted = posz_q
+                s_sorted = posz_q
+            else:
+                posz_s, idz_s, th_s = planes_s
+
+                def run(cap, fcap):
+                    return ffi.traverse_cross(
+                        th_q.ispl_n2n.data,
+                        th_q.ispl_n2n.ispl,
+                        th_q.ispl_n2l.data,
+                        th_q.ispl_n2l.ispl,
+                        posz_q,
+                        th_s.ispl_n2n.data,
+                        th_s.ispl_n2n.ispl,
+                        th_s.ispl_n2l.data,
+                        th_s.ispl_n2l.ispl,
+                        posz_s,
+                        work_cap=cap,
+                        frontier_cap=fcap,
+                        unique_pairs=False,
+                        r_max=float(r_max),
+                        prune_tol=prune_tol,
+                        boxsize=boxsize,
+                        pad_tail=pad_tail,
+                    )
+                perm_q = idz_q
+                perm_s = idz_s
+                q_sorted = posz_q
+                s_sorted = posz_s
+
+            if traced:
+                # No host read inside a trace: one attempt at the static capacity,
+                # and the status word becomes the NaN flag below (D016).
+                work_cap, frontier_cap = _caps()
+                work_j, status = run(work_cap, frontier_cap)
+                n_work = work_cap
+            else:
+                # Eager: the single status read G3 allows, plus the grow-and-retry
+                # that makes the static estimate safe for dense radii (D021).
+                work_j, status, work_cap, frontier_cap = _traverse_plane_eager(
+                    run, *_caps(), int(max_work_items)
+                )
+                n_work = _n_work_eager(status)
+                if n_work < work_cap:
+                    work_j = work_j[:n_work]
+            wq_sorted = jnp.take(wq, perm_q, axis=0)
+            ws_sorted = jnp.take(ws, perm_s, axis=0)
     elif jax.default_backend() == "gpu":
         # The GPU production path is the plane traversal.  Do not silently
         # fall back to the old host-flattened work queue: that reintroduces
@@ -1719,8 +1892,6 @@ def _hist_core_fwd(
         s_sorted = host["s_sorted"]
         wq_sorted = host["wq_sorted"]
         ws_sorted = host["ws_sorted"]
-    n_splits = int(n_splits)
-    n_blocks = 3 * n_splits if n_splits > 0 else 1
     if n_splits > 0:
         splits_q_sorted = jnp.take(
             jnp.asarray(splits_q, dtype=jnp.int32), perm_q, axis=0
@@ -1731,25 +1902,6 @@ def _hist_core_fwd(
     else:
         splits_q_sorted = jnp.zeros((0,), dtype=jnp.int32)
         splits_s_sorted = jnp.zeros((0,), dtype=jnp.int32)
-    n_bins = int(centers_j.shape[0]) - (1 if mode in ("hard", "gaussian") else 0)
-    n_ells = len(ells)
-    ell_max = int(max(ells))
-    s_mu_b = bool(s_mu)
-    k_axis_b = bool(k_axis)
-    rp_pi = (edges2 is not None and not theta_soft and not s_mu_b
-             and not k_axis_b)
-    two_axis = rp_pi or s_mu_b or k_axis_b
-    if two_axis:
-        edges2 = jnp.asarray(edges2, dtype=pos_q.dtype)
-        # Edges for hard/gaussian, centres for softmax (see `_impl`).  The k
-        # axis carries explicit wavenumber values, so its length is n_bins2.
-        if k_axis_b:
-            n_bins2 = int(edges2.shape[0])
-        else:
-            n_bins2 = int(edges2.shape[0]) - (
-                0 if mode == "softmax" and rp_pi else 1)
-    else:
-        n_bins2 = 0
     params = ffi.build_params(
         n_q=int(pos_q.shape[0]),
         n_s=int(pos_s.shape[0]),
@@ -1789,11 +1941,15 @@ def _hist_core_fwd(
     # self cross walk needs the source's own permutation to apply the global
     # index rule across shard boundaries (Phase 2).  Both are unused for
     # cross-correlation.
-    hist = ffi.forward(
-        q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted, perm_q,
-        params, orig_s=perm_s, ells=jnp.asarray(ells, dtype=jnp.int32),
-        edges2=edges2, splits_q=splits_q_sorted, splits_s=splits_s_sorted,
-    )
+    if fused_meta is None:
+        hist = ffi.forward(
+            q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted,
+            perm_q, params, orig_s=perm_s,
+            ells=jnp.asarray(ells, dtype=jnp.int32), edges2=edges2,
+            splits_q=splits_q_sorted, splits_s=splits_s_sorted,
+        )
+    else:
+        hist = hist_fused
     if two_axis:
         if (s_mu_b or k_axis_b) and (ell_max > 0 or n_ells > 1):
             hist = hist.reshape(n_blocks, n_bins, n_bins2, n_ells)
@@ -1831,6 +1987,7 @@ def _hist_core_fwd(
         bad,
         splits_q_sorted,
         splits_s_sorted,
+        fused_meta,
     )
     return hist, res
 
@@ -1870,16 +2027,33 @@ def _hist_core_bwd(
     (
         perm_q, perm_s, centers_j, work_j, params, q_sorted, s_sorted,
         wq_sorted, ws_sorted, bad, splits_q_sorted, splits_s_sorted,
+        fused_meta,
     ) = res
     g = jnp.asarray(g, dtype=q_sorted.dtype).reshape(-1)
     # Hard mode goes through the same kernel: `pair_statistics` returns
     # B = C = 0 there, so coordinate cotangents vanish while the weight
     # cotangents stay the exact derivative of a count (D017).
-    gq_s, gs_s, gwq_s, gws_s = ffi.backward(
-        q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted, perm_q, g,
-        params, orig_s=perm_s, ells=jnp.asarray(ells, dtype=jnp.int32),
-        edges2=edges2, splits_q=splits_q_sorted, splits_s=splits_s_sorted,
-    )
+    if fused_meta is not None:
+        (
+            qp0, qp1, qp2, qp3, sp0, sp1, sp2, sp3,
+            fcap_bwd, prune_tol_bwd, _fused_flag,
+        ) = fused_meta
+        gq_s, gs_s, gwq_s, gws_s, _counts = ffi.fused_backward(
+            qp0, qp1, qp2, qp3, q_sorted,
+            sp0, sp1, sp2, sp3, s_sorted,
+            centers_j, wq_sorted, ws_sorted, perm_q, g, params,
+            orig_s=perm_s, splits_q=splits_q_sorted,
+            splits_s=splits_s_sorted, ells=jnp.asarray(ells, dtype=jnp.int32),
+            edges2=edges2, frontier_cap=int(fcap_bwd),
+            prune_tol=float(prune_tol_bwd),
+        )
+    else:
+        gq_s, gs_s, gwq_s, gws_s = ffi.backward(
+            q_sorted, s_sorted, centers_j, work_j, wq_sorted, ws_sorted,
+            perm_q, g, params, orig_s=perm_s,
+            ells=jnp.asarray(ells, dtype=jnp.int32), edges2=edges2,
+            splits_q=splits_q_sorted, splits_s=splits_s_sorted,
+        )
     gq = jnp.zeros_like(q_sorted).at[perm_q].add(gq_s).astype(q_sorted.dtype)
     gs = jnp.zeros_like(s_sorted).at[perm_s].add(gs_s).astype(s_sorted.dtype)
     gwq = jnp.zeros_like(wq_sorted).at[perm_q].add(gwq_s)
