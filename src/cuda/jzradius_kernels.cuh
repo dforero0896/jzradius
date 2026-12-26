@@ -54,11 +54,42 @@ enum : int32_t {
 //: Highest multipole order the kernel evaluates (cucount's ELLMAX).
 constexpr int kMaxEll = 8;
 
+// Compact work-item encoding (M11.1): one leaf range (start, count) per int32.
+// The split point is derived from the particle count so both traversal and leaf
+// kernels agree without extra metadata buffers.  `-1` is the sentinel row.
+JZ_HD inline int32_t work_start_bits(int64_t n_q, int64_t n_s) {
+  int64_t n = n_q > n_s ? n_q : n_s;
+  if (n < 1) n = 1;
+  int32_t bits = 1;
+  while (bits < 31 && (int64_t(1) << bits) <= n) ++bits;
+  return bits;
+}
+
+JZ_HD inline int32_t pack_work_range(int32_t start, int32_t count,
+                                     int32_t start_bits) {
+  const int32_t count_bits = 32 - start_bits;
+  const uint32_t s = static_cast<uint32_t>(start);
+  const uint32_t c = static_cast<uint32_t>(count - 1);
+  return static_cast<int32_t>((s << count_bits) | c);
+}
+
+JZ_HD inline bool decode_work_range(int32_t raw, int32_t start_bits,
+                                    int32_t* start, int32_t* count) {
+  if (raw == -1) return false;
+  const uint32_t u = static_cast<uint32_t>(raw);
+  const int32_t count_bits = 32 - start_bits;
+  *start = static_cast<int32_t>(u >> count_bits);
+  *count = static_cast<int32_t>(
+      (u & ((uint32_t(1) << count_bits) - uint32_t(1))) + uint32_t(1));
+  return true;
+}
+
 struct Params {
   int64_t n_q;
   int64_t n_s;
   int32_t n_bins;
   int32_t n_work;
+  int32_t work_bits;     // start-bit split for compact (M11.1) work rows
   int32_t self_query;    // 1: query and source are the same particle array
   int32_t unique_pairs;  // 1: count each unordered pair once (skip j <= i)
   int32_t n_splits;      // >0: jackknife split labels, 3*n_splits raw blocks

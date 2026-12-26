@@ -244,9 +244,9 @@ def _check_inputs(qpos, spos, centers, work, wq, ws, orig=None, orig_s=None) -> 
         raise JzRadiusError(f"qpos must have shape (N, 3), got {qpos.shape}")
     if spos.ndim != 2 or spos.shape[1] != 3:
         raise JzRadiusError(f"spos must have shape (N, 3), got {spos.shape}")
-    if work.ndim != 2 or work.shape[1] != 4 or work.dtype != jnp.int32:
+    if work.ndim != 2 or work.shape[1] != 2 or work.dtype != jnp.int32:
         raise JzRadiusError(
-            f"work must be int32 with shape (W, 4), got {work.shape}/{work.dtype}"
+            f"work must be int32 with shape (W, 2), got {work.shape}/{work.dtype}"
         )
     if centers.ndim != 1 or centers.dtype != qpos.dtype:
         raise JzRadiusError(
@@ -517,6 +517,8 @@ def work_items(
     r_max: float,
     prune_tol: float,
     boxsize: float,
+    n_q_particles: int | None = None,
+    n_s_particles: int | None = None,
     platform: str | None = None,
 ):
     """One device-side BFS level of the dual-tree descent.
@@ -532,7 +534,7 @@ def work_items(
         _TARGETS["work_items"],
         (
             jax.ShapeDtypeStruct((next_cap, 2), jnp.int32),
-            jax.ShapeDtypeStruct((work_cap, 4), jnp.int32),
+            jax.ShapeDtypeStruct((work_cap, 2), jnp.int32),
             jax.ShapeDtypeStruct((3,), jnp.int32),
         ),
         vmap_method="sequential",
@@ -557,6 +559,12 @@ def work_items(
         boxsize_x=np.float64(bx),
         boxsize_y=np.float64(by),
         boxsize_z=np.float64(bz),
+        n_q_particles=np.int32(
+            qstart.shape[0] if n_q_particles is None else n_q_particles
+        ),
+        n_s_particles=np.int32(
+            sstart.shape[0] if n_s_particles is None else n_s_particles
+        ),
     )
     return tuple(result)
 
@@ -575,6 +583,7 @@ def traverse(
     prune_tol: float,
     boxsize: float,
     frontier_cap: int = 0,
+    pad_tail: bool = True,
     platform: str | None = None,
 ):
     """Single-op dual-tree traversal over jztree's packed planes.
@@ -582,7 +591,8 @@ def traverse(
     Drives the whole walk inside one typed-FFI call: the C++ handler loops over
     the planes, compacts with prefix sums and returns
 
-        work   (work_cap, 4) int32  interaction list, sentinel padded tail
+        work   (work_cap, 2) int32  compact interaction list; tail is
+                                     sentinel -1 unless ``pad_tail=False``
         counts (3,) int32           [n_work, overflow, steps]
 
     No Python loop and no per-level device read is involved; the traversal
@@ -601,7 +611,7 @@ def traverse(
     result = jax.ffi.ffi_call(
         _TARGETS["traverse"],
         (
-            jax.ShapeDtypeStruct((work_cap, 4), jnp.int32),
+            jax.ShapeDtypeStruct((work_cap, 2), jnp.int32),
             jax.ShapeDtypeStruct((3,), jnp.int32),
         ),
         vmap_method="sequential",
@@ -619,6 +629,7 @@ def traverse(
         boxsize_y=np.float64(by),
         boxsize_z=np.float64(bz),
         frontier_cap=np.int32(int(frontier_cap)),
+        pad_tail=np.int32(1 if pad_tail else 0),
     )
     work, counts = result
     return work, counts
@@ -642,6 +653,7 @@ def traverse_cross(
     prune_tol: float,
     boxsize: float,
     frontier_cap: int = 0,
+    pad_tail: bool = True,
 ):
     """Cross-correlation traversal over two independent packed plane sets.
 
@@ -666,7 +678,7 @@ def traverse_cross(
     result = jax.ffi.ffi_call(
         _TARGETS["traverse_cross"],
         (
-            jax.ShapeDtypeStruct((work_cap, 4), jnp.int32),
+            jax.ShapeDtypeStruct((work_cap, 2), jnp.int32),
             jax.ShapeDtypeStruct((3,), jnp.int32),
         ),
         vmap_method="sequential",
@@ -688,6 +700,7 @@ def traverse_cross(
         boxsize_y=np.float64(by),
         boxsize_z=np.float64(bz),
         frontier_cap=np.int32(int(frontier_cap)),
+        pad_tail=np.int32(1 if pad_tail else 0),
     )
     work, counts = result
     return work, counts

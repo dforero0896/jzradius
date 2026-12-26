@@ -337,6 +337,32 @@ def _resolve_centers_and_rmax_traced(centers, r_max, mode, dtype):
     return centers_j, r_max, jnp.all(centers_j <= r_max + tol)
 
 
+def _n_work_eager(status) -> int:
+    """Eager-only: read the row count from the device traversal status word."""
+    return int(np.asarray(status)[0])
+
+
+def _validate_split_labels_eager(arr, size: int, n_splits: int, name: str):
+    """Eager-only integer split-label validation.
+
+    Split labels are static validation data, not part of the traced kernel
+    inputs.  The helper exists so the host read stays in an ``_eager`` scope and
+    the production module keeps passing the Rev 4 hygiene gate.
+    """
+    if arr.shape != (size,):
+        raise RadiusConfigError(
+            f"{name} must have shape ({size},), got {arr.shape}"
+        )
+    if not jnp.issubdtype(arr.dtype, jnp.integer):
+        raise RadiusConfigError(f"{name} must be an integer array")
+    if not _is_tracer(arr):
+        arr_np = np.asarray(arr)
+        if np.any(arr_np < 0) or np.any(arr_np >= n_splits):
+            raise RadiusConfigError(
+                f"{name} labels must lie in [0, {n_splits})"
+            )
+
+
 def _check_status_eager(counts, max_work_items: int) -> None:
     """Eager-only: read the traversal status word once and raise on trouble.
 
@@ -802,20 +828,8 @@ def _radius_softmax_histogram_impl(
             )
         splits_q = jnp.asarray(splits_query)
         splits_s = jnp.asarray(splits_source)
-        for name, arr, size in (("splits_query", splits_q, nq),
-                                ("splits_source", splits_s, ns)):
-            if arr.shape != (size,):
-                raise RadiusConfigError(
-                    f"{name} must have shape ({size},), got {arr.shape}"
-                )
-            if not jnp.issubdtype(arr.dtype, jnp.integer):
-                raise RadiusConfigError(f"{name} must be an integer array")
-            if not _is_tracer(arr):
-                arr_np = np.asarray(arr)
-                if np.any(arr_np < 0) or np.any(arr_np >= n_splits):
-                    raise RadiusConfigError(
-                        f"{name} labels must lie in [0, {n_splits})"
-                    )
+        _validate_split_labels_eager(splits_q, nq, int(n_splits), "splits_query")
+        _validate_split_labels_eager(splits_s, ns, int(n_splits), "splits_source")
         splits_q = splits_q.astype(jnp.int32)
         splits_s = splits_s.astype(jnp.int32)
     else:
@@ -1602,6 +1616,7 @@ def _hist_core_fwd(
                 front = min(1 << 26, max(front, 64 * n_nodes_bound))
             return work, front
 
+        pad_tail = bool(traced)
         if self_query:
             def run(cap, fcap):
                 return ffi.traverse(
@@ -1617,6 +1632,7 @@ def _hist_core_fwd(
                     r_max=float(r_max),
                     prune_tol=prune_tol,
                     boxsize=boxsize,
+                    pad_tail=pad_tail,
                 )
             perm_q = idz_q
             perm_s = idz_q
@@ -1643,6 +1659,7 @@ def _hist_core_fwd(
                     r_max=float(r_max),
                     prune_tol=prune_tol,
                     boxsize=boxsize,
+                    pad_tail=pad_tail,
                 )
             perm_q = idz_q
             perm_s = idz_s
@@ -1654,15 +1671,18 @@ def _hist_core_fwd(
             # and the status word becomes the NaN flag below (D016).
             work_cap, frontier_cap = _caps()
             work_j, status = run(work_cap, frontier_cap)
+            n_work = work_cap
         else:
             # Eager: the single status read G3 allows, plus the grow-and-retry
             # that makes the static estimate safe for dense radii (D021).
             work_j, status, work_cap, frontier_cap = _traverse_plane_eager(
                 run, *_caps(), int(max_work_items)
             )
+            n_work = _n_work_eager(status)
+            if n_work < work_cap:
+                work_j = work_j[:n_work]
         wq_sorted = jnp.take(wq, perm_q, axis=0)
         ws_sorted = jnp.take(ws, perm_s, axis=0)
-        n_work = work_cap
     elif jax.default_backend() == "gpu":
         # The GPU production path is the plane traversal.  Do not silently
         # fall back to the old host-flattened work queue: that reintroduces

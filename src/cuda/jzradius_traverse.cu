@@ -400,15 +400,15 @@ __global__ void scatter_kernel(const NodeArrays qa, const NodeArrays sa,
     }
     if (pc.n_work > 0) {
       const int32_t w = work_base + work_off[t];
-      work[4 * w + 0] = qa.start[nq];
-      work[4 * w + 1] = qa.start[nq] + qa.count[nq];
-      work[4 * w + 2] = sa.start[ns];
-      work[4 * w + 3] = sa.start[ns] + sa.count[ns];
+      const int32_t qpack = jzradius::pack_work_range(
+          qa.start[nq], qa.count[nq], tp.start_bits);
+      const int32_t spack = jzradius::pack_work_range(
+          sa.start[ns], sa.count[ns], tp.start_bits);
+      work[2 * w + 0] = qpack;
+      work[2 * w + 1] = spack;
       if (pc.n_work == 2) {  // mirrored orientation for ordered walks
-        work[4 * (w + 1) + 0] = sa.start[ns];
-        work[4 * (w + 1) + 1] = sa.start[ns] + sa.count[ns];
-        work[4 * (w + 1) + 2] = qa.start[nq];
-        work[4 * (w + 1) + 3] = qa.start[nq] + qa.count[nq];
+        work[2 * (w + 1) + 0] = spack;
+        work[2 * (w + 1) + 1] = qpack;
       }
     }
   }
@@ -421,10 +421,8 @@ __global__ void pad_kernel(int32_t* work, const int32_t* meta, int32_t cap) {
   const int32_t stride = blockDim.x * gridDim.x;
   for (int32_t w = from + blockIdx.x * blockDim.x + threadIdx.x; w < cap;
        w += stride) {
-    work[4 * w + 0] = -1;
-    work[4 * w + 1] = -1;
-    work[4 * w + 2] = -1;
-    work[4 * w + 3] = -1;
+    work[2 * w + 0] = -1;
+    work[2 * w + 1] = -1;
   }
 }
 
@@ -549,8 +547,8 @@ ffi::Error traverse_typed(cudaStream_t stream, trav::PlaneView pv,
                           const T* pos, int32_t n_particles, int32_t self_query,
                           int32_t unique_pairs, double r_max, double prune_tol,
                           double boxsize_x, double boxsize_y, double boxsize_z,
-                          int32_t work_cap, int32_t frontier_cap, int32_t* work,
-                          int32_t* counts) {
+                          int32_t work_cap, int32_t frontier_cap,
+                          int32_t pad_tail, int32_t* work, int32_t* counts) {
   const int32_t nlevels = pv.nlevels;
   const int32_t bound = n_nodes_bound > 0 ? n_nodes_bound : 1;
 
@@ -577,6 +575,7 @@ ffi::Error traverse_typed(cudaStream_t stream, trav::PlaneView pv,
   tp.boxsize[1] = boxsize_y;
   tp.boxsize[2] = boxsize_z;
   tp.work_cap = work_cap;
+  tp.start_bits = jzradius::work_start_bits(n_particles, n_particles);
 
   // Sizes are derived from the static packed-buffer lengths.  The actual
   // counts are device metadata; over-allocation only costs memory, never
@@ -657,8 +656,10 @@ ffi::Error traverse_typed(cudaStream_t stream, trav::PlaneView pv,
   }
 
   finalize_meta_kernel<<<1, 1, 0, stream>>>(counts, s.meta);
-  const int32_t padblk = (work_cap + kThreads - 1) / kThreads;
-  pad_kernel<<<padblk, kThreads, 0, stream>>>(work, s.meta, work_cap);
+  if (pad_tail) {
+    const int32_t padblk = (work_cap + kThreads - 1) / kThreads;
+    pad_kernel<<<padblk, kThreads, 0, stream>>>(work, s.meta, work_cap);
+  }
   free_scratch(&s, stream);
   // Overflow is reported through `counts[1]` (the Python side raises
   // WorkQueueOverflow); the op itself succeeds so the flag is observable.
@@ -679,7 +680,7 @@ ffi::Error traverse_cross_typed(cudaStream_t stream, trav::PlaneView qpv,
                                 double prune_tol, double boxsize_x,
                                 double boxsize_y, double boxsize_z,
                                 int32_t work_cap, int32_t frontier_cap,
-                                int32_t* work,
+                                int32_t pad_tail, int32_t* work,
                                 int32_t* counts) {
   const int32_t nlevels_q = qpv.nlevels;
   const int32_t nlevels_s = spv.nlevels;
@@ -718,6 +719,7 @@ ffi::Error traverse_cross_typed(cudaStream_t stream, trav::PlaneView qpv,
   tp.boxsize[1] = boxsize_y;
   tp.boxsize[2] = boxsize_z;
   tp.work_cap = work_cap;
+  tp.start_bits = jzradius::work_start_bits(n_q, n_s);
 
   const int32_t max_nodes = qb > sb ? qb : sb;
   // See the self driver: the cross frontier holds node *pairs*, so its upper
@@ -808,8 +810,10 @@ ffi::Error traverse_cross_typed(cudaStream_t stream, trav::PlaneView qpv,
   }
 
   finalize_meta_kernel<<<1, 1, 0, stream>>>(counts, qs.meta);
-  const int32_t padblk = (work_cap + kThreads - 1) / kThreads;
-  pad_kernel<<<padblk, kThreads, 0, stream>>>(work, qs.meta, work_cap);
+  if (pad_tail) {
+    const int32_t padblk = (work_cap + kThreads - 1) / kThreads;
+    pad_kernel<<<padblk, kThreads, 0, stream>>>(work, qs.meta, work_cap);
+  }
   free_scratch(&qs, stream);
   free_scratch(&ss, stream);
   return finish(ffi::Error::Success());
@@ -874,7 +878,7 @@ ffi::Error TraverseImpl(cudaStream_t stream, ffi::AnyBuffer n2n,
                         ffi::Result<ffi::AnyBuffer> counts, int32_t self_query,
                         int32_t unique_pairs, double r_max, double prune_tol,
                         double boxsize_x, double boxsize_y, double boxsize_z,
-                        int32_t frontier_cap) {
+                        int32_t frontier_cap, int32_t pad_tail) {
   if (n2n.element_type() != ffi::DataType::S32 ||
       n2n_ispl.element_type() != ffi::DataType::S32 ||
       n2l.element_type() != ffi::DataType::S32 ||
@@ -888,9 +892,9 @@ ffi::Error TraverseImpl(cudaStream_t stream, ffi::AnyBuffer n2n,
         "jzradius: counts must be an int32 buffer of length 3");
   }
   if (work->element_type() != ffi::DataType::S32 ||
-      work->dimensions().size() != 2 || work->dimensions()[1] != 4) {
+      work->dimensions().size() != 2 || work->dimensions()[1] != 2) {
     return ffi::Error::InvalidArgument(
-        "jzradius: work must be an int32 (cap, 4) buffer");
+        "jzradius: work must be an int32 (cap, 2) buffer");
   }
   const auto ptype = pos.element_type();
   if (ptype != ffi::DataType::F32 && ptype != ffi::DataType::F64) {
@@ -910,13 +914,13 @@ ffi::Error TraverseImpl(cudaStream_t stream, ffi::AnyBuffer n2n,
         stream, pd.pv, pd.n_nodes_bound, pd.n2n_len, pd.n2l_len,
         static_cast<const double*>(pos.untyped_data()), int32_t(n_part),
         self_query, unique_pairs, r_max, prune_tol, boxsize_x, boxsize_y,
-        boxsize_z, work_cap, frontier_cap, work_ptr, counts_ptr);
+        boxsize_z, work_cap, frontier_cap, pad_tail, work_ptr, counts_ptr);
   }
   return traverse_typed<float>(
       stream, pd.pv, pd.n_nodes_bound, pd.n2n_len, pd.n2l_len,
       static_cast<const float*>(pos.untyped_data()), int32_t(n_part),
       self_query, unique_pairs, r_max, prune_tol, boxsize_x, boxsize_y,
-      boxsize_z, work_cap, frontier_cap, work_ptr, counts_ptr);
+      boxsize_z, work_cap, frontier_cap, pad_tail, work_ptr, counts_ptr);
 }
 
 }  // namespace
@@ -928,16 +932,17 @@ ffi::Error TraverseCrossImpl(
     ffi::AnyBuffer s_n2l_ispl, ffi::AnyBuffer spos,
     ffi::Result<ffi::AnyBuffer> work, ffi::Result<ffi::AnyBuffer> counts,
     int32_t unique_pairs, double r_max, double prune_tol, double boxsize_x,
-    double boxsize_y, double boxsize_z, int32_t frontier_cap) {
+    double boxsize_y, double boxsize_z, int32_t frontier_cap,
+    int32_t pad_tail) {
   if (counts->element_type() != ffi::DataType::S32 ||
       counts->dimensions().size() != 1 || counts->dimensions()[0] != 3) {
     return ffi::Error::InvalidArgument(
         "jzradius: counts must be an int32 buffer of length 3");
   }
   if (work->element_type() != ffi::DataType::S32 ||
-      work->dimensions().size() != 2 || work->dimensions()[1] != 4) {
+      work->dimensions().size() != 2 || work->dimensions()[1] != 2) {
     return ffi::Error::InvalidArgument(
-        "jzradius: work must be an int32 (cap, 4) buffer");
+        "jzradius: work must be an int32 (cap, 2) buffer");
   }
   const auto qtype = qpos.element_type();
   if ((qtype != ffi::DataType::F32 && qtype != ffi::DataType::F64) ||
@@ -969,7 +974,7 @@ ffi::Error TraverseCrossImpl(
         static_cast<const double*>(qpos.untyped_data()),
         static_cast<const double*>(spos.untyped_data()), n_q, n_s,
         unique_pairs, r_max, prune_tol, boxsize_x, boxsize_y, boxsize_z,
-        work_cap, frontier_cap, work_ptr, counts_ptr);
+        work_cap, frontier_cap, pad_tail, work_ptr, counts_ptr);
   }
   return traverse_cross_typed<float>(
       stream, qp.pv, qp.n_nodes_bound, qp.n2n_len, qp.n2l_len, sp.pv,
@@ -977,7 +982,7 @@ ffi::Error TraverseCrossImpl(
       static_cast<const float*>(qpos.untyped_data()),
       static_cast<const float*>(spos.untyped_data()), n_q, n_s, unique_pairs,
       r_max, prune_tol, boxsize_x, boxsize_y, boxsize_z, work_cap,
-      frontier_cap, work_ptr, counts_ptr);
+      frontier_cap, pad_tail, work_ptr, counts_ptr);
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
@@ -994,7 +999,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // s n2l
         .Arg<ffi::AnyBuffer>()  // s n2l_ispl
         .Arg<ffi::AnyBuffer>()  // s positions (Morton sorted)
-        .Ret<ffi::AnyBuffer>()  // work items (cap, 4)
+        .Ret<ffi::AnyBuffer>()  // work items (cap, 2)
         .Ret<ffi::AnyBuffer>()  // counts (n_work, overflow, steps)
         .Attr<int32_t>("unique_pairs")
         .Attr<double>("r_max")
@@ -1002,7 +1007,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("boxsize_x")
         .Attr<double>("boxsize_y")
         .Attr<double>("boxsize_z")
-        .Attr<int32_t>("frontier_cap"));
+        .Attr<int32_t>("frontier_cap")
+        .Attr<int32_t>("pad_tail"));
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     JzRadiusTraverse, TraverseImpl,
@@ -1013,7 +1019,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // n2l
         .Arg<ffi::AnyBuffer>()  // n2l_ispl
         .Arg<ffi::AnyBuffer>()  // positions (Morton sorted)
-        .Ret<ffi::AnyBuffer>()  // work items (cap, 4)
+        .Ret<ffi::AnyBuffer>()  // work items (cap, 2)
         .Ret<ffi::AnyBuffer>()  // counts (n_work, overflow, steps)
         .Attr<int32_t>("self_query")
         .Attr<int32_t>("unique_pairs")
@@ -1022,4 +1028,5 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("boxsize_x")
         .Attr<double>("boxsize_y")
         .Attr<double>("boxsize_z")
-        .Attr<int32_t>("frontier_cap"));
+        .Attr<int32_t>("frontier_cap")
+        .Attr<int32_t>("pad_tail"));

@@ -138,11 +138,15 @@ therefore stays eager-only; tracing there raises `JzRadiusError` (D019).
 
 `ffi.traverse` / `ffi.traverse_cross` return `(work, counts)`:
 
-* `work` is a `(work_cap, 4)` int32 interaction list in Morton-sorted particle
-  space, rows `[q0, q1, s0, s1)` with exclusive ends, **sentinel-padded with -1
-  from `n_work` to `work_cap`** by `pad_kernel`. The kernels launch one block
-  per row of the static capacity and return early on a negative `q0`, so a
-  padded tail costs a thread block, not a wrong count;
+* `work` is a `(work_cap, 2)` int32 interaction list in Morton-sorted particle
+  space. Each row stores the two leaf ranges packed as `(start, count)` pairs:
+  the split point is cached in `Params.work_bits` from the particle count, and
+  `-1` is the sentinel row.  `pad_tail=True` (the traced/default API contract)
+  writes sentinels from `n_work` to `work_cap`; the eager production path asks
+  for `pad_tail=False`, reads `n_work`, and slices the list before launching the
+  histogram kernels.  When padding is requested, kernels launch one block per
+  row and return early on a sentinel row, so the padded tail costs a thread
+  block, not a wrong count;
 * `counts` is `(3,)` int32 `[n_work, status, steps]`, written by a final kernel.
   `status` 1 = capacity overflow, 2 = malformed packed planes. The op returns
   `ffi::Error::Success()` even on overflow so the flag stays observable as a

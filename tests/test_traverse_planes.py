@@ -512,12 +512,11 @@ def _rect_mic(delta, box):
     return out
 
 
-def _rect_covered_pairs(work, counts):
+def _rect_covered_pairs(work, counts, n_max):
+    from jzradius.traversal import unpack_work_items
+
     n_work = int(np.asarray(counts)[0])
-    rects = np.asarray(work)[:n_work]
-    n_max = 0
-    for q0, q1, s0, s1 in rects:
-        n_max = max(n_max, int(q1), int(s1))
+    rects = unpack_work_items(np.asarray(work)[:n_work], n_max)
     covered = np.zeros((n_max, n_max), dtype=bool)
     for q0, q1, s0, s1 in rects:
         covered[int(q0):int(q1), int(s0):int(s1)] = True
@@ -565,7 +564,7 @@ def test_traverse_rectangular_box_prunes_per_axis():
     )
     counts_np = np.asarray(counts)
     assert int(counts_np[1]) == 0  # no overflow
-    covered = _rect_covered_pairs(work, counts)
+    covered = _rect_covered_pairs(work, counts, n)
     assert covered.shape == (n, n)
     # The boundary pair is wrapped in both x and z by a short distance.
     d = _rect_mic(pos_np[0] - pos_np[-1], box)
@@ -601,7 +600,7 @@ def test_traverse_rectangular_box_accepts_aperiodic_axis():
         boxsize=box,
     )
     assert int(np.asarray(counts)[1]) == 0
-    covered = _rect_covered_pairs(work, counts)
+    covered = _rect_covered_pairs(work, counts, n)
     for i in range(n):
         for j in range(i + 1, n):
             d = _rect_mic(pos_np[i] - pos_np[j], box)

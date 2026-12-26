@@ -12,7 +12,7 @@ import pytest
 
 from jzradius.errors import RadiusConfigError, WorkQueueOverflow
 from jzradius.ffi import ffi_available
-from jzradius.traversal import build_work_items
+from jzradius.traversal import build_work_items, unpack_work_items
 from jzradius.tree_adapter import build_naive_radius_tree
 from jzradius.work_queue import _node_arrays, build_work_items_device
 
@@ -31,8 +31,11 @@ def _trees(n, seed, dist="uniform"):
     return tree, np.asarray(pos)
 
 
-def _as_set(items):
-    return sorted(map(tuple, np.asarray(items, dtype=np.int64).tolist()))
+def _as_set(items, n_max):
+    return sorted(map(
+        tuple,
+        np.asarray(unpack_work_items(items, int(n_max)), dtype=np.int64).tolist(),
+    ))
 
 
 @pytest.mark.parametrize("n", [17, 64, 257, 1000])
@@ -48,7 +51,7 @@ def test_device_queue_matches_host_descent(ffi_cpu, n, seed, r_max, unique_pairs
     dev = build_work_items_device(
         tree, None, r_max=r_max, boxsize=BOX, unique_pairs=unique_pairs
     )
-    assert _as_set(dev) == _as_set(host)
+    assert _as_set(dev, tree.n_particles) == _as_set(host, tree.n_particles)
 
 
 @pytest.mark.parametrize("n", [64, 257])
@@ -58,7 +61,8 @@ def test_device_queue_matches_host_descent_cross(ffi_cpu, n):
     tree_s, _ = _trees(n + 13, 1, dist="clustered")
     host = build_work_items(tree_q, tree_s, r_max=0.05, boxsize=BOX)
     dev = build_work_items_device(tree_q, tree_s, r_max=0.05, boxsize=BOX)
-    assert _as_set(dev) == _as_set(host)
+    n_max = max(tree_q.n_particles, tree_s.n_particles)
+    assert _as_set(dev, n_max) == _as_set(host, n_max)
 
 
 def test_device_queue_rejects_oversized_queue(ffi_cpu):
@@ -79,8 +83,8 @@ def test_device_queue_empty_when_nothing_is_in_range(ffi_cpu):
     tree_s = build_naive_radius_tree(pos_s, boxsize=BOX, leaf_size=LEAF)
     dev = build_work_items_device(tree_q, tree_s, r_max=0.01, boxsize=BOX)
     host = build_work_items(tree_q, tree_s, r_max=0.01, boxsize=BOX)
-    assert host.shape == (0, 4)
-    assert dev.shape == (0, 4)
+    assert host.shape == (0, 2)
+    assert dev.shape == (0, 2)
     assert str(dev.dtype) == "int32"
 
 
@@ -115,4 +119,4 @@ def test_device_queue_runs_on_cuda():
     tree, _ = _trees(300, 2)
     host = build_work_items(tree, None, r_max=0.05, boxsize=BOX)
     dev = build_work_items_device(tree, None, r_max=0.05, boxsize=BOX)
-    assert _as_set(dev) == _as_set(host)
+    assert _as_set(dev, tree.n_particles) == _as_set(host, tree.n_particles)

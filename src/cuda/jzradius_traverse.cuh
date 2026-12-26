@@ -40,6 +40,7 @@ struct TravParams {
   int32_t unique_pairs;
   int32_t frontier_cap;
   int32_t work_cap;
+  int32_t start_bits;
   double r_max;
   double prune_tol;
   double boxsize[3];  // per-axis box length; <= 0 disables the wrap on that axis

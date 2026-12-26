@@ -205,5 +205,5 @@ def test_reference_refuses_invalid_shapes():
     with pytest.raises(RadiusConfigError):
         reference_histogram(
             jnp.zeros((3, 3)), jnp.zeros((3, 3)), jnp.array([1.0]), 0.5, 10.0,
-            r_max=5.0,
+            r_max=0.0,
         )

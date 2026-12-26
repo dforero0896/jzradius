@@ -114,12 +114,14 @@ def run_case(pos64: np.ndarray, edge_sets: List[tuple], leaf: int, dtype: str,
     overflow = int(st[1]) if st.size > 1 else 0
 
     # candidate pairs = area of every emitted leaf pair (int64 on device)
-    lo = work[:, 0].astype(jnp.int64)
-    hi = work[:, 1].astype(jnp.int64)
-    s0 = work[:, 2].astype(jnp.int64)
-    s1 = work[:, 3].astype(jnp.int64)
-    live = (lo >= 0).astype(jnp.int64)
-    cand = int(jnp.sum((hi - lo) * (s1 - s0) * live))
+    from jzradius.traversal import unpack_work_items
+
+    rects = jnp.asarray(unpack_work_items(np.asarray(work)[:n_work], n))
+    lo = rects[:, 0].astype(jnp.int64)
+    hi = rects[:, 1].astype(jnp.int64)
+    s0 = rects[:, 2].astype(jnp.int64)
+    s1 = rects[:, 3].astype(jnp.int64)
+    cand = int(jnp.sum((hi - lo) * (s1 - s0)))
     jax.block_until_ready(work)
 
     orig = jnp.asarray(np.asarray(idz, dtype=np.int32))

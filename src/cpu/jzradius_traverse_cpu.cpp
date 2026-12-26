@@ -26,7 +26,7 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
                        ffi::Result<ffi::AnyBuffer> counts, int32_t self_query,
                        int32_t unique_pairs, double r_max, double prune_tol,
                        double boxsize_x, double boxsize_y, double boxsize_z,
-                       int32_t frontier_cap) {
+                       int32_t frontier_cap, int32_t pad_tail) {
   // The mirror keeps its frontier in std::vector and grows it freely, so the
   // device frontier capacity is not a resource limit here.  It is still part of
   // the shared attribute set, and a caller-provided cap is honoured as a hard
@@ -50,9 +50,9 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
         "jzradius: counts must be an int32 buffer of length 3");
   }
   if (work->element_type() != ffi::DataType::S32 ||
-      work->dimensions().size() != 2 || work->dimensions()[1] != 4) {
+      work->dimensions().size() != 2 || work->dimensions()[1] != 2) {
     return ffi::Error::InvalidArgument(
-        "jzradius: work must be an int32 (cap, 4) buffer");
+        "jzradius: work must be an int32 (cap, 2) buffer");
   }
 
   int32_t* out_counts = static_cast<int32_t*>(counts->untyped_data());
@@ -136,6 +136,7 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
   tp.boxsize[2] = boxsize_z;
   const int32_t work_cap = int32_t(work->dimensions()[0]);
   tp.work_cap = work_cap;
+  tp.start_bits = jzradius::work_start_bits(n_part, n_part);
   int32_t* work_p = static_cast<int32_t*>(work->untyped_data());
 
   std::vector<int32_t> start(n_nodes), count(n_nodes), left(n_nodes),
@@ -265,15 +266,11 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
       }
       if (pc.n_work > 0) {
         const int32_t w = work_base + work_off[t];
-        work_p[4 * w + 0] = start[nq];
-        work_p[4 * w + 1] = start[nq] + count[nq];
-        work_p[4 * w + 2] = start[ns];
-        work_p[4 * w + 3] = start[ns] + count[ns];
+        work_p[2 * w + 0] = jzradius::pack_work_range(start[nq], count[nq], tp.start_bits);
+        work_p[2 * w + 1] = jzradius::pack_work_range(start[ns], count[ns], tp.start_bits);
         if (pc.n_work == 2) {  // mirrored orientation for ordered walks
-          work_p[4 * (w + 1) + 0] = start[ns];
-          work_p[4 * (w + 1) + 1] = start[ns] + count[ns];
-          work_p[4 * (w + 1) + 2] = start[nq];
-          work_p[4 * (w + 1) + 3] = start[nq] + count[nq];
+          work_p[2 * (w + 1) + 0] = jzradius::pack_work_range(start[ns], count[ns], tp.start_bits);
+          work_p[2 * (w + 1) + 1] = jzradius::pack_work_range(start[nq], count[nq], tp.start_bits);
         }
       }
     }
@@ -288,12 +285,10 @@ ffi::Error TraverseCpu(ffi::AnyBuffer n2n, ffi::AnyBuffer n2n_ispl,
     }
   }
 
-  if (overflow == 0) {
+  if (overflow == 0 && pad_tail) {
     for (int32_t w = work_base; w < work_cap; ++w) {
-      work_p[4 * w + 0] = -1;
-      work_p[4 * w + 1] = -1;
-      work_p[4 * w + 2] = -1;
-      work_p[4 * w + 3] = -1;
+      work_p[2 * w + 0] = -1;
+      work_p[2 * w + 1] = -1;
     }
   }
   out_counts[0] = work_base;
@@ -313,7 +308,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::AnyBuffer>()  // n2l
         .Arg<ffi::AnyBuffer>()  // n2l_ispl
         .Arg<ffi::AnyBuffer>()  // positions (Morton sorted)
-        .Ret<ffi::AnyBuffer>()  // work items (cap, 4)
+        .Ret<ffi::AnyBuffer>()  // work items (cap, 2)
         .Ret<ffi::AnyBuffer>()  // counts (n_work, overflow, level reads)
         .Attr<int32_t>("self_query")
         .Attr<int32_t>("unique_pairs")
@@ -322,4 +317,5 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("boxsize_x")
         .Attr<double>("boxsize_y")
         .Attr<double>("boxsize_z")
-        .Attr<int32_t>("frontier_cap"));
+        .Attr<int32_t>("frontier_cap")
+        .Attr<int32_t>("pad_tail"));

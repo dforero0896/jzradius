@@ -54,11 +54,11 @@ def build_work_items_device(
     unique_pairs: bool = True,
     platform: Optional[str] = None,
 ):
-    """Return the ``(W, 4)`` int32 leaf-pair work items, built on the device.
+    """Return the ``(W, 2)`` int32 compact leaf-pair work items on device.
 
-    Same contract as :func:`jzradius.traversal.build_work_items`: half-open
-    particle ranges ``(q0, q1, s0, s1)`` in tree-sorted space, ``unique_pairs``
-    descending only the upper triangle of self-pairs.
+    Same contract as :func:`jzradius.traversal.build_work_items`: packed
+    half-open particle ranges in tree-sorted space, ``unique_pairs`` descending
+    only the upper triangle of self-pairs.
     """
     if r_max <= 0 or not np.isfinite(r_max):
         raise RadiusConfigError(f"r_max must be positive and finite, got {r_max}")
@@ -96,6 +96,8 @@ def build_work_items_device(
                 r_max=float(r_max),
                 prune_tol=float(prune_tol),
                 boxsize=L if periodic else 0.0,
+                n_q_particles=int(tree_q.n_particles),
+                n_s_particles=int(tree_s.n_particles),
                 platform=platform,
             )
             counts_host = np.asarray(counts)
@@ -140,5 +142,5 @@ def build_work_items_device(
         frontier = nxt[:n_next]
 
     if not chunks:
-        return jnp.zeros((0, 4), dtype=jnp.int32)
+        return jnp.zeros((0, 2), dtype=jnp.int32)
     return jnp.concatenate(chunks, axis=0)

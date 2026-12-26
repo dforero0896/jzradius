@@ -27,6 +27,7 @@ import jax.numpy as jnp
 from jzradius import ffi
 from jzradius.histogram import jztree_planes
 from jzradius.reference import reference_pairs
+from jzradius.traversal import unpack_work_items
 
 pytestmark = [pytest.mark.integration, pytest.mark.gpu]
 
@@ -118,7 +119,10 @@ def test_traversal_matches_reference_pair_set():
     n_work = int(counts[0])
     assert 0 < n_work, "expected a non-empty interaction list"
 
-    ours = _accepted_pairs(work[:n_work], idz, np.asarray(posz))
+    ours = _accepted_pairs(
+        unpack_work_items(work[:n_work], int(posz.shape[0])),
+        idz, np.asarray(posz)
+    )
 
     # reference host descent on the flattened (adapter) tree
     from jzradius.cpu_path import build_radius_trees
@@ -134,7 +138,10 @@ def test_traversal_matches_reference_pair_set():
     # was handed (the Morton-sorted `posz`), so compose it with `idz` to reach
     # the caller's input indices -- the same space `ours` lives in.
     to_base = np.asarray(tree_q.sorted_to_orig)
-    ref = _accepted_pairs(np.asarray(ref_work), idz[to_base], base[to_base])
+    ref = _accepted_pairs(
+        unpack_work_items(np.asarray(ref_work), int(base.shape[0])),
+        idz[to_base], base[to_base]
+    )
 
     # brute force in input space
     i, j, r = reference_pairs(
@@ -228,6 +235,7 @@ def _hard_from_work(work, idz, pos_sorted, edges, r_max, box):
     0.81 / 0.64 / 0.53, worst for far pairs).
     """
     out = np.zeros(edges.size - 1, dtype=np.float64)
+    work = unpack_work_items(work, int(pos_sorted.shape[0]))
     for q0, q1, s0, s1 in work.astype(np.int64):
         if q0 < 0:
             continue

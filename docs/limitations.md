@@ -161,7 +161,11 @@ is safe. Eagerly both are grown and retried (4x per attempt) up to
 `max_work_items` / `1<<22`; under `jax.jit` there is no retry, so a wide or dense
 radius needs an explicit, generous `max_work_items` -- worst case about the
 leaf-pair count `n_leaves^2 / 2` for self, `n_leaves_q * n_leaves_s` for cross --
-since an overflow becomes `NaN` rather than an exception.
+since an overflow becomes `NaN` rather than an exception.  Since M11.1 each
+interaction-list row is a compact two-`int32` packed `(start, count)` pair rather
+than four separate endpoints, halving the memory attributed to `work_cap`; the
+capacity itself still has to be sized from node/leaf counts, not device-read pair
+counts.
 
 Also (D023): the effective leaf size is clamped to `min(leaf_size, N//2)`,
 because jztree returns a zero-leaf hierarchy when the catalogue is no larger than

@@ -257,6 +257,69 @@ def traverse_tree_pairs(
     return TraversalResult(pairs=pairs, r=dist, histogram=hist, stats=stats)
 
 
+
+
+def work_start_bits(n_max: int) -> int:
+    """Bit split used by the compact (W, 2) work-item encoding (M11.1)."""
+    n = max(1, int(n_max))
+    return max(1, n.bit_length())
+
+
+def pack_work_items(work, n_max: int) -> np.ndarray:
+    """Pack ``(W, 4)`` (q0, q1, s0, s1) ranges into ``(W, 2)`` int32 rows."""
+    arr = np.asarray(work, dtype=np.int64)
+    if arr.size == 0:
+        return np.zeros((0, 2), dtype=np.int32)
+    if arr.ndim != 2 or arr.shape[1] != 4:
+        raise RadiusConfigError(
+            f"work items must have shape (W, 4), got {arr.shape}"
+        )
+    start_bits = work_start_bits(n_max)
+    count_bits = 32 - start_bits
+    max_count = 1 << count_bits
+    q0, q1, s0, s1 = arr.T
+    qc = q1 - q0
+    sc = s1 - s0
+    if np.any(qc <= 0) or np.any(sc <= 0):
+        raise RadiusConfigError("work-item ranges must be non-empty")
+    if np.any(qc > max_count) or np.any(sc > max_count):
+        raise RadiusConfigError(
+            "leaf range too large for compact work-item encoding"
+        )
+    out = np.empty((arr.shape[0], 2), dtype=np.uint32)
+    out[:, 0] = (q0.astype(np.uint32) << np.uint32(count_bits)) | (
+        qc.astype(np.uint32) - np.uint32(1)
+    )
+    out[:, 1] = (s0.astype(np.uint32) << np.uint32(count_bits)) | (
+        sc.astype(np.uint32) - np.uint32(1)
+    )
+    return out.view(np.int32)
+
+
+def unpack_work_items(work, n_max: int) -> np.ndarray:
+    """Decode ``(W, 2)`` compact rows back to ``(W, 4)`` ranges (sentinel -1)."""
+    raw = np.asarray(work, dtype=np.int32)
+    if raw.size == 0:
+        return np.zeros((0, 4), dtype=np.int32)
+    if raw.ndim != 2 or raw.shape[1] != 2:
+        raise RadiusConfigError(
+            f"compact work items must have shape (W, 2), got {raw.shape}"
+        )
+    start_bits = work_start_bits(n_max)
+    count_bits = 32 - start_bits
+    mask = (1 << count_bits) - 1
+    u = raw.astype(np.uint32)
+    sentinel = raw == -1
+    out = np.empty((raw.shape[0], 4), dtype=np.int64)
+    for col, raw_col in ((0, u[:, 0]), (2, u[:, 1])):
+        start = (raw_col >> count_bits).astype(np.int64)
+        count = (raw_col & np.uint32(mask)).astype(np.int64) + 1
+        out[:, col] = start
+        out[:, col + 1] = start + count
+    out[sentinel.any(axis=1)] = -1
+    return out.astype(np.int32)
+
+
 def build_work_items(
     tree_q: RadiusTree,
     tree_s: Optional[RadiusTree] = None,
@@ -270,11 +333,12 @@ def build_work_items(
 ) -> np.ndarray:
     """Descend the dual tree and return leaf-pair work items for the kernels.
 
-    The result is an ``(W, 4)`` int32 array of ``(q0, q1, s0, s1)`` half-open
-    particle ranges **in tree-sorted space**; the FFI kernels apply the
-    self/uniqueness rules to sorted indices.  Items depend only on the tree
-    geometry and ``r_max`` (never on the bin centres), so they are reused by the
-    forward and backward kernels.
+    The result is a compact ``(W, 2)`` int32 array of packed half-open
+    particle ranges **in tree-sorted space** (use :func:`unpack_work_items` to
+    inspect ``(q0, q1, s0, s1)``); the FFI kernels apply the self/uniqueness
+    rules to sorted indices.  Items depend only on the tree geometry and
+    ``r_max`` (never on the bin centres), so they are reused by the forward and
+    backward kernels.
 
     ``unique_pairs=True`` (the default) descends only the upper triangle of
     self-pairs, matching ``pair_convention="unique"``.  Pass
@@ -353,7 +417,8 @@ def build_work_items(
         stats.n_leaf_pairs = n_leaf_pairs
 
     if not work:
-        return np.zeros((0, 4), dtype=np.int32)
+        return np.zeros((0, 2), dtype=np.int32)
     if tree_q.n_particles >= 2**31 or tree_s.n_particles >= 2**31:
         raise RadiusConfigError("particle counts must fit in int32")
-    return np.asarray(work, dtype=np.int32)
+    n_max = max(int(tree_q.n_particles), int(tree_s.n_particles))
+    return pack_work_items(np.asarray(work, dtype=np.int64), n_max)

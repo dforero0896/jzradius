@@ -18,9 +18,25 @@ namespace ffi = xla::ffi;
 
 namespace {
 
-struct WorkItem {
+struct PackedWorkItem {
+  int32_t q, s;
+};
+
+struct RangeItem {
   int32_t q0, q1, s0, s1;
 };
+
+inline bool decode_work_item(const PackedWorkItem& raw, int32_t start_bits,
+                             RangeItem* out) {
+  int32_t q0 = 0, qc = 0, s0 = 0, sc = 0;
+  if (!jzradius::decode_work_range(raw.q, start_bits, &q0, &qc)) return false;
+  if (!jzradius::decode_work_range(raw.s, start_bits, &s0, &sc)) return false;
+  out->q0 = q0;
+  out->q1 = q0 + qc;
+  out->s0 = s0;
+  out->s1 = s0 + sc;
+  return true;
+}
 
 inline jzradius::Params decode_params(
     int64_t n_q, int64_t n_s, int32_t n_bins, int32_t n_work, int32_t self_query,
@@ -38,6 +54,7 @@ inline jzradius::Params decode_params(
   p.n_s = n_s;
   p.n_bins = n_bins;
   p.n_work = n_work;
+  p.work_bits = jzradius::work_start_bits(n_q, n_s);
   p.self_query = self_query;
   p.unique_pairs = unique_pairs;
   p.n_splits = n_splits;
@@ -112,7 +129,7 @@ inline bool pair_distance(const T* q, const T* s, const jzradius::Params& p,
 // each takes.
 template <typename T>
 inline bool leaf_image(double* shift, const T* qpos, const T* spos,
-                       const WorkItem& item, const jzradius::Params& p) {
+                       const RangeItem& item, const jzradius::Params& p) {
   shift[0] = shift[1] = shift[2] = 0.0;
   double lo[6], hi[6];
   for (int k = 0; k < 3; ++k) {
@@ -175,16 +192,17 @@ inline bool pair_distance_shifted(const T* q, const T* s, const double* shift,
 
 template <typename T, typename C>
 void forward_cpu(const T* qpos, const T* spos, const C* centers,
-                 const WorkItem* work, const T* wq, const T* ws,
+                 const PackedWorkItem* work, const T* wq, const T* ws,
                  const int32_t* orig, const int32_t* orig_s,
                  const int32_t* splits_q, const int32_t* splits_s,
                  const int32_t* ells, const C* edges2,
                  const jzradius::Params& p, T* hist,
                  int64_t n_pairs_expected) {
   (void)n_pairs_expected;
+  const int32_t start_bits = p.work_bits;
   for (int32_t w = 0; w < p.n_work; ++w) {
-    const WorkItem item = work[w];
-    if (item.q0 < 0) continue;  // sentinel tail row (padded capacity)
+    RangeItem item;
+    if (!decode_work_item(work[w], start_bits, &item)) continue;
     if (item.q1 <= item.q0 || item.s1 <= item.s0) continue;
     double shift[3];
     const bool uniform = leaf_image(shift, qpos, spos, item, p);
@@ -310,15 +328,16 @@ void forward_cpu(const T* qpos, const T* spos, const C* centers,
 
 template <typename T, typename C>
 void backward_cpu(const T* qpos, const T* spos, const C* centers,
-                  const WorkItem* work, const T* wq, const T* ws,
+                  const PackedWorkItem* work, const T* wq, const T* ws,
                   const int32_t* orig, const int32_t* orig_s,
                   const int32_t* splits_q, const int32_t* splits_s,
                   const int32_t* ells, const C* edges2, const T* g,
                   const jzradius::Params& p,
                   T* gpos_q, T* gpos_s, T* gwq, T* gws) {
+  const int32_t start_bits = p.work_bits;
   for (int32_t w = 0; w < p.n_work; ++w) {
-    const WorkItem item = work[w];
-    if (item.q0 < 0) continue;  // sentinel tail row (padded capacity)
+    RangeItem item;
+    if (!decode_work_item(work[w], start_bits, &item)) continue;
     if (item.q1 <= item.q0 || item.s1 <= item.s0) continue;
     double shift[3];
     const bool uniform = leaf_image(shift, qpos, spos, item, p);
@@ -476,7 +495,7 @@ inline bool check_common(const ffi::AnyBuffer& qpos, const ffi::AnyBuffer& spos,
           ? p.n_bins + 1
           : p.n_bins;
   if (centers.element_count() != n_center_values) return false;
-  if (work.element_count() != 4 * static_cast<int64_t>(p.n_work)) return false;
+  if (work.element_count() != 2 * static_cast<int64_t>(p.n_work)) return false;
   if (wq.element_count() != p.n_q || ws.element_count() != p.n_s) return false;
   return qpos.element_type() == spos.element_type() &&
          qpos.element_type() == centers.element_type() &&
@@ -516,7 +535,7 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
           : static_cast<int32_t>(centers.element_count());
   const jzradius::Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
-      static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
+      static_cast<int32_t>(work.element_count() / 2), self_query, unique_pairs,
       n_splits, mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature,
       soft_alpha, eps, r_safe, pair_scale, n_ells, ell_max, los, n_bins2,
       rp_pi, soft_axes, soft_theta, s_mu, k_axis, sattrs, sel_s_min,
@@ -553,7 +572,8 @@ static ffi::Error ForwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
           static_cast<int64_t>(jzradius::hist_total_cells(p))) {
     return ffi::Error::InvalidArgument("jzradius: forward buffer mismatch");
   }
-  const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
+  const PackedWorkItem* items =
+      static_cast<const PackedWorkItem*>(work.untyped_data());
   // Output buffers are not guaranteed to be zero-initialised by XLA.
   std::memset(hist->untyped_data(), 0,
               static_cast<size_t>(jzradius::hist_total_cells(p)) *
@@ -675,7 +695,7 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
           : static_cast<int32_t>(centers.element_count());
   const jzradius::Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
-      static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
+      static_cast<int32_t>(work.element_count() / 2), self_query, unique_pairs,
       n_splits, mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature,
       soft_alpha, eps, r_safe, pair_scale, n_ells, ell_max, los, n_bins2,
       rp_pi, soft_axes, soft_theta, s_mu, k_axis, sattrs, sel_s_min,
@@ -712,7 +732,8 @@ static ffi::Error BackwardCpu(ffi::AnyBuffer qpos, ffi::AnyBuffer spos,
           static_cast<int64_t>(jzradius::hist_total_cells(p))) {
     return ffi::Error::InvalidArgument("jzradius: backward buffer mismatch");
   }
-  const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
+  const PackedWorkItem* items =
+      static_cast<const PackedWorkItem*>(work.untyped_data());
   const size_t scalar = (qpos.element_type() == ffi::DataType::F64)
                             ? sizeof(double)
                             : sizeof(float);
@@ -873,13 +894,14 @@ static ffi::Error WorkItemsCpu(
     ffi::AnyBuffer sright, ffi::AnyBuffer slo, ffi::AnyBuffer shi,
     ffi::AnyBuffer frontier, int32_t self_query, int32_t unique_pairs,
     double r_max, double prune_tol, double boxsize_x, double boxsize_y,
-    double boxsize_z, ffi::Result<ffi::AnyBuffer> next_out,
+    double boxsize_z, int32_t n_q_particles, int32_t n_s_particles,
+    ffi::Result<ffi::AnyBuffer> next_out,
     ffi::Result<ffi::AnyBuffer> work_out, ffi::Result<ffi::AnyBuffer> counts) {
   const int64_t n_q = qstart.element_count();
   const int64_t n_s = sstart.element_count();
   const int64_t n_in = frontier.element_count() / 2;
   const int64_t next_cap = next_out->element_count() / 2;
-  const int64_t work_cap = work_out->element_count() / 4;
+  const int64_t work_cap = work_out->element_count() / 2;
   if (qcount.element_count() != n_q || qleft.element_count() != n_q ||
       qright.element_count() != n_q || qlo.element_count() != 3 * n_q ||
       qhi.element_count() != 3 * n_q || scount.element_count() != n_s ||
@@ -887,7 +909,7 @@ static ffi::Error WorkItemsCpu(
       slo.element_count() != 3 * n_s || shi.element_count() != 3 * n_s ||
       frontier.element_count() != 2 * n_in ||
       next_out->element_count() != 2 * next_cap ||
-      work_out->element_count() != 4 * work_cap ||
+      work_out->element_count() != 2 * work_cap ||
       counts->element_count() != 3) {
     return ffi::Error::InvalidArgument("jzradius: work-items shape mismatch");
   }
@@ -932,6 +954,8 @@ static ffi::Error WorkItemsCpu(
   int32_t* cnt = static_cast<int32_t*>(counts->untyped_data());
   int64_t n_next = 0, n_work = 0;
   int32_t overflow = 0;
+  const int32_t start_bits =
+      jzradius::work_start_bits(n_q_particles, n_s_particles);
 
   for (int64_t i = 0; i < n_in; ++i) {
     const int32_t nq = fr[2 * i];
@@ -945,11 +969,9 @@ static ffi::Error WorkItemsCpu(
         jzradius::plan_pair(q, s, nq, ns, r_max, prune_tol, box, self_query);
     if (p.action == jzradius::kPairEmit) {
       if (n_work < work_cap) {
-        int32_t* w = wrk + 4 * n_work;
-        w[0] = qs[nq];
-        w[1] = qs[nq] + qc[nq];
-        w[2] = ss[ns];
-        w[3] = ss[ns] + sc[ns];
+        int32_t* w = wrk + 2 * n_work;
+        w[0] = jzradius::pack_work_range(qs[nq], qc[nq], start_bits);
+        w[1] = jzradius::pack_work_range(ss[ns], sc[ns], start_bits);
       } else {
         overflow = 1;
       }
@@ -1022,7 +1044,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("boxsize_x")
         .Attr<double>("boxsize_y")
         .Attr<double>("boxsize_z")
+        .Attr<int32_t>("n_q_particles")
+        .Attr<int32_t>("n_s_particles")
         .Ret<ffi::AnyBuffer>()  // next frontier (cap, 2)
-        .Ret<ffi::AnyBuffer>()  // work items (cap, 4)
+        .Ret<ffi::AnyBuffer>()  // work items (cap, 2)
         .Ret<ffi::AnyBuffer>()  // counts (3,)
 );

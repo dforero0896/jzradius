@@ -28,9 +28,28 @@ using jzradius::pair_statistics;
 
 namespace {
 
-struct WorkItem {
-  int32_t q0, q1, s0, s1;
+struct PackedWorkItem {
+  int32_t q, s;
 };
+
+struct RangeItem {
+  int64_t q0, q1, s0, s1;
+};
+
+__device__ __forceinline__ bool decode_work_item(const PackedWorkItem& raw,
+                                                 int32_t start_bits,
+                                                 RangeItem* item) {
+  int32_t q0 = 0, qc = 0, s0 = 0, sc = 0;
+  if (!jzradius::decode_work_range(raw.q, start_bits, &q0, &qc) ||
+      !jzradius::decode_work_range(raw.s, start_bits, &s0, &sc)) {
+    return false;
+  }
+  item->q0 = q0;
+  item->q1 = q0 + qc;
+  item->s0 = s0;
+  item->s1 = s0 + sc;
+  return true;
+}
 
 inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
                             int32_t n_work, int32_t self_query,
@@ -53,6 +72,7 @@ inline Params decode_params(int64_t n_q, int64_t n_s, int32_t n_bins,
   p.n_s = n_s;
   p.n_bins = n_bins;
   p.n_work = n_work;
+  p.work_bits = jzradius::work_start_bits(n_q, n_s);
   p.self_query = self_query;
   p.unique_pairs = unique_pairs;
   p.n_splits = n_splits;
@@ -227,7 +247,7 @@ constexpr int kImageGatePairs = 2048;
 // been shifted by the caller) versus the per-pair minimum image.
 template <typename T, typename C, bool Uniform>
 __device__ __forceinline__ void forward_pairs(
-    const WorkItem& item, const T* __restrict__ qpos,
+    const RangeItem& item, const T* __restrict__ qpos,
     const T* __restrict__ spos, const C* __restrict__ centers,
     const T* __restrict__ wq, const T* __restrict__ ws,
     const int32_t* __restrict__ orig, const int32_t* __restrict__ orig_s,
@@ -433,7 +453,7 @@ template <typename T, typename C>
 __global__ void forward_kernel_bins(const T* __restrict__ qpos,
                                     const T* __restrict__ spos,
                                     const C* __restrict__ centers,
-                                    const WorkItem* __restrict__ work,
+                                    const PackedWorkItem* __restrict__ work,
                                     const T* __restrict__ wq,
                                     const T* __restrict__ ws,
                                     const int32_t* __restrict__ orig,
@@ -443,10 +463,11 @@ __global__ void forward_kernel_bins(const T* __restrict__ qpos,
                                     const int32_t* __restrict__ ells,
                                     const C* __restrict__ edges2, Params p,
                                     T* __restrict__ hist) {
-  const WorkItem item = work[blockIdx.x];
-  // Sentinel rows pad the interaction list to the static capacity; the
-  // traversal writes them (see jzradius_traverse.cu).
-  if (item.q0 < 0) return;
+  RangeItem item;
+  if (!decode_work_item(work[blockIdx.x],
+                        p.work_bits, &item)) {
+    return;
+  }
   // An empty rectangle has no pairs and no coordinate ranges to reduce, so
   // leave before any block collective (every thread of the block sees the
   // same item, so this return is block-uniform).
@@ -567,7 +588,7 @@ __global__ void forward_kernel_bins(const T* __restrict__ qpos,
 // separate mapping).
 template <typename T, typename C, bool Uniform>
 __device__ __forceinline__ void backward_pairs(
-    const WorkItem& item, const T* __restrict__ qpos,
+    const RangeItem& item, const T* __restrict__ qpos,
     const T* __restrict__ spos, const C* __restrict__ centers,
     const T* __restrict__ wq, const T* __restrict__ ws,
     const int32_t* __restrict__ orig, const int32_t* __restrict__ orig_s,
@@ -776,7 +797,7 @@ template <typename T, typename C>
 __global__ void backward_kernel(const T* __restrict__ qpos,
                                 const T* __restrict__ spos,
                                 const C* __restrict__ centers,
-                                const WorkItem* __restrict__ work,
+                                const PackedWorkItem* __restrict__ work,
                                 const T* __restrict__ wq,
                                 const T* __restrict__ ws,
                                 const int32_t* __restrict__ orig,
@@ -789,10 +810,11 @@ __global__ void backward_kernel(const T* __restrict__ qpos,
                                 T* __restrict__ gpos_q,
                                 T* __restrict__ gpos_s,
                                 T* __restrict__ gwq, T* __restrict__ gws) {
-  const WorkItem item = work[blockIdx.x];
-  // Sentinel rows pad the interaction list to the static capacity; the
-  // traversal writes them (see jzradius_traverse.cu).
-  if (item.q0 < 0) return;
+  RangeItem item;
+  if (!decode_work_item(work[blockIdx.x],
+                        p.work_bits, &item)) {
+    return;
+  }
   if (item.q1 <= item.q0 || item.s1 <= item.s0) return;
   extern __shared__ char smem_raw[];
   __shared__ double img_scratch[12 * 8 + 12];
@@ -932,7 +954,7 @@ inline bool check_common(const ffi::AnyBuffer& qpos, const ffi::AnyBuffer& spos,
           ? p.n_bins + 1
           : p.n_bins;
   if (centers.element_count() != n_center_values) return false;
-  if (work.element_count() != 4 * static_cast<int64_t>(p.n_work)) return false;
+  if (work.element_count() != 2 * static_cast<int64_t>(p.n_work)) return false;
   if (wq.element_count() != p.n_q || ws.element_count() != p.n_s) return false;
   return qpos.element_type() == spos.element_type() &&
          qpos.element_type() == centers.element_type() &&
@@ -988,7 +1010,7 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
           : static_cast<int32_t>(centers.element_count());
   const Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
-      static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
+      static_cast<int32_t>(work.element_count() / 2), self_query, unique_pairs,
       n_splits, mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature,
       soft_alpha, eps, r_safe, pair_scale, max_leaf_size, n_ells, ell_max,
       los, n_bins2, rp_pi, soft_axes, soft_theta, s_mu, k_axis, sattrs,
@@ -1034,7 +1056,8 @@ static ffi::Error ForwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
       ? static_cast<const int32_t*>(splits_q.untyped_data()) : nullptr;
   const int32_t* ss_ptr = p.n_splits > 0
       ? static_cast<const int32_t*>(splits_s.untyped_data()) : nullptr;
-  const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
+  const PackedWorkItem* items =
+      static_cast<const PackedWorkItem*>(work.untyped_data());
   const int threads = 128;
   const dim3 grid(p.n_work);
   const size_t smem = shared_bytes(p.max_leaf_size, n_cells);
@@ -1155,7 +1178,7 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
           : static_cast<int32_t>(centers.element_count());
   const Params p = decode_params(
       qpos.dimensions()[0], spos.dimensions()[0], n_bins,
-      static_cast<int32_t>(work.element_count() / 4), self_query, unique_pairs,
+      static_cast<int32_t>(work.element_count() / 2), self_query, unique_pairs,
       n_splits, mode, r_max, boxsize_x, boxsize_y, boxsize_z, temperature,
       soft_alpha, eps, r_safe, pair_scale, max_leaf_size, n_ells, ell_max,
       los, n_bins2, rp_pi, soft_axes, soft_theta, s_mu, k_axis, sattrs,
@@ -1202,7 +1225,8 @@ static ffi::Error BackwardImpl(cudaStream_t stream, ffi::AnyBuffer qpos,
       ? static_cast<const int32_t*>(splits_q.untyped_data()) : nullptr;
   const int32_t* ss_ptr = p.n_splits > 0
       ? static_cast<const int32_t*>(splits_s.untyped_data()) : nullptr;
-  const WorkItem* items = static_cast<const WorkItem*>(work.untyped_data());
+  const PackedWorkItem* items =
+      static_cast<const PackedWorkItem*>(work.untyped_data());
   const int threads = 128;
   const dim3 grid(p.n_work);
   const int32_t n_cells = jzradius::hist_cells(p);
@@ -1359,6 +1383,7 @@ __global__ void work_items_kernel(jzradius::NodeArrays q, jzradius::NodeArrays s
                                   int32_t unique_pairs, double r_max,
                                   double prune_tol, double boxsize_x,
                                   double boxsize_y, double boxsize_z,
+                                  int32_t start_bits,
                                   int32_t* __restrict__ next_out,
                                   int32_t* __restrict__ work_out,
                                   int32_t* __restrict__ counts) {
@@ -1372,11 +1397,9 @@ __global__ void work_items_kernel(jzradius::NodeArrays q, jzradius::NodeArrays s
     if (p.action == jzradius::kPairEmit) {
       const int32_t idx = atomicAdd(&counts[1], 1);
       if (idx < work_cap) {
-        int32_t* w = work_out + 4 * idx;
-        w[0] = q.start[nq];
-        w[1] = q.start[nq] + q.count[nq];
-        w[2] = s.start[ns];
-        w[3] = s.start[ns] + s.count[ns];
+        int32_t* w = work_out + 2 * idx;
+        w[0] = jzradius::pack_work_range(q.start[nq], q.count[nq], start_bits);
+        w[1] = jzradius::pack_work_range(s.start[ns], s.count[ns], start_bits);
       } else {
         atomicExch(&counts[2], 1);
       }
@@ -1428,14 +1451,14 @@ static ffi::Error WorkItemsImpl(
     ffi::AnyBuffer sleft, ffi::AnyBuffer sright, ffi::AnyBuffer slo,
     ffi::AnyBuffer shi, ffi::AnyBuffer frontier, int32_t self_query,
     int32_t unique_pairs, double r_max, double prune_tol, double boxsize_x,
-    double boxsize_y, double boxsize_z,
-    ffi::Result<ffi::AnyBuffer> next_out, ffi::Result<ffi::AnyBuffer> work_out,
-    ffi::Result<ffi::AnyBuffer> counts) {
+    double boxsize_y, double boxsize_z, int32_t n_q_particles,
+    int32_t n_s_particles, ffi::Result<ffi::AnyBuffer> next_out,
+    ffi::Result<ffi::AnyBuffer> work_out, ffi::Result<ffi::AnyBuffer> counts) {
   const int64_t n_q = qstart.element_count();
   const int64_t n_s = sstart.element_count();
   const int64_t n_in = frontier.element_count() / 2;
   const int64_t next_cap = next_out->element_count() / 2;
-  const int64_t work_cap = work_out->element_count() / 4;
+  const int64_t work_cap = work_out->element_count() / 2;
   const bool shapes_ok =
       qcount.element_count() == n_q && qleft.element_count() == n_q &&
       qright.element_count() == n_q && qlo.element_count() == 3 * n_q &&
@@ -1444,7 +1467,7 @@ static ffi::Error WorkItemsImpl(
       slo.element_count() == 3 * n_s && shi.element_count() == 3 * n_s &&
       frontier.element_count() == 2 * n_in &&
       next_out->element_count() == 2 * next_cap &&
-      work_out->element_count() == 4 * work_cap &&
+      work_out->element_count() == 2 * work_cap &&
       counts->element_count() == 3;
   const bool dtypes_ok =
       qstart.element_type() == ffi::DataType::S32 &&
@@ -1486,11 +1509,13 @@ static ffi::Error WorkItemsImpl(
   const int threads = 128;
   int blocks = static_cast<int>((n_in + threads - 1) / threads);
   if (blocks > 65535) blocks = 65535;
+  const int32_t start_bits =
+      jzradius::work_start_bits(n_q_particles, n_s_particles);
   work_items_kernel<<<blocks, threads, 0, stream>>>(
       q, s, static_cast<const int32_t*>(frontier.untyped_data()),
       static_cast<int32_t>(n_in), static_cast<int32_t>(next_cap),
       static_cast<int32_t>(work_cap), self_query, unique_pairs, r_max,
-      prune_tol, boxsize_x, boxsize_y, boxsize_z,
+      prune_tol, boxsize_x, boxsize_y, boxsize_z, start_bits,
       static_cast<int32_t*>(next_out->untyped_data()),
       static_cast<int32_t*>(work_out->untyped_data()),
       static_cast<int32_t*>(counts->untyped_data()));
@@ -1521,8 +1546,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<double>("boxsize_x")
         .Attr<double>("boxsize_y")
         .Attr<double>("boxsize_z")
+        .Attr<int32_t>("n_q_particles")
+        .Attr<int32_t>("n_s_particles")
         .Ret<ffi::AnyBuffer>()  // next frontier (cap, 2)
-        .Ret<ffi::AnyBuffer>()  // work items (cap, 4)
+        .Ret<ffi::AnyBuffer>()  // work items (cap, 2)
         .Ret<ffi::AnyBuffer>()  // counts (3,)
     ,
     {xla::ffi::Traits::kCmdBufferCompatible});

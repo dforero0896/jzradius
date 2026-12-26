@@ -1,0 +1,730 @@
+{
+  "device": "NVIDIA L40S",
+  "jax_version": "0.10.2",
+  "cucount_root": null,
+  "cucount_version": "?",
+  "cwd": "/home/dforero/coder/jzradius_dev/jzradius",
+  "dtype": "float64",
+  "repeats": 3,
+  "adjoint": true,
+  "catalog": null,
+  "box": 2000.0,
+  "leaf_size": 128,
+  "max_work_items": 67108864,
+  "s_edges": [
+    0.5,
+    0.6224787119951045,
+    0.7749594937741686,
+    0.9647915750658455,
+    1.2011244339814313,
+    1.4953487812212207,
+    1.8616455666360696,
+    2.3176694690220345,
+    2.8853998118144277,
+    3.5921999168983234,
+    4.47213595499958,
+    5.56761885827027,
+    6.931448431551464,
+    8.629358183865287,
+    10.743183535273756,
+    13.374806099528442,
+    16.651064148037467,
+    20.72986592843645,
+    25.807800485928645,
+    32.129612811814994,
+    40.0
+  ],
+  "rp_max": 40.0,
+  "pi_max": 60.0,
+  "n_rp": 10,
+  "rp_los": "z",
+  "rp_temperature": 2.0,
+  "theta_temperature": 0.05,
+  "convention": "hard: jzradius unique doubled vs cucount ordered; soft: jzradius width-scaled Gaussian / per-axis softmax (no oracle)",
+  "cases": [
+    {
+      "case": "s_hard_0",
+      "family": "multipoles",
+      "mode": "hard",
+      "N": 100000,
+      "config": {
+        "binning": "s",
+        "ells": [
+          0
+        ],
+        "los": "z",
+        "r_max": 40.0
+      },
+      "n_bins": [
+        20
+      ],
+      "forward_s": {
+        "median": 0.005757445003837347,
+        "min": 0.005691953003406525,
+        "max": 0.005872584879398346
+      },
+      "count_sum": 168061.0,
+      "adjoint_s": {
+        "median": 0.005797305144369602,
+        "min": 0.005683113122358918,
+        "max": 0.006061348132789135
+      },
+      "adjoint_over_forward": 1.0069232342654926,
+      "grad_finite": true,
+      "oracle": "cucount",
+      "oracle_max_rel": 0.0,
+      "over_hard_monopole": 1.0
+    },
+    {
+      "case": "s_hard_02",
+      "family": "multipoles",
+      "mode": "hard",
+      "N": 100000,
+      "config": {
+        "binning": "s",
+        "ells": [
+          0,
+          2
+        ],
+        "los": "z",
+        "r_max": 40.0
+      },
+      "n_bins": [
+        20,
+        2
+      ],
+      "forward_s": {
+        "median": 0.005873605841770768,
+        "min": 0.005783844040706754,
+        "max": 0.005884835030883551
+      },
+      "count_sum": 169683.5271276681,
+      "adjoint_s": {
+        "median": 0.006391073111444712,
+        "min": 0.006381162907928228,
+        "max": 0.00643568392843008
+      },
+      "adjoint_over_forward": 1.0881004418093432,
+      "grad_finite": true,
+      "oracle": "cucount",
+      "oracle_max_rel": 1.4954011484717954e-13,
+      "over_hard_monopole": 1.02017576161926
+    },
+    {
+      "case": "s_hard_024",
+      "family": "multipoles",
+      "mode": "hard",
+      "N": 100000,
+      "config": {
+        "binning": "s",
+        "ells": [
+          0,
+          2,
+          4
+        ],
+        "los": "z",
+        "r_max": 40.0
+      },
+      "n_bins": [
+        20,
+        3
+      ],
+      "forward_s": {
+        "median": 0.0060658089350908995,
+        "min": 0.006024217000231147,
+        "max": 0.006079768994823098
+      },
+      "count_sum": 169063.17539726073,
+      "adjoint_s": {
+        "median": 0.0066323671489953995,
+        "min": 0.006603216053918004,
+        "max": 0.0066443069372326136
+      },
+      "adjoint_over_forward": 1.0934019221454443,
+      "grad_finite": true,
+      "oracle": "cucount",
+      "oracle_max_rel": 2.693351894393343e-13,
+      "over_hard_monopole": 1.0535591622756322
+    },
+    {
+      "case": "s_gaussian_024",
+      "family": "multipoles",
+      "mode": "gaussian",
+      "N": 100000,
+      "config": {
+        "binning": "s",
+        "ells": [
+          0,
+          2,
+          4
+        ],
+        "los": "z",
+        "r_max": 40.0
+      },
+      "n_bins": [
+        20,
+        3
+      ],
+      "forward_s": {
+        "median": 0.011964913923293352,
+        "min": 0.011916043935343623,
+        "max": 0.01199064590036869
+      },
+      "count_sum": 150716.58595480194,
+      "adjoint_s": {
+        "median": 0.015959031879901886,
+        "min": 0.01566403917968273,
+        "max": 0.01605374296195805
+      },
+      "adjoint_over_forward": 1.3338191968797006,
+      "grad_finite": true,
+      "oracle": "unavailable",
+      "over_hard_monopole": 2.0781638235916655
+    },
+    {
+      "case": "theta_hard",
+      "family": "theta",
+      "mode": "hard",
+      "N": 100000,
+      "config": {
+        "binning": "theta"
+      },
+      "n_bins": [
+        12
+      ],
+      "forward_s": {
+        "median": 0.027793026063591242,
+        "min": 0.027711383998394012,
+        "max": 0.028075620997697115
+      },
+      "count_sum": 150400785.0,
+      "adjoint_s": {
+        "median": 0.030287981033325195,
+        "min": 0.03026397991925478,
+        "max": 0.030741488095372915
+      },
+      "adjoint_over_forward": 1.0897691012135715,
+      "grad_finite": true,
+      "oracle": "unavailable",
+      "over_hard_monopole": 4.827319417739491
+    },
+    {
+      "case": "theta_gaussian",
+      "family": "theta",
+      "mode": "gaussian",
+      "N": 100000,
+      "config": {
+        "binning": "theta"
+      },
+      "n_bins": [
+        12
+      ],
+      "forward_s": {
+        "median": 0.27518523507751524,
+        "min": 0.2750498899258673,
+        "max": 0.27589627215638757
+      },
+      "count_sum": 146422180.22373086,
+      "adjoint_s": {
+        "median": 0.2609055829234421,
+        "min": 0.2608165431302041,
+        "max": 0.2610588278621435
+      },
+      "adjoint_over_forward": 0.9481089450527723,
+      "grad_finite": true,
+      "oracle": "unavailable",
+      "over_hard_monopole": 47.796415752838946
+    },
+    {
+      "case": "theta_softmax",
+      "family": "theta",
+      "mode": "softmax",
+      "N": 100000,
+      "config": {
+        "binning": "theta",
+        "temperature": 0.05
+      },
+      "n_bins": [
+        12
+      ],
+      "forward_s": {
+        "median": 0.4045183111447841,
+        "min": 0.404502967139706,
+        "max": 0.40452535985969007
+      },
+      "count_sum": 150781171.9999993,
+      "adjoint_s": {
+        "median": 0.29480041889473796,
+        "min": 0.29435595590621233,
+        "max": 0.2948703949805349
+      },
+      "adjoint_over_forward": 0.7287690341148086,
+      "grad_finite": true,
+      "oracle": "unavailable",
+      "over_hard_monopole": 70.26003911026018
+    },
+    {
+      "case": "rp_pi_hard",
+      "family": "rp_pi",
+      "mode": "hard",
+      "N": 100000,
+      "config": {
+        "binning": "rp_pi",
+        "los": "z"
+      },
+      "n_bins": [
+        10,
+        20
+      ],
+      "forward_s": {
+        "median": 0.006297631887719035,
+        "min": 0.006263491930440068,
+        "max": 0.006405742838978767
+      },
+      "count_sum": 377677.0,
+      "adjoint_s": {
+        "median": 0.006459464086219668,
+        "min": 0.006435393821448088,
+        "max": 0.006475354079157114
+      },
+      "adjoint_over_forward": 1.0256973099390299,
+      "grad_finite": true,
+      "oracle": "cucount",
+      "oracle_max_rel": 0.0,
+      "over_hard_monopole": 1.0938240631949854
+    },
+    {
+      "case": "rp_pi_gaussian_both",
+      "family": "rp_pi",
+      "mode": "gaussian",
+      "N": 100000,
+      "config": {
+        "binning": "rp_pi",
+        "los": "z",
+        "temperature": 2.0
+      },
+      "n_bins": [
+        10,
+        20
+      ],
+      "forward_s": {
+        "median": 0.02634905418381095,
+        "min": 0.026174404891207814,
+        "max": 0.02642495511099696
+      },
+      "count_sum": 359723.35367226304,
+      "adjoint_s": {
+        "median": 0.03632179903797805,
+        "min": 0.035961625864729285,
+        "max": 0.03642614302225411
+      },
+      "adjoint_over_forward": 1.3784858759861836,
+      "grad_finite": true,
+      "oracle": "unavailable",
+      "over_hard_monopole": 4.576518606126374
+    },
+    {
+      "case": "rp_pi_gaussian_rp",
+      "family": "rp_pi",
+      "mode": "gaussian",
+      "N": 100000,
+      "config": {
+        "binning": "rp_pi",
+        "los": "z",
+        "temperature": 2.0,
+        "soft_axes": "rp"
+      },
+      "n_bins": [
+        10,
+        20
+      ],
+      "forward_s": {
+        "median": 0.015638437122106552,
+        "min": 0.015557878883555532,
+        "max": 0.01569725899025798
+      },
+      "count_sum": 365606.2134552969,
+      "adjoint_s": {
+        "median": 0.019017377169802785,
+        "min": 0.0188697068952024,
+        "max": 0.019113288028165698
+      },
+      "adjoint_over_forward": 1.2160663512161167,
+      "grad_finite": true,
+      "oracle": "unavailable",
+      "over_hard_monopole": 2.7162112901961732
+    },
+    {
+      "case": "rp_pi_softmax_both",
+      "family": "rp_pi",
+      "mode": "softmax",
+      "N": 100000,
+      "config": {
+        "binning": "rp_pi",
+        "los": "z",
+        "temperature": 2.0
+      },
+      "n_bins": [
+        10,
+        20
+      ],
+      "forward_s": {
+        "median": 0.09164002607576549,
+        "min": 0.09158668597228825,
+        "max": 0.09196193097159266
+      },
+      "count_sum": 982522.9999999983,
+      "adjoint_s": {
+        "median": 0.10648295492865145,
+        "min": 0.10600336408242583,
+        "max": 0.10664947610348463
+      },
+      "adjoint_over_forward": 1.1619699326647313,
+      "grad_finite": true,
+      "oracle": "unavailable",
+      "over_hard_monopole": 15.91678704958315
+    },
+    {
+      "case": "s_hard_0",
+      "family": "multipoles",
+      "mode": "hard",
+      "N": 1000000,
+      "config": {
+        "binning": "s",
+        "ells": [
+          0
+        ],
+        "los": "z",
+        "r_max": 40.0
+      },
+      "n_bins": [
+        20
+      ],
+      "forward_s": {
+        "median": 0.05488284211605787,
+        "min": 0.05447269300930202,
+        "max": 0.05495966016314924
+      },
+      "count_sum": 16753627.0,
+      "adjoint_s": {
+        "median": 0.06094206892885268,
+        "min": 0.06073984503746033,
+        "max": 0.06131979404017329
+      },
+      "adjoint_over_forward": 1.1104029343083521,
+      "grad_finite": true,
+      "oracle": "cucount",
+      "oracle_max_rel": 0.0,
+      "over_hard_monopole": 1.0
+    },
+    {
+      "case": "s_hard_02",
+      "family": "multipoles",
+      "mode": "hard",
+      "N": 1000000,
+      "config": {
+        "binning": "s",
+        "ells": [
+          0,
+          2
+        ],
+        "los": "z",
+        "r_max": 40.0
+      },
+      "n_bins": [
+        20,
+        2
+      ],
+      "forward_s": {
+        "median": 0.06921129580587149,
+        "min": 0.06883064401336014,
+        "max": 0.06927492911927402
+      },
+      "count_sum": 16740434.249257034,
+      "adjoint_s": {
+        "median": 0.08123272401280701,
+        "min": 0.08120936388149858,
+        "max": 0.0812763748690486
+      },
+      "adjoint_over_forward": 1.1736917083687328,
+      "grad_finite": true,
+      "oracle": "cucount",
+      "oracle_max_rel": 1.2374172040288211e-12,
+      "over_hard_monopole": 1.2610734637159275
+    },
+    {
+      "case": "s_hard_024",
+      "family": "multipoles",
+      "mode": "hard",
+      "N": 1000000,
+      "config": {
+        "binning": "s",
+        "ells": [
+          0,
+          2,
+          4
+        ],
+        "los": "z",
+        "r_max": 40.0
+      },
+      "n_bins": [
+        20,
+        3
+      ],
+      "forward_s": {
+        "median": 0.07892580004408956,
+        "min": 0.07866304786875844,
+        "max": 0.0790565621573478
+      },
+      "count_sum": 16749405.734132338,
+      "adjoint_s": {
+        "median": 0.093701136065647,
+        "min": 0.09362155594862998,
+        "max": 0.09375453717075288
+      },
+      "adjoint_over_forward": 1.1872054006839798,
+      "grad_finite": true,
+      "oracle": "cucount",
+      "oracle_max_rel": 1.2663790946288269e-12,
+      "over_hard_monopole": 1.4380778582346245
+    },
+    {
+      "case": "s_gaussian_024",
+      "family": "multipoles",
+      "mode": "gaussian",
+      "N": 1000000,
+      "config": {
+        "binning": "s",
+        "ells": [
+          0,
+          2,
+          4
+        ],
+        "los": "z",
+        "r_max": 40.0
+      },
+      "n_bins": [
+        20,
+        3
+      ],
+      "forward_s": {
+        "median": 0.36669823713600636,
+        "min": 0.3663968970067799,
+        "max": 0.36679120804183185
+      },
+      "count_sum": 14946914.259745251,
+      "adjoint_s": {
+        "median": 0.44300770782865584,
+        "min": 0.4428143948316574,
+        "max": 0.44317894196137786
+      },
+      "adjoint_over_forward": 1.20809882067785,
+      "grad_finite": true,
+      "oracle": "unavailable",
+      "over_hard_monopole": 6.68147317080571
+    },
+    {
+      "case": "theta_hard",
+      "family": "theta",
+      "mode": "hard",
+      "N": 1000000,
+      "config": {
+        "binning": "theta"
+      },
+      "n_bins": [
+        12
+      ],
+      "forward_s": {
+        "median": 0.5138537790626287,
+        "min": 0.5137448131572455,
+        "max": 0.5139146570581943
+      },
+      "count_sum": NaN,
+      "adjoint_s": {
+        "median": 0.44775326107628644,
+        "min": 0.4470852299127728,
+        "max": 0.4480091331060976
+      },
+      "adjoint_over_forward": 0.8713631762971117,
+      "grad_finite": false,
+      "oracle": "unavailable",
+      "over_hard_monopole": 9.362739961170544
+    },
+    {
+      "case": "theta_gaussian",
+      "family": "theta",
+      "mode": "gaussian",
+      "N": 1000000,
+      "config": {
+        "binning": "theta"
+      },
+      "n_bins": [
+        12
+      ],
+      "forward_s": {
+        "median": 4.5545700788497925,
+        "min": 4.554261919809505,
+        "max": 4.55479558208026
+      },
+      "count_sum": NaN,
+      "adjoint_s": {
+        "median": 3.8699252891819924,
+        "min": 3.8696005078963935,
+        "max": 3.8702681278809905
+      },
+      "adjoint_over_forward": 0.8496796014080215,
+      "grad_finite": false,
+      "oracle": "unavailable",
+      "over_hard_monopole": 82.9871395730287
+    },
+    {
+      "case": "theta_softmax",
+      "family": "theta",
+      "mode": "softmax",
+      "N": 1000000,
+      "config": {
+        "binning": "theta",
+        "temperature": 0.05
+      },
+      "n_bins": [
+        12
+      ],
+      "forward_s": {
+        "median": 6.069567060098052,
+        "min": 6.06862049899064,
+        "max": 6.069730608025566
+      },
+      "count_sum": NaN,
+      "adjoint_s": {
+        "median": 4.2199858939275146,
+        "min": 4.219664636999369,
+        "max": 4.220259913010523
+      },
+      "adjoint_over_forward": 0.6952696711549872,
+      "grad_finite": false,
+      "oracle": "unavailable",
+      "over_hard_monopole": 110.59134013619514
+    },
+    {
+      "case": "rp_pi_hard",
+      "family": "rp_pi",
+      "mode": "hard",
+      "N": 1000000,
+      "config": {
+        "binning": "rp_pi",
+        "los": "z"
+      },
+      "n_bins": [
+        10,
+        20
+      ],
+      "forward_s": {
+        "median": 0.1180849289521575,
+        "min": 0.11798740411177278,
+        "max": 0.11822443292476237
+      },
+      "count_sum": 37679003.0,
+      "adjoint_s": {
+        "median": 0.11726281000301242,
+        "min": 0.11713492986746132,
+        "max": 0.11732031893916428
+      },
+      "adjoint_over_forward": 0.9930379011408123,
+      "grad_finite": true,
+      "oracle": "cucount",
+      "oracle_max_rel": 0.0,
+      "over_hard_monopole": 2.1515818860555633
+    },
+    {
+      "case": "rp_pi_gaussian_both",
+      "family": "rp_pi",
+      "mode": "gaussian",
+      "N": 1000000,
+      "config": {
+        "binning": "rp_pi",
+        "los": "z",
+        "temperature": 2.0
+      },
+      "n_bins": [
+        10,
+        20
+      ],
+      "forward_s": {
+        "median": 1.0586380059830844,
+        "min": 1.0580712489318103,
+        "max": 1.0588671518489718
+      },
+      "count_sum": 35888193.82752237,
+      "adjoint_s": {
+        "median": 1.2457435238175094,
+        "min": 1.2455740629229695,
+        "max": 1.2462670260574669
+      },
+      "adjoint_over_forward": 1.1767417349244635,
+      "grad_finite": true,
+      "oracle": "unavailable",
+      "over_hard_monopole": 19.2890521912921
+    },
+    {
+      "case": "rp_pi_gaussian_rp",
+      "family": "rp_pi",
+      "mode": "gaussian",
+      "N": 1000000,
+      "config": {
+        "binning": "rp_pi",
+        "los": "z",
+        "temperature": 2.0,
+        "soft_axes": "rp"
+      },
+      "n_bins": [
+        10,
+        20
+      ],
+      "forward_s": {
+        "median": 0.5360870871227235,
+        "min": 0.535991818876937,
+        "max": 0.5362303801812232
+      },
+      "count_sum": 36472393.358652726,
+      "adjoint_s": {
+        "median": 0.5914925248362124,
+        "min": 0.5912430321332067,
+        "max": 0.5922808460891247
+      },
+      "adjoint_over_forward": 1.1033515617972818,
+      "grad_finite": true,
+      "oracle": "unavailable",
+      "over_hard_monopole": 9.767844857398021
+    },
+    {
+      "case": "rp_pi_softmax_both",
+      "family": "rp_pi",
+      "mode": "softmax",
+      "N": 1000000,
+      "config": {
+        "binning": "rp_pi",
+        "los": "z",
+        "temperature": 2.0
+      },
+      "n_bins": [
+        10,
+        20
+      ],
+      "forward_s": {
+        "median": 5.504428069805726,
+        "min": 5.504415096016601,
+        "max": 5.505972090177238
+      },
+      "count_sum": 98167901.99999815,
+      "adjoint_s": {
+        "median": 4.03895343397744,
+        "min": 4.038260672008619,
+        "max": 4.041945673990995
+      },
+      "adjoint_over_forward": 0.7337644134425015,
+      "grad_finite": true,
+      "oracle": "unavailable",
+      "over_hard_monopole": 100.29415127893341
+    }
+  ]
+}

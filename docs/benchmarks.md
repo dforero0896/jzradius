@@ -166,10 +166,47 @@ holding on measured data rather than on a test alone.
   from a wall time) is **not** a host fraction and went negative at N=1e5; it is
   reported as `host_frac_legacy`, and `host_frac_jit` is clamped at 0 because the
   staged programs each materialize their own outputs (the traversal stage pays for
-  copying a `(work_cap, 4)` buffer that the full program consumes on device).
+  copying a `(work_cap, 2)` buffer that the full program consumes on device).
   "Dispatch share" above is `1 - jit_fwd / wall_fwd`, which is the meaningful
   quantity.
 * Absolute times are on an L40S, not the A30 the M9.1 numbers came from.
+
+## M11.1 compact interaction list (2026-12-25)
+
+The interaction-list rows were packed from four `int32` fields (`q0,q1,s0,s1`,
+16 bytes/row) to two `int32` fields (8 bytes/row).  Each packed field stores
+`(start, count)` for one leaf range; the split point is derived from the particle
+count and cached in `Params.work_bits`, while `-1` remains the sentinel row used
+by the padded traced API.  The eager production path asks for `pad_tail=False`,
+reads `n_work` on the host and slices the real rows before launching the
+histogram kernels.
+
+`scripts/bench_components.py --n 10000 50000 100000 --repeats 5` on gn01,
+NVIDIA L40S, jax/jaxlib 0.11.2, float64, `L=1.0`, `r_max=0.05`, 20 bins,
+`temperature=0.05`, `leaf_size=32`, self/uniform.  Artifact:
+`benchmarks/components_m11_1.json`.
+
+| N | items | work_cap | traverse | fwd kernel | bwd kernel | jit fwd | old/new bytes for items | old/new bytes for work_cap |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 000 | 6 487 | 20 016 | 1.6 ms | 3.1 ms | 3.2 ms | 3.0 ms | 103.8 kB / 51.9 kB | 320.3 kB / 160.1 kB |
+| 50 000 | 29 761 | 100 016 | 3.4 ms | 17.5 ms | 14.4 ms | 19.5 ms | 476.2 kB / 238.1 kB | 1.60 MB / 0.80 MB |
+| 100 000 | 63 854 | 200 016 | 5.2 ms | 48.8 ms | 36.0 ms | 56.1 ms | 1.02 MB / 0.51 MB | 3.20 MB / 1.60 MB |
+
+The interaction-list item counts are identical to the M11.0 baseline (6 487 /
+29 761 / 63 854), and all traversal statuses are 0: the packing changes storage,
+not which leaf pairs are found.  The N=100k `r_max=0.2` comparison was rerun at
+the explicit large-capacity setting used by M11.0 (`max_work_items=1<<27`) and
+stored in `benchmarks/vs_cucount_rmax0.2_m11_1_bits.json`: jzradius 283.1 ms vs
+cucount 125.3 ms, speedup 0.44x, exact parity.  This is within run-to-run noise
+of the previous 281.7 ms result, while the full-capacity work list is halved from
+1.074 GB to 0.537 GB.  An intermediate version that recomputed the packing split
+per kernel block cost 387 ms; caching the bit split in `Params.work_bits` removed
+that regression.
+
+**What M11.1 fixed:** the interaction-list memory footprint and the allocation
+cliff at `1<<27` work slots.  **What it did not fix:** the dense-walk leaf-kernel
+cost or the small-`r_max` mesh regime; N=1e5, `r_max=0.2` is still 2.3x slower
+than cucount even though it now fits.
 
 ## Preliminary device-program timing (validate-driver probe, not V3)
 
@@ -279,17 +316,18 @@ Every timing is the median of 5 jitted calls after warm-up; parity is exact
 
 | N | jzradius jit | cucount jit | cucount / jz | count parity |
 |---:|---:|---:|---:|---:|
-| 1 000 | 0.99 ms | 1.10 ms | 1.11x | 0 |
-| 10 000 | 1.84 ms | 1.14 ms | 0.62x | 0 |
-| 50 000 | 5.44 ms | 2.95 ms | 0.54x | 0 |
-| 100 000 | 11.83 ms | 5.55 ms | 0.47x | 0 |
-| 300 000 | 41.02 ms | 38.09 ms | 0.93x | 0 |
+| 1 000 | 1.01 ms | 1.11 ms | 1.10x | 0 |
+| 10 000 | 1.90 ms | 1.14 ms | 0.60x | 0 |
+| 50 000 | 6.36 ms | 3.02 ms | 0.47x | 0 |
+| 100 000 | 13.82 ms | 5.59 ms | 0.40x | 0 |
+| 300 000 | 53.59 ms | 38.17 ms | 0.71x | 0 |
 
-`r_max = 0.05`, unit box, L40S. Artifacts:
+`r_max = 0.05`, unit box, L40S, measured 2026-12-25 (M11.0 baseline rerun).
+Artifacts:
 `benchmarks/vs_cucount.json`, `figures/bench_vs_cucount.{png,pdf}`; script
 `scripts/bench_vs_cucount.py`.
 
-**At this small `r_max` cucount's mesh wins from N=1e4 up** (2.1x at 1e5).
+**At this small `r_max` cucount's mesh wins from N=1e4 up** (2.47x at 1e5).
 That is expected: with `r_max/L = 0.05`, a cell holds only a few particles, so
 the mesh does close to the minimum number of distance tests and pays no tree
 build or traversal. The tree's advantage appears when the neighbour count
@@ -302,10 +340,14 @@ Two caveats that bound the claim:
 * The box is uniform. Clustered catalogues change both structures (mesh
   occupancy vs tree pruning), so this table is a regime map, not a global
   ranking.
-* At `r_max = 0.2`, N >= 1e5 currently exhausts jzradius' interaction-list
-  capacity (`NaN` under `jit`, `WorkQueueOverflow` eagerly) before cucount
-  becomes slow, so no valid large-N comparison exists at that reach yet. That
-  is the V5 scale item, not a timing result.
+* At `r_max = 0.2`, N >= 1e5 used to exhaust jzradius' interaction-list capacity
+  under the default budget (`NaN` under `jit`, `WorkQueueOverflow` eagerly).  After
+  M11.1's compact `(work_cap, 2)` rows, an explicit `max_work_items=1<<27` keeps
+  the interaction list at ~0.54 GB and gives a valid result: N=1e5 jzradius 283 ms
+  vs cucount 125 ms (0.44x), exact parity, stored in
+  `benchmarks/vs_cucount_rmax0.2_m11_1_bits.json`.  The tree still loses that
+  small-reach dense regime; the V5 scale item is now kernel traversal cost, not
+  the row encoding itself.
 
 ## Real catalogue: AbacusSummit LRG, log and linear bins
 
@@ -315,12 +357,13 @@ The AbacusSummit base c000 ph000 LRG catalogue
 (`abacus_HF_LRG_0p500_..._clustering.dat.fits`, real-space `X/Y/Z`,
 7,178,983 objects, periodic 2000 Mpc/h box) through all three codes. Two
 requests: 25 log bins from 0.5 to 40 Mpc/h, and the linear grid
-`np.arange(0.01, 150, 1)` (149 bins). Medians of 3 calls after warm-up.
+`np.arange(0.01, 150, 1)` (149 bins). Medians of 3 calls after warm-up, measured
+2026-12-25 for the M11.0 baseline rerun.
 
 | binning | jzradius (jit) | cucount (mesh) | pyfcfc (AVX2, 32t) | fastest |
 | --- | --- | --- | --- | --- |
-| log 0.5–40 | **0.461 s** (leaf 128) | 2.493 s | 3.007 s | jzradius, 5.41x vs cucount |
-| linear 0.01–149 | **5.602 s** (leaf 256) | 25.26 s | 12.16 s | jzradius, 4.51x vs cucount |
+| log 0.5–40 | **0.554 s** (leaf 128) | 2.491 s | 3.061 s | jzradius, 4.50x vs cucount |
+| linear 0.01–149 | **6.675 s** (leaf 256) | 25.263 s | 11.693 s | jzradius, 3.79x vs cucount |
 
 The soft path is a separate comparison (a soft count is not a pair count, so
 the two are never mixed in one table). Both codes run the width-scaled
@@ -332,8 +375,8 @@ forward+backward medians of 3 calls after warm-up.
 
 | soft case | jzradius fwd | cucount fwd | pyfcfc fwd | parity vs cucount | jzradius fwd+bwd | cucount fwd+bwd | grad. corr. |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| log 0.5–40, 25 bins | **2.625 s** | 4.976 s | 7.662 s | 6.5e-13 | **5.327 s** | 12.47 s | 1.0000 |
-| linear 0.01–40, 40 bins | **3.593 s** | 4.037 s | 5.768 s | 1.2e-13 | **7.254 s** | 11.03 s | 1.0000 |
+| log 0.5–40, 25 bins | **2.957 s** | 4.979 s | 7.236 s | 6.5e-13 | **5.805 s** | 12.468 s | 1.0000 |
+| linear 0.01–40, 40 bins | **3.978 s** | 4.037 s | 5.583 s | 1.2e-13 | **7.857 s** | 11.033 s | 1.0000 |
 
 The soft linear grid stops at 40 Mpc/h: the pair count in a 1 Mpc/h binning
 grows as `r_max^3`, and at 149 Mpc/h one forward call costs 82 s in jzradius,
@@ -375,9 +418,9 @@ grows to the same ceiling. The handler's own clamp is now `kFrontierMax = 1 << 2
 (~1.6 GB of frontier buffers, opened only for an explicit dense request), which
 made leaf 64 valid on the linear grid as well.
 
-The tree wins both requests against the no-tree mesh: 5.43x at 40 Mpc/h and
-4.51x at 149 Mpc/h, and it is now also 2.3x faster than pyfcfc's SIMD CPU kernel
-at the largest reach (5.60 s vs 12.95 s). At that radius the device interaction
+The tree wins both requests against the no-tree mesh: 4.50x at 40 Mpc/h and
+3.79x at 149 Mpc/h, and it is also 1.75x faster than pyfcfc's SIMD CPU kernel
+at the largest reach (6.675 s vs 11.693 s). At that radius the device interaction
 list is far above the
 static node-count estimate a trace would size it from, so the linear request
 passes an explicit `max_work_items` of 1<<27: a dense cap is read as the

@@ -88,7 +88,10 @@ call, `ffi.traverse` / `ffi.traverse_cross` (Rev 4 G1–G3):
    the work cursor and the overflow flag are *device* scalars, so there is no
    host read between levels and no Python level loop. Compaction is
    prefix-sum based, so the interaction list is deterministic (byte-identical
-   across repeats), and `pad_kernel` sentinel-fills the unused tail with `-1`;
+   across repeats).  Rows are compact `(start, count)` pairs packed into two
+   `int32` fields (M11.1); `pad_kernel` sentinel-fills the unused tail with `-1`
+   when the caller asks for a padded static list, while the eager production path
+   requests `pad_tail=False` and slices to `n_work`;
 4. `counts = [n_work, status, steps]` comes back as a device vector.
 
 The prune/emit/expand decision is still the single `plan_pair` in
